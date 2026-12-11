@@ -31,7 +31,7 @@ type
 {$ENDIF}
 
   PSize_t = ^Size_t;
-{$IF Defined(WIN64) Or Defined(MACOS64)}
+{$IF Defined(FPC) Or Defined(WIN64) Or Defined(MACOS64) Or Defined(LINUX64)}
   Size_t = NativeUInt;
 {$ELSE}
   Size_t = Cardinal;
