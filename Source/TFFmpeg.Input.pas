@@ -5,8 +5,10 @@ interface
 uses
 {$IFDEF FPC}
   SysUtils,
+  Classes,
 {$ELSE}
   System.SysUtils,
+  System.Classes,
 {$ENDIF}
   libavcodec_codec,
   libavcodec_codec_par,
@@ -14,7 +16,8 @@ uses
   libavformat,
   libavformat_avio,
   libavutil,
-  libavutil_dict;
+  libavutil_dict,
+  TFFmpeg.Media.Streams;
 
 type
   { Owns the format context; stream and codec pointers are borrowed.
@@ -30,9 +33,12 @@ type
     FBytes: TBytes;
     FBytePosition: Int64;
     FMemoryInterrupt: TAVIOInterruptCB;
+    FInputStream: IMediaInputStream;
     function OpenFileInput(const AFilename: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
       AMediaType: TAVMediaType; ASelectStream: Boolean): Integer;
     function OpenBytesInput(const ABytes: TBytes; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
+      AMediaType: TAVMediaType; ASelectStream: Boolean): Integer;
+    function OpenCapturedInput(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
       AMediaType: TAVMediaType; ASelectStream: Boolean): Integer;
   public
     constructor Create;
@@ -48,6 +54,7 @@ type
     // Probe without selecting an application decoder; all stream pointers remain borrowed.
     function ProbeFile(const AFilename: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
     function ProbeBytes(const ABytes: TBytes; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
+    function ProbeStream(const AStream: IMediaInputStream; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
     // Explicit URL/protocol input, without application stream selection. TLS
     // verification defaults on; an explicit tls_verify option must be 0 or 1.
     function ProbeURL(const AURL: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
@@ -99,6 +106,7 @@ begin
   end;
 
   FBytes:=nil;
+  FInputStream:=nil;
   FBytePosition:=0;
   FMemoryInterrupt:=Default(TAVIOInterruptCB);
   FStreamIndex:=-1;
@@ -119,6 +127,13 @@ begin
     if (ASize <= 0) OR NOT Assigned(ABuffer) then
       Exit(AVERROR_EINVAL);
 
+    if Assigned(Input.FInputStream) then
+    begin
+      Count:=Input.FInputStream.Read(ABuffer^, ASize);
+      if Count = 0 then Exit(AVERROR_EOF);
+      if (Count < 0) OR (Count > ASize) then Exit(AVERROR_EIO);
+      Exit(Integer(Count));
+    end;
     Count:=Length(Input.FBytes) - Input.FBytePosition;
     if Count <= 0 then
       Exit(AVERROR_EOF);
@@ -138,27 +153,34 @@ end;
 function SeekMemory(AOpaque: Pointer; AOffset: Int64; AWhence: Integer): Int64; cdecl;
 var
   Input: TFFmpegInput;
-  Base, Target: Int64;
+  Base, Target, Size, Position: Int64;
 begin
   Result:=AVERROR_EINVAL;
 
   try
     Input:=TFFmpegInput(AOpaque);
-    if AWhence = AVSEEK_SIZE then
-      Exit(Length(Input.FBytes));
+    Size:=Length(Input.FBytes);
+    Position:=Input.FBytePosition;
+    if Assigned(Input.FInputStream) then
+    begin
+      Size:=Input.FInputStream.Size;
+      Position:=Input.FInputStream.Seek(0, soCurrent);
+    end;
+    if (AWhence AND NOT AVSEEK_FORCE) = AVSEEK_SIZE then Exit(Size);
 
     case AWhence AND NOT AVSEEK_FORCE of
       0: Base:=0;
-      1: Base:=Input.FBytePosition;
-      2: Base:=Length(Input.FBytes);
+      1: Base:=Position;
+      2: Base:=Size;
       else Exit;
     end;
 
-    if (AOffset < -Base) OR (AOffset > Int64(Length(Input.FBytes)) - Base) then
+    if (Base < 0) OR (Base > Size) OR (AOffset < -Base) OR (AOffset > Size - Base) then
       Exit;
 
     Target:=Base + AOffset;
-    Input.FBytePosition:=Target;
+    if Assigned(Input.FInputStream) then Target:=Input.FInputStream.Seek(Target, soBeginning)
+    else Input.FBytePosition:=Target;
 
     Result:=Target;
   except
@@ -178,15 +200,35 @@ end;
 
 function TFFmpegInput.OpenBytesInput(const ABytes: TBytes; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
   AMediaType: TAVMediaType; ASelectStream: Boolean): Integer;
-var
-  Buffer: PByte;
 begin
   Close;
   Result:=AVERROR_EINVAL;
-  if (Length(ABytes) = 0) OR (Length(ABytes) > High(Integer)) then
+  if Length(ABytes) = 0 then
     Exit;
+{$IF SizeOf(NativeInt) > SizeOf(Integer)}
+  if Length(ABytes) > High(Integer) then
+    Exit;
+{$ENDIF}
 
   FBytes:=Copy(ABytes);
+  Result:=OpenCapturedInput(AOptions, AInterrupt, AMediaType, ASelectStream);
+end;
+
+function TFFmpegInput.ProbeStream(const AStream: IMediaInputStream; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
+begin
+  Close;
+  Result:=AVERROR_EINVAL;
+  if NOT Assigned(AStream) OR (AStream.Size <= 0) then Exit;
+  if AStream.Seek(0, soBeginning) <> 0 then Exit;
+  FInputStream:=AStream;
+  Result:=OpenCapturedInput(AOptions, AInterrupt, AVMEDIA_TYPE_UNKNOWN, False);
+end;
+
+function TFFmpegInput.OpenCapturedInput(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
+  AMediaType: TAVMediaType; ASelectStream: Boolean): Integer;
+var
+  Buffer: PByte;
+begin
   FMemoryInterrupt:=AInterrupt;
 
   FFormatContext:=avformat_alloc_context;
@@ -214,7 +256,7 @@ begin
   FFormatContext.interrupt_callback:=AInterrupt;
   FFormatContext.max_streams:=256;
 
-  // A demuxer must not resolve references outside these captured bytes.
+  // A demuxer must not resolve references outside the captured input.
   Result:=av_dict_set(@AOptions, 'protocol_whitelist', '', 0);
   if Result >= 0 then
     Result:=avformat_open_input(@FFormatContext, nil, nil, @AOptions);

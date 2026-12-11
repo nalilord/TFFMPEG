@@ -10,6 +10,7 @@ uses
 {$ENDIF}
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
+  TFFmpeg.Media.Streams,
   TFFmpeg.Media.Frames;
 
 type
@@ -52,6 +53,10 @@ type
     class function OpenFile(const AFilename: String; const ASettings: TMediaReaderSettings;
       const AToken: IMediaCancellationToken = nil): IMediaReader; static;
     class function OpenBytes(const ABytes: TBytes; const ASettings: TMediaReaderSettings;
+      const AToken: IMediaCancellationToken = nil): IMediaReader; static;
+    // Retains a seekable stream cursor until Close; begins at byte zero and
+    // disables secondary protocol I/O. Separate readers need separate cursors.
+    class function OpenStream(const AStream: IMediaInputStream; const ASettings: TMediaReaderSettings;
       const AToken: IMediaCancellationToken = nil): IMediaReader; static;
     class function OpenURL(const AURL: String; const ASettings: TMediaReaderSettings;
       const AToken: IMediaCancellationToken = nil): IMediaReader; static;
@@ -111,6 +116,12 @@ class function TMediaReader.OpenBytes(const ABytes: TBytes; const ASettings: TMe
   const AToken: IMediaCancellationToken): IMediaReader;
 begin
   Result:=OpenMediaBytes(ABytes, ASettings, AToken);
+end;
+
+class function TMediaReader.OpenStream(const AStream: IMediaInputStream; const ASettings: TMediaReaderSettings;
+  const AToken: IMediaCancellationToken): IMediaReader;
+begin
+  Result:=OpenMediaStream(AStream, ASettings, AToken);
 end;
 
 class function TMediaProbe.ProbeFile(const AFilename: String; const ASettings: TMediaInputSettings;

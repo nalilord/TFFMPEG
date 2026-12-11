@@ -8,7 +8,8 @@ import sys
 from pascal_source import code_tokens, imports, tokens
 
 ROOT = Path(__file__).resolve().parent.parent
-RTL = {"system", "sysutils", "classes", "math", "types", "syncobjs", "cthreads", "diagnostics"}
+RTL = {"system", "sysutils", "classes", "math", "types", "syncobjs", "cthreads", "diagnostics",
+       "generics.collections"}
 NATIVE = re.compile(r"^(?:[PT]?AV[A-Z_]|[PT]Sws|[PT]Swr|av[a-z0-9]*_|swr_|sws_|FFTypes$)")
 
 

@@ -17,12 +17,30 @@ uses
   libavutil,
   libavutil_dict,
   TFFmpeg.Decoder,
+  TFFmpeg.Utils,
   TFFmpeg.Input;
 
 procedure Check(ACondition: Boolean; const AMessage: String);
 begin
   if NOT ACondition then
     raise Exception.Create(AMessage);
+end;
+
+procedure CheckUTF8;
+const
+  // UTF-8 bytes for an accented letter, a Japanese character and a musical note.
+  Data: Array[0..8] of Byte = ($C3, $A9, $E6, $97, $A5, $F0, $9F, $8E, $B5);
+var
+  Encoded, RoundTrip: UTF8String;
+  Value: String;
+begin
+  SetLength(Encoded, SizeOf(Data));
+  Move(Data[0], Encoded[1], SizeOf(Data));
+  Value:=UTF8PtrToString(PAnsiChar(Encoded));
+  RoundTrip:=StringToUTF8String(Value);
+  Check((Length(RoundTrip) = SizeOf(Data)) AND CompareMem(@RoundTrip[1], @Data[0], SizeOf(Data)),
+    'UTF-8 text must survive conversion through the native string type');
+  Check(UTF8PtrToString(nil) = '', 'Missing native text is empty');
 end;
 
 function CancelRead(AOpaque: Pointer): Integer; cdecl;
@@ -43,6 +61,7 @@ var
   Decoder: TFFmpegDecoder;
   Parameters: PAVCodecParameters;
 begin
+  CheckUTF8;
   AudioName:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + 'markers.wav');
   VideoName:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + 'video.mkv');
   Stream:=TFileStream.Create(AudioName, fmOpenRead OR fmShareDenyWrite);

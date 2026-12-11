@@ -65,6 +65,8 @@ type
     FCodecNames: Array[0..1] of String;
     FPacket: PAVPacket;
     FVideoFrames: Int64;
+    FIntraFrames: TMediaFrameIndices;
+    FNextIntraFrame: Integer;
     FLastVideoPTS: Int64;
     FAudioSamples: Int64;
     FAudioInputSamples: Int64;
@@ -78,6 +80,7 @@ type
     procedure CheckNative(ACode: Integer; ACategory: TMediaErrorCategory; const AOperation: String);
     procedure ConfigureVideo;
     procedure ConfigureAudio;
+    procedure ConfigureMovieClock(var AOptions: PAVDictionary);
     procedure OpenEncoder(AIndex: Integer; const AOptions: TMediaOptions);
     procedure RequireActive(const AOperation: String);
     procedure Cleanup;
@@ -105,6 +108,11 @@ type
     procedure SubmitVideoAt(const AFrame: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
   end;
 
+function IsMovieMuxer(const AName: String): Boolean;
+begin
+  Result:=(AName = 'mp4') OR (AName = 'mov') OR (AName = 'ipod') OR (AName = '3gp') OR (AName = '3g2') OR (AName = 'ismv');
+end;
+
 procedure MakeOptions(const AOptions: TMediaOptions; var ADictionary: PAVDictionary);
 var
   I, Code: Integer;
@@ -126,7 +134,7 @@ var
 begin
   Entry:=av_dict_get(ADictionary, '', nil, AV_DICT_IGNORE_SUFFIX);
   if Assigned(Entry) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, AOperation, 'Unrecognized option: ' + UTF8ToString(Entry.key));
+    raise EFFmpegMediaError.Create(mecInvalidSettings, AOperation, 'Unrecognized option: ' + UTF8PtrToString(Entry.key));
 end;
 
 constructor TMediaWriterSession.Create(const AFilename: String; const ASettings: TMediaWriterSettings;
@@ -141,6 +149,7 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open writer', 'A local destination filename without NUL is required');
   ASettings.Validate;
   FSettings:=ASettings;
+  FIntraFrames:=ASettings.Video.IntraFrames;
   FOperation:=TMediaOperation.Create(AToken, ASettings.TimeoutMilliseconds);
   FOperation.Check('Open writer');
   FOutput:=TFFmpegOutput.Create;
@@ -232,7 +241,7 @@ begin
       FEncoders[AIndex].CodecContext.flags:=FEncoders[AIndex].CodecContext.flags OR AV_CODEC_FLAG_GLOBAL_HEADER;
     CheckNative(FEncoders[AIndex].Open(@Options), mecUnsupported, 'Open encoder ' + FEncoderNames[AIndex]);
     RequireConsumed(Options, 'Open encoder');
-    FCodecNames[AIndex]:=UTF8ToString(avcodec_get_name(FEncoders[AIndex].CodecContext.codec_id));
+    FCodecNames[AIndex]:=UTF8PtrToString(avcodec_get_name(FEncoders[AIndex].CodecContext.codec_id));
   finally
     av_dict_free(@Options);
   end;
@@ -249,7 +258,7 @@ begin
   FEncoders[0]:=TFFmpegEncoder.Create;
   FEncoderNames[0]:=FSettings.Video.EncoderName;
   CheckNative(FEncoders[0].AllocateByName(FEncoderNames[0]), mecUnsupported, 'Select video encoder');
-  FEncoderNames[0]:=UTF8ToString(FEncoders[0].Codec.name);
+  FEncoderNames[0]:=UTF8PtrToString(FEncoders[0].Codec.name);
   Context:=FEncoders[0].CodecContext;
   if Context.codec_type <> AVMEDIA_TYPE_VIDEO then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Select video encoder', 'Encoder is not a video encoder');
@@ -288,10 +297,17 @@ begin
   Context.framerate.den:=FSettings.Video.FrameRate.Denominator;
   Context.sample_aspect_ratio.num:=1;
   Context.sample_aspect_ratio.den:=1;
+  if FSettings.Video.PixelAspect.Known then
+  begin
+    Context.sample_aspect_ratio.num:=FSettings.Video.PixelAspect.Numerator;
+    Context.sample_aspect_ratio.den:=FSettings.Video.PixelAspect.Denominator;
+  end;
   Context.bit_rate:=FSettings.Video.BitRate;
   // Frame.duration is expressed in this encoder's time base. Without this flag
   // native send discards it and muxing falls back to the nominal frame-rate hint.
   Context.flags:=Context.flags OR AV_CODEC_FLAG_FRAME_DURATION;
+  if FSettings.Video.ClosedGOP then
+    Context.flags:=Context.flags OR AV_CODEC_FLAG_CLOSED_GOP;
   Context.thread_count:=1;
   Context.colorspace:=AVCOL_SPC_SMPTE170M;
   Context.color_range:=AVCOL_RANGE_MPEG;
@@ -320,7 +336,7 @@ begin
   FEncoders[1]:=TFFmpegEncoder.Create;
   FEncoderNames[1]:=FSettings.Audio.EncoderName;
   CheckNative(FEncoders[1].AllocateByName(FEncoderNames[1]), mecUnsupported, 'Select audio encoder');
-  FEncoderNames[1]:=UTF8ToString(FEncoders[1].Codec.name);
+  FEncoderNames[1]:=UTF8PtrToString(FEncoders[1].Codec.name);
   Context:=FEncoders[1].CodecContext;
   if Context.codec_type <> AVMEDIA_TYPE_AUDIO then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Select audio encoder', 'Encoder is not an audio encoder');
@@ -376,6 +392,46 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidState, AOperation, 'Writer has finished, failed or been aborted');
 end;
 
+procedure TMediaWriterSession.ConfigureMovieClock(var AOptions: PAVDictionary);
+var
+  Clock, Numerator, Denominator, Divisor, Remainder: Int64;
+  Value: UTF8String;
+begin
+  if NOT Assigned(FEncoders[1]) OR NOT IsMovieMuxer(FSettings.MuxerName) OR
+    (FEncoders[1].CodecContext.codec_id <> AV_CODEC_ID_AAC) OR Assigned(av_dict_get(AOptions, 'movie_timescale', nil, 0)) then Exit;
+
+  // The MOV edit list uses the movie clock, whose millisecond default can
+  // discard a valid one-sample final AAC packet. Represent both stream clocks
+  // exactly instead of rounding the presentation boundary to milliseconds.
+  Clock:=FEncoders[1].CodecContext.sample_rate;
+  if Assigned(FEncoders[0]) then
+  begin
+    Numerator:=FEncoders[0].CodecContext.time_base.num;
+    Denominator:=FEncoders[0].CodecContext.time_base.den;
+    Divisor:=Numerator;
+    while Divisor <> 0 do
+    begin
+      Remainder:=Denominator MOD Divisor;
+      Denominator:=Divisor;
+      Divisor:=Remainder;
+    end;
+    Denominator:=FEncoders[0].CodecContext.time_base.den DIV Denominator;
+    Divisor:=Clock;
+    Numerator:=Denominator;
+    while Numerator <> 0 do
+    begin
+      Remainder:=Divisor MOD Numerator;
+      Divisor:=Numerator;
+      Numerator:=Remainder;
+    end;
+    Clock:=Clock DIV Divisor * Denominator;
+  end;
+  if (Clock < 1) OR (Clock > High(Integer)) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Configure movie clock', 'The audio/video clocks require an explicit compatible MOV timescale');
+  Value:=StringToUTF8String(IntToStr(Clock));
+  CheckNative(av_dict_set(@AOptions, 'movie_timescale', PAnsiChar(Value), 0), mecInvalidSettings, 'Configure movie clock');
+end;
+
 procedure TMediaWriterSession.Start;
 var
   Options: PAVDictionary;
@@ -389,6 +445,7 @@ begin
     try
       FOperation.Check('Start writer');
       MakeOptions(FSettings.Options, Options);
+      ConfigureMovieClock(Options);
       CheckNative(FOutput.WriteHeader(Options, FOperation.Interrupt), mecInputOutput, 'Write header');
       RequireConsumed(Options, 'Write header');
       FState:=mwsWriting;
@@ -506,6 +563,7 @@ procedure TMediaWriterSession.SubmitVideoCore(const AFrame: IMediaVideoFrame; AP
 var
   Source, Converted: PAVFrame;
   Backing: TBytes;
+  ForceIntra: Boolean;
 begin
   RequireActive('Submit video');
   if NOT Assigned(FEncoders[0]) OR NOT Assigned(AFrame) then
@@ -529,7 +587,15 @@ begin
       Converted.duration:=ADuration;
       Converted.colorspace:=FEncoders[0].CodecContext.colorspace;
       Converted.color_range:=FEncoders[0].CodecContext.color_range;
+      ForceIntra:=False;
+      if FNextIntraFrame < Length(FIntraFrames) then
+        ForceIntra:=FIntraFrames[FNextIntraFrame] = FVideoFrames;
+      Converted.pict_type:=AV_PICTURE_TYPE_NONE;
+      if ForceIntra then
+        Converted.pict_type:=AV_PICTURE_TYPE_I;
       SendFrame(0, Converted);
+      if ForceIntra then
+        Inc(FNextIntraFrame);
       FLastVideoPTS:=APTS;
       Inc(FVideoFrames);
     except
@@ -675,8 +741,7 @@ begin
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Timestamp preservation requires known nonnegative audio timestamps');
     if NOT Assigned(FResampler) AND (ABuffer.Timestamp.Microseconds > 0) AND
       (FEncoders[1].CodecContext.codec_id = AV_CODEC_ID_AAC) AND
-      ((FSettings.MuxerName = 'mp4') OR (FSettings.MuxerName = 'mov') OR (FSettings.MuxerName = 'ipod') OR
-      (FSettings.MuxerName = '3gp') OR (FSettings.MuxerName = '3g2') OR (FSettings.MuxerName = 'ismv')) then
+      IsMovieMuxer(FSettings.MuxerName) then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Submit audio',
         'This MP4/AAC muxer cannot preserve delayed audio and gapless trim together; select an explicit compatible output preset');
     if Assigned(FResampler) then
@@ -737,6 +802,8 @@ begin
     FOperation.Check('Finish writer');
     if (Assigned(FEncoders[0]) AND (FVideoFrames = 0)) OR (Assigned(FEncoders[1]) AND (FAudioInputSamples = 0)) then
       raise EFFmpegMediaError.Create(mecInvalidState, 'Finish writer', 'Each enabled stream requires at least one submitted sample');
+    if FNextIntraFrame <> Length(FIntraFrames) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Finish writer', 'Intra-frame plan contains an index beyond the submitted video');
     if Assigned(FEncoders[1]) then
     begin
       ConvertAudio(nil, 0);

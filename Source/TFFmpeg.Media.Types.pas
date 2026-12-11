@@ -246,6 +246,9 @@ type
     function GetStreams: TMediaStreams;
     procedure SetStreams(const AValue: TMediaStreams);
   public
+    // Raw metadata stays unchanged. Matroska/WebM duration includes its known
+    // positive presentation origin; other formats retain native duration semantics.
+    function PresentationDuration: TMediaTime;
     property FormatName: String read FFormatName write FFormatName;
     property FormatDescription: String read FFormatDescription write FFormatDescription;
     property Duration: TMediaTime read FDuration write FDuration;
@@ -669,6 +672,18 @@ end;
 procedure TMediaInfo.SetStreams(const AValue: TMediaStreams);
 begin
   FStreams:=Copy(AValue);
+end;
+
+function TMediaInfo.PresentationDuration: TMediaTime;
+var
+  Formats: String;
+begin
+  Result:=FDuration;
+  if NOT Result.Valid OR NOT FStartTime.Valid OR (FStartTime.Microseconds <= 0) then Exit;
+  Formats:=',' + LowerCase(FFormatName) + ',';
+  if (Pos(',matroska,', Formats) = 0) AND (Pos(',webm,', Formats) = 0) then Exit;
+  if Result.Microseconds <= FStartTime.Microseconds then Result:=TMediaTime.Unknown
+  else Result:=Result.Subtract(FStartTime);
 end;
 
 end.

@@ -22,7 +22,8 @@ No VCL or FMX dependency is required.
 | Task | Included capabilities |
 | --- | --- |
 | **Inspect media** | Container and stream metadata, codecs, duration, dimensions, channel layouts and decoder availability |
-| **Read audio and video** | File, byte-array and HTTP/HTTPS input; decoded samples, seeking, timestamps and retained buffers |
+| **Read audio and video** | Files, byte arrays, [seekable streams](Source/TFFmpeg.Media.Streams.pas) and HTTP/HTTPS input, with seeking, timestamps and retained buffers |
+| **Work with individual frames** | [Displayed-frame access](Source/TFFmpeg.Media.VideoCursor.pas), optional MPEG-2 indexing and [video segments](Source/TFFmpeg.Media.VideoSegment.pas) with repeat support |
 | **Extract and transform images** | Screenshots, BMP/PNG/JPEG, fit/fill/stretch, alpha compositing, pixel aspect and supported orientation transforms |
 | **Create media** | Raw audio/video encoding, still-image sequences, H.264 MP4, PCM WAV and Ogg/Opus |
 | **Convert files** | MP3 to Opus, selected-track audio conversion, H.264/Opus Matroska and H.264/AAC MP4 presets |
@@ -126,6 +127,51 @@ Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
 `ConvertURL` for explicit HTTP/HTTPS input.
 
+### Read streams and select frames
+
+Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.
+Pass it to [TMediaReader.OpenStream](Source/TFFmpeg.Media.Reader.pas) to read
+incrementally from byte zero. Give each reader its own cursor and keep the
+content stable until the reader closes.
+
+To select a frame by its zero-based position in display order, set
+`Settings.AudioStreamIndex:=-2` and use `TMediaVideoCursor.CreateStream`.
+`FrameAt(12)` returns the thirteenth displayed frame. Backward requests normally
+restart decoding from the beginning. For compatible MPEG-2 elementary streams,
+enable the [optional index](Source/TFFmpeg.Media.MPEG2Index.pas) to restart near
+the requested frame. See the [cursor test](Tests/MediaVideoCursorSmoke.dpr)
+for byte-array and stream examples.
+
+### Encode video segments
+
+[TMediaVideoSegment.ConvertFile](Tests/MediaVideoSegmentSmoke.dpr) writes a
+finite video-only range at a constant frame rate. Set `FStart` and `FDuration`
+to select the range. To repeat a source interval starting at the first displayed
+frame, set `FRepeatDuration` to the cycle length. The converter verifies source
+coverage and reports the extra duration of the last frame as `FTailPadding`.
+
+Two [video encoding settings](Source/TFFmpeg.Media.Writer.pas) control picture
+placement and groups of pictures (GOPs).
+
+- `IntraFrames` requests intra pictures at sorted, distinct, zero-based frame
+  indices. `Finish` rejects indices beyond the submitted frames.
+- `ClosedGOP` requests independently decodable groups. It defaults to false.
+  MPEG-2 also needs a compatible scene-change policy, such as
+  `sc_threshold=1000000000`.
+
+Encoder behavior varies. Verify the output when you need specific random-access
+boundaries. The [MPEG-2 regression test](Tests/MediaIntraFramesSmoke.dpr) checks
+the requested pictures, GOP headers and decoded frame count with zero and
+three B-frames.
+
+### Inspect MPEG-1 Layer II audio
+
+[`TMediaMPEG1Audio.TryInspectLayer2`](Source/TFFmpeg.Media.MPEG1Audio.pas)
+checks the structure of a complete, constant-profile raw stream without decoding
+it. It reports sample rate, bitrate, channel count, CRC presence and exact frame,
+sample and byte counts. The [inspection test](Tests/MediaMPEG1AudioSmoke.dpr)
+shows how the borrowed stream position is restored, including on cancellation.
+
 ## Examples
 
 Every high-level example is a complete console program using public units.
@@ -205,8 +251,8 @@ see the lower-level example before mixing APIs.
 
 | Target | Validation |
 | --- | --- |
-| **Delphi Win64** | Native tests and examples with compiler 36.0 and FFmpeg 9.0.2 |
-| **Delphi Win32** | Native tests and examples with compiler 36.0 and the matching Win32 runtime |
+| **Delphi Win64** | Native tests and examples with compiler 37.0 and FFmpeg 9.0.2 |
+| **Delphi Win32** | Native tests and examples with compiler 37.0 and the matching Win32 runtime |
 | **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
 | **DirectShow devices** | Physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 
@@ -233,7 +279,8 @@ beside the executable in `Bin/`.
 
 Arguments passed to Windows executables must use Windows-compatible paths.
 `BDS_DIR` selects the RAD Studio installation using a WSL path; `BDS_VERSION`
-defaults to `23.0`. Individual overrides are `DCC32`, `DCC64`,
+selects a version under the standard installation directory. The script prefers
+`23.0` and falls back to `37.0` when available. Individual overrides are `DCC32`, `DCC64`,
 `DELPHI_LIB_WIN32` and `DELPHI_LIB_WIN64`. You can also build the `.dpr` examples
 in the Delphi IDE using the search paths above.
 

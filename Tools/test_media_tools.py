@@ -49,6 +49,12 @@ end.
 TFFmpeg.Media.Types; implementation uses libavcodec; end."""
         self.assertEqual(imports(source, True), ["SysUtils", "System.SysUtils", "TFFmpeg.Media.Types"])
 
+    def test_collection_units_are_rtl_on_both_compilers(self):
+        self.assertTrue(boundary.allowed_rtl("Generics.Collections"))
+        self.assertTrue(boundary.allowed_rtl("System.Generics.Collections"))
+        self.assertFalse(boundary.allowed_rtl("System.Generics.Other"))
+        self.assertFalse(boundary.allowed_rtl("Vendor.Generics.Collections"))
+
     def test_native_and_transitive_leaks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

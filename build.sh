@@ -4,9 +4,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_REL="${1:-Examples/DecodeAudio.dpr}"
 PLATFORM="${2:-${DELPHI_PLATFORM:-Win64}}"
-BDS_VERSION="${BDS_VERSION:-23.0}"
 # BDS_DIR is a WSL path; the default is the standard Windows installation.
-BDS_DIR="${BDS_DIR:-$(wslpath -u 'C:\Program Files (x86)\Embarcadero\Studio')/$BDS_VERSION}"
+if [[ -z "${BDS_DIR:-}" ]]; then
+  STUDIO_ROOT="$(wslpath -u 'C:\Program Files (x86)\Embarcadero\Studio')"
+  if [[ -z "${BDS_VERSION:-}" && ! -d "$STUDIO_ROOT/23.0" && -d "$STUDIO_ROOT/37.0" ]]; then
+    BDS_VERSION=37.0
+  fi
+  BDS_DIR="$STUDIO_ROOT/${BDS_VERSION:-23.0}"
+fi
 case "$PLATFORM" in
   Win64|win64)
     PLATFORM=Win64
@@ -43,6 +48,12 @@ cd "$PROJECT_DIR"
   '-NSSystem;Winapi' \
   -N0"$UNITS_WIN" -NU"$UNITS_WIN" -E"$OUT_WIN" \
   "$(basename "$PROJECT_PATH")"
+
+# The validation suite shares a single output directory per architecture.
+if [[ "${3:-}" == --skip-runtime ]]; then
+  printf 'Built %s for %s in %s\n' "$PROJECT_REL" "$PLATFORM" "$OUT_DIR"
+  exit 0
+fi
 
 # Stage all libraries so raw API tests and examples can use the complete binding.
 for dll in avcodec-63 avformat-63 avutil-61 swresample-7 avfilter-12 avdevice-63 swscale-10; do

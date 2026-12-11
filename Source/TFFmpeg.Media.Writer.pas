@@ -11,6 +11,7 @@ uses
 type
   TMediaWriterState = (mwsConfiguring, mwsWriting, mwsFinished, mwsAborted, mwsFailed);
   TMediaWriterTiming = (mwtGenerate, mwtPreserve);
+  TMediaFrameIndices = Array of Int64;
 
   TMediaVideoEncoding = record
   private
@@ -19,10 +20,15 @@ type
     FWidth: Integer;
     FHeight: Integer;
     FFrameRate: TMediaRate;
+    FPixelAspect: TMediaRate;
     FBitRate: Int64;
     FOptions: TMediaOptions;
+    FIntraFrames: TMediaFrameIndices;
+    FClosedGOP: Boolean;
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
+    function GetIntraFrames: TMediaFrameIndices;
+    procedure SetIntraFrames(const AValue: TMediaFrameIndices);
   public
     class function H264(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
     property Enabled: Boolean read FEnabled write FEnabled;
@@ -30,8 +36,17 @@ type
     property Width: Integer read FWidth write FWidth;
     property Height: Integer read FHeight write FHeight;
     property FrameRate: TMediaRate read FFrameRate write FFrameRate;
+    // Unknown retains square pixels, preserving existing writer behavior.
+    property PixelAspect: TMediaRate read FPixelAspect write FPixelAspect;
     property BitRate: Int64 read FBitRate write FBitRate;
     property Options: TMediaOptions read GetOptions write SetOptions;
+    // Sorted, distinct zero-based submission indices requesting intra pictures.
+    // The encoder determines random-access semantics; inspect output when required.
+    // Finish refuses a plan containing indices that were never submitted.
+    property IntraFrames: TMediaFrameIndices read GetIntraFrames write SetIntraFrames;
+    // Request independent groups through AV_CODEC_FLAG_CLOSED_GOP. False retains
+    // encoder defaults; callers must inspect codec-specific output semantics.
+    property ClosedGOP: Boolean read FClosedGOP write FClosedGOP;
   end;
 
   TMediaAudioEncoding = record
@@ -218,6 +233,16 @@ begin
   FOptions:=Copy(AValue);
 end;
 
+function TMediaVideoEncoding.GetIntraFrames: TMediaFrameIndices;
+begin
+  Result:=Copy(FIntraFrames);
+end;
+
+procedure TMediaVideoEncoding.SetIntraFrames(const AValue: TMediaFrameIndices);
+begin
+  FIntraFrames:=Copy(AValue);
+end;
+
 class function TMediaAudioEncoding.PCM(ASampleRate, AChannels: Integer): TMediaAudioEncoding;
 begin
   Result:=Default(TMediaAudioEncoding);
@@ -312,7 +337,17 @@ begin
     if NOT FVideo.FrameRate.Known OR (FVideo.FrameRate.Value > 240) OR (FVideo.BitRate < 1) OR (FVideo.BitRate > 1000000000) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate of 1-1000000000 bits/s');
     ValidateOptions(FVideo.Options, mosEncoder);
+    for I:=0 to Length(FVideo.FIntraFrames) - 1 do
+    begin
+      if FVideo.FIntraFrames[I] < 0 then
+        raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices must be nonnegative');
+      if I > 0 then
+        if FVideo.FIntraFrames[I] <= FVideo.FIntraFrames[I - 1] then
+          raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices must be sorted and distinct');
+    end;
   end;
+  if NOT FVideo.Enabled AND (Length(FVideo.FIntraFrames) <> 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices require an enabled video stream');
   if FAudio.Enabled then
   begin
     ValidateName(FAudio.EncoderName, 'Audio encoder');

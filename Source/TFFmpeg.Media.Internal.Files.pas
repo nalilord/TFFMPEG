@@ -40,6 +40,22 @@ uses
 {$ENDIF}
   TFFmpeg.Media.Errors;
 
+{$IFDEF MSWINDOWS}
+function WindowsFilename(const AFilename: String): UnicodeString;
+var
+  Name: String;
+begin
+  Name:=StringReplace(AFilename, '/', '\', [rfReplaceAll]);
+  if Copy(Name, 1, 4) <> '\\?\' then
+  begin
+    Name:=ExpandFileName(Name);
+    if Copy(Name, 1, 2) = '\\' then Name:='\\?\UNC\' + Copy(Name, 3, MaxInt)
+    else Name:='\\?\' + Name;
+  end;
+  Result:=UnicodeString(Name);
+end;
+{$ENDIF}
+
 procedure RequireDifferentFiles(const ASource, ADestination: String);
 var
   SourceName, DestinationName: String;
@@ -63,12 +79,12 @@ begin
     Exit;
   Same:=False;
 {$IFDEF MSWINDOWS}
-  SourceHandle:=CreateFileW(PWideChar(UnicodeString(SourceName)), 0, FILE_SHARE_READ OR FILE_SHARE_WRITE OR FILE_SHARE_DELETE,
+  SourceHandle:=CreateFileW(PWideChar(WindowsFilename(SourceName)), 0, FILE_SHARE_READ OR FILE_SHARE_WRITE OR FILE_SHARE_DELETE,
     nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
   if SourceHandle = INVALID_HANDLE_VALUE then
     raise EFFmpegMediaError.Create(mecInputOutput, 'Compare file identities', 'Cannot open source for identity comparison');
   try
-    DestinationHandle:=CreateFileW(PWideChar(UnicodeString(DestinationName)), 0, FILE_SHARE_READ OR FILE_SHARE_WRITE OR FILE_SHARE_DELETE,
+    DestinationHandle:=CreateFileW(PWideChar(WindowsFilename(DestinationName)), 0, FILE_SHARE_READ OR FILE_SHARE_WRITE OR FILE_SHARE_DELETE,
       nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
     if DestinationHandle = INVALID_HANDLE_VALUE then
       raise EFFmpegMediaError.Create(mecInputOutput, 'Compare file identities', 'Cannot open destination for identity comparison');
@@ -109,7 +125,7 @@ var
 begin
   Result:=False;
 {$IFDEF MSWINDOWS}
-  Handle:=CreateFileW(PWideChar(UnicodeString(AFilename)), GENERIC_WRITE, 0, nil, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+  Handle:=CreateFileW(PWideChar(WindowsFilename(AFilename)), GENERIC_WRITE, 0, nil, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
   if Handle <> INVALID_HANDLE_VALUE then
   begin
     CloseHandle(Handle);
@@ -162,10 +178,14 @@ end;
 destructor TMediaLocalOutput.Destroy;
 begin
   if FTemporary <> '' then
+{$IFDEF MSWINDOWS}
+    DeleteFileW(PWideChar(WindowsFilename(FTemporary)));
+{$ELSE}
 {$IFDEF FPC}
     SysUtils.DeleteFile(FTemporary);
 {$ELSE}
     System.SysUtils.DeleteFile(FTemporary);
+{$ENDIF}
 {$ENDIF}
   inherited Destroy;
 end;
@@ -187,7 +207,7 @@ begin
   Flags:=0;
   if FOverwrite then
     Flags:=MOVEFILE_REPLACE_EXISTING;
-  Published:=MoveFileExW(PWideChar(UnicodeString(FTemporary)), PWideChar(UnicodeString(FDestination)), Flags);
+  Published:=MoveFileExW(PWideChar(WindowsFilename(FTemporary)), PWideChar(WindowsFilename(FDestination)), Flags);
   if Published then
     FTemporary:='';
 {$ELSE}

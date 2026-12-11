@@ -27,13 +27,23 @@ var
 
 function StringToUTF8String(const S: String): UTF8String;
 begin
+{$IF Defined(FPC) AND Defined(UNIX)}
+  // The Unix FPC build uses byte strings. UTF8Encode would encode each byte
+  // again when the default code page is unset.
+  Result:=UTF8String(S);
+{$ELSE}
   Result:=UTF8String(UTF8Encode(S));
+{$ENDIF}
 end;
 
 function UTF8PtrToString(const Value: PAnsiChar): String;
 begin
   if Assigned(Value) then
-    Result:=UTF8ToString(UTF8String(Value))
+{$IF Defined(FPC) AND Defined(UNIX)}
+    Result:=String(UTF8String(Value))
+{$ELSE}
+    Result:=String(UTF8ToString(UTF8String(Value)))
+{$ENDIF}
   else
     Result:='';
 end;

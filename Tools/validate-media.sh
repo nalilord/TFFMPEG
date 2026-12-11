@@ -20,11 +20,17 @@ python3 Tools/check-media-boundary.py Tests/MediaContractCompile.dpr
 python3 Tests/Fixtures/generate-media.py
 python3 Tests/Fixtures/generate-reader.py
 FAILED=0
+BUILD_FLAGS=()
+build_windows_project() {
+  ./build.sh "$1" "$TARGET" "${BUILD_FLAGS[@]}" || return 1
+  # Stage and compare the seven DLLs once per locked validation run.
+  BUILD_FLAGS=(--skip-runtime)
+}
 for project in Tests/Media*Smoke.dpr Tests/MediaContractCompile.dpr; do
   if [[ "$TARGET" == fpc ]]; then
     ./build-fpc.sh "$project" --no-link || FAILED=1
   else
-    if ./build.sh "$project" "$TARGET"; then
+    if build_windows_project "$project"; then
       executable="./Bin/$OUTPUT/$(basename "${project%.dpr}").exe"
       if [[ "$(basename "$project")" == MediaURLSmoke.dpr ]]; then
         python3 Tools/run-media-url-tests.py "$executable" || FAILED=1
@@ -41,7 +47,7 @@ for project in Examples/*.dpr; do
   if [[ "$TARGET" == fpc ]]; then
     ./build-fpc.sh "$project" --no-link || FAILED=1
   else
-    ./build.sh "$project" "$TARGET" || FAILED=1
+    build_windows_project "$project" || FAILED=1
   fi
 done
 exit "$FAILED"

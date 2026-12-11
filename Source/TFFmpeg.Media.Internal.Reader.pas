@@ -10,11 +10,13 @@ uses
 {$ENDIF}
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
+  TFFmpeg.Media.Streams,
   TFFmpeg.Media.Reader;
 
 function ProbeLocalFile(const AFilename: String; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken): TMediaInfo;
 function ProbeOwnedBytes(const ABytes: TBytes; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken): TMediaInfo;
 function OpenMediaFile(const AFilename: String; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
+function OpenMediaStream(const AStream: IMediaInputStream; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
 function OpenMediaBytes(const ABytes: TBytes; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
 function OpenMediaURL(const AURL: String; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
 function ProbeRemoteURL(const AURL: String; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken): TMediaInfo;
@@ -87,6 +89,7 @@ type
     FAudioAnchor: TMediaTime;
     FAudioOutputSamples: Int64;
     FAudioInputSamples: Int64;
+    FAudioPacketDuration: Boolean;
     FVideoWidth: Integer;
     FVideoHeight: Integer;
     FVideoFormat: Integer;
@@ -98,7 +101,7 @@ type
   public
     constructor Create(const AFilename: String; const ABytes: TBytes; AUseBytes: Boolean;
       const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken; AUseURL: Boolean = False;
-      const ADeviceFormat: String = '');
+      const ADeviceFormat: String = ''; const AStream: IMediaInputStream = nil);
     destructor Destroy; override;
     function GetInfo: TMediaInfo;
     function GetPresentationOrigin: TMediaTime;
@@ -443,7 +446,8 @@ begin
 end;
 
 constructor TMediaReaderSession.Create(const AFilename: String; const ABytes: TBytes; AUseBytes: Boolean;
-  const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken; AUseURL: Boolean; const ADeviceFormat: String);
+  const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken; AUseURL: Boolean; const ADeviceFormat: String;
+  const AStream: IMediaInputStream);
 var
   Options: PAVDictionary;
   Entry: PAVDictionaryEntry;
@@ -459,7 +463,10 @@ begin
   FStreamIndexes[0]:=-1;
   FStreamIndexes[1]:=-1;
   ASettings.Validate;
-  if AUseURL then
+  if Assigned(AStream) then
+  begin
+    if AStream.Size <= 0 then raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'A nonempty seekable stream is required');
+  end else if AUseURL then
     ValidateHTTPURL(AFilename)
   else
   if AUseBytes then
@@ -477,7 +484,9 @@ begin
   FInput:=TFFmpegInput.Create;
   Options:=InputOptions(ASettings.Input);
   try
-    if ADeviceFormat <> '' then
+    if Assigned(AStream) then
+      Code:=FInput.ProbeStream(AStream, Options, FOperation.Interrupt)
+    else if ADeviceFormat <> '' then
       Code:=FInput.ProbeDevice(AFilename, ADeviceFormat, Options, FOperation.Interrupt)
     else
     if AUseURL then
@@ -541,6 +550,9 @@ begin
       if (I = 1) AND (Stream.codecpar.ch_layout.nb_channels > MEDIA_MAX_CHANNELS) then
         raise EFFmpegMediaError.Create(mecUnsupported, 'Open reader', 'Selected audio exceeds the 32-channel input limit');
       FTimeBases[I]:=PublicRate(Stream.time_base);
+      if I = 1 then
+        FAudioPacketDuration:=(Stream.codecpar.codec_id = AV_CODEC_ID_AAC) AND
+          (Pos(',mov,', ',' + UTF8PtrToString(FInput.FormatContext.iformat.name) + ',') > 0);
       FDecoders[I]:=TFFmpegDecoder.Create;
       Code:=FDecoders[I].OpenLimited(avcodec_find_decoder(Stream.codecpar.codec_id), Stream.codecpar,
         MEDIA_MAX_PIXELS, MEDIA_MAX_BUFFER_BYTES DIV (MEDIA_MAX_CHANNELS * 8), Stream.time_base);
@@ -744,7 +756,8 @@ var
   Timestamp: TMediaTime;
   InputTimestamp, ExpectedTimestamp: TMediaTime;
   Tolerance: Int64;
-  Difference: Int64;
+  Difference, DurationSamples: Int64;
+  SampleBase: TAVRational;
 begin
   Result:=nil;
   if AFlush AND NOT FResamplerOpen then
@@ -758,6 +771,18 @@ begin
       (FFrame.sample_rate < 8000) OR (FFrame.sample_rate > 384000) OR
       (FFrame.nb_samples < 0) OR (Int64(FFrame.nb_samples) * FFrame.ch_layout.nb_channels * 8 > MEDIA_MAX_BUFFER_BYTES) then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Read audio', 'Input rate/channel/sample allocation limit exceeded');
+    if FAudioPacketDuration AND (FFrame.duration > 0) then
+    begin
+      // MOV/AAC can carry a short final packet duration without discard side
+      // data. Native decoding still returns a whole transform block. Trim in
+      // input samples before resampling; already-discarded samples stay intact.
+      // Other containers can have coarse duration hints and must not use this.
+      SampleBase.num:=1;
+      SampleBase.den:=FFrame.sample_rate;
+      DurationSamples:=av_rescale_q(FFrame.duration, FDecoders[1].CodecContext.pkt_timebase, SampleBase);
+      if (DurationSamples > 0) AND (DurationSamples < FFrame.nb_samples) then
+        FFrame.nb_samples:=Integer(DurationSamples);
+    end;
     if NOT FResamplerOpen then
     begin
       FAudioInputRate:=FFrame.sample_rate;
@@ -1035,6 +1060,12 @@ end;
 function OpenMediaBytes(const ABytes: TBytes; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
 begin
   Result:=TMediaReaderSession.Create('', ABytes, True, ASettings, AToken);
+end;
+
+function OpenMediaStream(const AStream: IMediaInputStream; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
+begin
+  if NOT Assigned(AStream) then raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'A seekable stream is required');
+  Result:=TMediaReaderSession.Create('', nil, False, ASettings, AToken, False, '', AStream);
 end;
 
 function OpenMediaURL(const AURL: String; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
