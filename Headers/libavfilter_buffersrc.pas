@@ -168,6 +168,11 @@ type
     side_data: PPAVFrameSideData;
     nb_side_data: Integer;
     alpha_mode: TAVAlphaMode;
+
+    (**
+     * Video only, the chroma sample location.
+     *)
+    chroma_location: TAVChromaLocation;
   end;
 
 (**

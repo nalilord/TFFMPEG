@@ -131,7 +131,18 @@ type
     AV_FRAME_DATA_IAMF_MIX_GAIN_PARAM,
     AV_FRAME_DATA_IAMF_DEMIXING_INFO_PARAM,
     AV_FRAME_DATA_IAMF_RECON_GAIN_INFO_PARAM,
-    AV_FRAME_DATA_RAW_COLOR_PARAMS
+    AV_FRAME_DATA_RAW_COLOR_PARAMS,
+    (**
+     * Metadata relevant to a downmix procedure in the form of a remixing matrix.
+     * The data is the AVDownmixMatrix struct defined in libavutil/downmix_info.h.
+     *)
+    AV_FRAME_DATA_DOWNMIX_MATRIX,
+    (**
+     * Parameters describing how to combine this gain map with its base image
+     * to form an alternate rendition. The payload is the AVGainMapParams
+     * struct defined in libavutil/gain_map.h.
+     *)
+    AV_FRAME_DATA_GAIN_MAP_PARAMS
   );
 
   TAVActiveFormatDescription = (

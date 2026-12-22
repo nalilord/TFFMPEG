@@ -2,7 +2,7 @@
 
 **Inspect, decode, convert and record media in Delphi — powered by FFmpeg.**
 
-[![FFmpeg](https://img.shields.io/badge/FFmpeg-9.0.2-007808)](Runtime/README.md)
+[![FFmpeg](https://img.shields.io/badge/FFmpeg-9.1-007808)](Runtime/README.md)
 [![Delphi](https://img.shields.io/badge/Delphi-Win32%20%7C%20Win64-CC0000)](#compatibility)
 [![License](https://img.shields.io/badge/Wrapper_license-BSD--2--Clause-blue)](LICENSE)
 
@@ -37,7 +37,7 @@ finalization; existing destinations are protected by default.
 
 ### 1. Install matching native libraries
 
-This repository contains source code. Download or build **FFmpeg 9.0.2 shared
+This repository contains source code. Download or build **FFmpeg 9.1 shared
 libraries** for your application's architecture and deploy them beside the
 executable. The [runtime guide](Runtime/README.md) lists the exact DLL versions,
 downloads and optional Win32 build recipes.
@@ -251,10 +251,10 @@ see the lower-level example before mixing APIs.
 
 | Target | Validation |
 | --- | --- |
-| **Delphi Win64** | Native tests and examples with compiler 37.0 and FFmpeg 9.0.2 |
-| **Delphi Win32** | Native tests and examples with compiler 37.0 and the matching Win32 runtime |
+| **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
+| **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
 | **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
-| **DirectShow devices** | Physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
+| **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 
 The high-level capture backend requires Delphi on Windows. Device stop latency
 and timestamp behavior depend on the driver. There is no automatic reconnect or
@@ -294,7 +294,7 @@ Run the media test suite and compile the examples:
 
 The full suite needs Python 3, `flock`, OpenSSL and an FFmpeg CLI with the encoders
 used by the [synthetic fixtures](Tests/Fixtures/README.md). Fixture hashes are
-pinned to FFmpeg CLI 8.1.3, independently of the 9.0.2 library runtime under test.
+pinned to FFmpeg CLI 8.1.3, independently of the 9.1 library runtime under test.
 Runs serialize access to shared fixtures. Tests cover timing, ownership, decoding,
 encoding, publication, cancellation, HTTP/HTTPS and resource growth; physical
 capture tests are opt-in and require selected devices.
@@ -313,8 +313,8 @@ python3 Tools/test_media_tools.py
 python3 Tools/check-media-boundary.py Tests/MediaContractCompile.dpr
 ```
 
-See [migration and ABI validation](MIGRATION-9.0.2.md) for native header/export
-checks and guidance when moving from FFmpeg 8.1.
+See [migration and ABI validation](MIGRATION-9.1.md) for native header/export
+checks and guidance when moving from FFmpeg 9.0.2 or 8.1.
 
 ## Repository layout
 

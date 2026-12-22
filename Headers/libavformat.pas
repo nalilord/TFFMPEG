@@ -398,6 +398,20 @@ const
   AVFMT_FLAG_SHORTEST     = $100000; ///< Stop muxing when the shortest stream stops.
 {$ENDIF}
   AVFMT_FLAG_AUTO_BSF     = $200000; ///< Add bitstream filters as requested by the muxer
+{$IFDEF FF_API_OLD_ID3V2_COMMENT}
+(**
+ * Also export ID3v2 COMM frames with a non-empty descriptor under the
+ * descriptor as metadata key, next to the "comment-<descriptor>-<lang>" key.
+ *
+ * Only applies to the ID3v2 tag read as container metadata, not to in-band
+ * or timed ID3 tags.
+ *
+ * @deprecated the bare descriptor key is ambiguous: a descriptor matching a
+ * known tag name (e.g. "album") is written back as that tag. Use the
+ * "comment-<descriptor>-<lang>" key instead.
+ *)
+  AVFMT_FLAG_LEGACY_ID3V2_COMM_KEYS = $400000;
+{$ENDIF}
 
   AV_FDEBUG_TS           = $0001;
   AV_FDEBUG_ID3V2        = $0002;
@@ -1405,8 +1419,20 @@ type
      * final image before presentation.
      *)
     height: Integer;
+{$IFDEF FF_API_STREAM_GROUP_ENTRIES}
+    (**
+     * Additional data associated with the grid.
+     *
+     * @deprecated, use @ref AVStreamGroup.coded_side_data.
+     *)
     coded_side_data: PAVPacketSideData;
+    (**
+     * Amount of entries in @ref coded_side_data.
+     *
+     * @deprecated, use @ref AVStreamGroup.nb_coded_side_data.
+     *)
     nb_coded_side_data: Integer;
+{$ENDIF}
   end;
 
 (**
@@ -1440,7 +1466,9 @@ type
     AV_STREAM_GROUP_PARAMS_TILE_GRID,
     AV_STREAM_GROUP_PARAMS_LCEVC,
     AV_STREAM_GROUP_PARAMS_TREF,
-    AV_STREAM_GROUP_PARAMS_DOLBY_VISION
+    AV_STREAM_GROUP_PARAMS_DOLBY_VISION,
+    AV_STREAM_GROUP_PARAMS_GAIN_MAP,
+    AV_STREAM_GROUP_PARAMS_ALPHA
   );
 (*
   PAVIAMFAudioElement = ^TAVIAMFAudioElement;
@@ -1463,6 +1491,20 @@ type
   end;
   PPAVStreamGroup = ^PAVStreamGroup;
   PAVStreamGroup = ^TAVStreamGroup;
+
+  TAVStreamGroupEntryType = (
+    AV_STREAM_GROUP_ENTRY_STREAM,
+    AV_STREAM_GROUP_ENTRY_STREAM_GROUP
+  );
+  PPAVStreamGroupEntry = ^PAVStreamGroupEntry;
+  PAVStreamGroupEntry = ^TAVStreamGroupEntry;
+  TAVStreamGroupEntry = record
+    type_: TAVStreamGroupEntryType;
+    case Integer of
+      0: (stream: PAVStream);
+      1: (stream_group: PAVStreamGroup);
+  end;
+
   TAVStreamGroup = record
     (**
      * A class for @ref avoptions. Set by avformat_stream_group_create().
@@ -1507,10 +1549,13 @@ type
      *)
     metadata: PAVDictionary;
 
+{$IFDEF FF_API_STREAM_GROUP_ENTRIES}
     (**
      * Number of elements in AVStreamGroup.streams.
      *
-     * Set by avformat_stream_group_add_stream() must not be modified by any other code.
+     * Set by avformat_stream_group_add_stream(), must not be modified by any other code.
+     *
+     * @deprecated Use AVStreamGroup.nb_entries.
      *)
     nb_streams: Integer; // Cardinal;
 
@@ -1524,8 +1569,11 @@ type
      * - muxing: entries are created by the user before avformat_write_header().
      *
      * Freed by libavformat in avformat_free_context().
+     *
+     * @deprecated Use AVStreamGroup.entries.
      *)
     streams: PPAVStream;
+{$ENDIF}
 
     (**
      * Stream group disposition - a combination of AV_DISPOSITION_* flags.
@@ -1536,6 +1584,40 @@ type
      * - muxing: may be set by the caller before avformat_write_header().
      *)
     disposition: Integer;
+
+    (**
+     * Number of elements in AVStreamGroup.entries.
+     *
+     * Set by avformat_stream_group_add_stream() or avformat_stream_group_add_stream_group(),
+     * must not be modified by any other code.
+     *)
+    nb_entries: Cardinal;
+
+    (**
+     * A list of streams or child groups in the group. New entries are created with
+     * avformat_stream_group_add_stream() or avformat_stream_group_add_stream_group().
+     *
+     * - demuxing: entries are created by libavformat on group creation.
+     *             If AVFMTCTX_NOHEADER is set in ctx_flags, then new entries may also
+     *             appear in av_read_frame().
+     * - muxing: entries are created by the user before avformat_write_header().
+     *
+     * Freed by libavformat in avformat_free_context().
+     *)
+    entries: PPAVStreamGroupEntry;
+
+    (**
+     * Additional data associated with the group.
+     *
+     * Should be allocated with av_packet_side_data_new() or
+     * av_packet_side_data_add(), and will be freed by avformat_free_context().
+     *)
+    coded_side_data: PAVPacketSideData;
+
+    (**
+     * Amount of entries in @ref coded_side_data.
+     *)
+    nb_coded_side_data: Integer;
   end;
 
   // TODO: check from libavcodec/packet_internal.h
@@ -2034,6 +2116,9 @@ type
 #define AVFMT_FLAG_SHORTEST   0x100000 ///< Stop muxing when the shortest stream stops.
 #endif
 #define AVFMT_FLAG_AUTO_BSF   0x200000 ///< Add bitstream filters as requested by the muxer
+#if FF_API_OLD_ID3V2_COMMENT
+#define AVFMT_FLAG_LEGACY_ID3V2_COMM_KEYS 0x400000
+#endif
 }
 
     (**
@@ -2488,6 +2573,15 @@ type
      *)
     duration_probesize: Int64;
     name: PAnsiChar;
+
+    (**
+     * Depth recursion limit,
+     *
+     * The maximum recursion depth that a Demuxer can open a Demuxer within itself.
+     *
+     * - demuxing: Set by user
+     *)
+    recursion_limit: Integer;
   end;
 
 function av_stream_get_parser(const s: PAVStream): PAVCodecParserContext; cdecl; external AVFORMAT_LIBNAME name _PU + 'av_stream_get_parser';
@@ -2678,6 +2772,31 @@ function avformat_new_stream(s: PAVFormatContext; const c: PAVCodec): PAVStream;
  * @see avformat_new_stream, avformat_stream_group_create.
  *)
 function avformat_stream_group_add_stream(stg: PAVStreamGroup; st: PAVStream): Integer; cdecl; external AVFORMAT_LIBNAME name _PU + 'avformat_stream_group_add_stream';
+
+(**
+ * Add an already allocated stream group to another stream group.
+ *
+ * When demuxing, it may be called by the demuxer in read_header(). If the
+ * flag AVFMTCTX_NOHEADER is set in s.ctx_flags, then it may also
+ * be called in read_packet().
+ *
+ * When muxing, may be called by the user before avformat_write_header() after
+ * having allocated a both the parent and child groups with
+ * avformat_stream_group_create().
+ *
+ * User is required to call avformat_free_context() to clean up the allocation
+ * by avformat_stream_group_add_stream_group().
+ *
+ * @param stg stream group belonging to a media file.
+ * @param group stream group in the media file to add to the group.
+ *
+ * @retval 0                 success
+ * @retval AVERROR(EEXIST)   the stream group was already in the group
+ * @retval "another negative error code" legitimate errors
+ *
+ * @see avformat_stream_group_create.
+ *)
+function avformat_stream_group_add_stream_group(stg, group: PAVStreamGroup): Integer; cdecl; external AVFORMAT_LIBNAME name _PU + 'avformat_stream_group_add_stream_group';
 
 {$IFDEF FF_API_AVSTREAM_SIDE_DATA}
 (**

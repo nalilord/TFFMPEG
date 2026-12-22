@@ -114,6 +114,7 @@ const
   AV_CPU_FLAG_SETEND   =    (1 shl 16);
   AV_CPU_FLAG_PMULL    =    (1 shl 17);
   AV_CPU_FLAG_EOR3     =    (1 shl 18);
+  AV_CPU_FLAG_ARM_AES  =    (1 shl 19);
 
   AV_CPU_FLAG_MMI      =    (1 shl 0);
   AV_CPU_FLAG_MSA      =    (1 shl 1);

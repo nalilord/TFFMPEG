@@ -84,12 +84,15 @@ type
     flags: Integer;
     max_packet_size: Integer;   (**< if non zero, the stream is packetized with this max packet size *)
     is_streamed: Integer;       (**< true if streamed (no seek possible), default = false *)
+    uses_network: Integer;      (**< true if this protocol or one nested in it uses the network *)
     is_connected: Integer;
     interrupt_callback: TAVIOInterruptCB;
     rw_timeout: Int64;          (**< maximum time to wait for (network) read/write operation completion, in mcs *)
     protocol_whitelist: PAnsiChar;
     protocol_blacklist: PAnsiChar;
     min_packet_size: Integer;   (**< if non zero, the stream is packetized with this min packet size *)
+    avfc: Pointer;              (**< AVFormatContext that opened this URLContext, or NULL for standalone use *)
+    prefer_libcurl: Integer;    (**< route http(s) opens through the libcurl protocol *)
   end;
 
   PPInteger = ^PInteger;

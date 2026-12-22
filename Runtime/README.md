@@ -1,18 +1,18 @@
 # FFmpeg runtime setup
 
 This source-only repository does not distribute FFmpeg binaries. Install matching
-FFmpeg 9.0.2 shared libraries separately. DLL directories, downloaded archives and
+FFmpeg 9.1 shared libraries separately. DLL directories, downloaded archives and
 native build outputs are ignored by Git.
 
 | Library | Windows DLL | Version |
 | --- | --- | --- |
-| avcodec | avcodec-63.dll | 63.1.102 |
-| avformat | avformat-63.dll | 63.1.102 |
-| avutil | avutil-61.dll | 61.1.102 |
-| swresample | swresample-7.dll | 7.1.102 |
-| avdevice | avdevice-63.dll | 63.1.102 |
-| avfilter | avfilter-12.dll | 12.1.102 |
-| swscale | swscale-10.dll | 10.1.102 |
+| avcodec | avcodec-63.dll | 63.24.100 |
+| avformat | avformat-63.dll | 63.16.100 |
+| avutil | avutil-61.dll | 61.19.100 |
+| swresample | swresample-7.dll | 7.6.100 |
+| avdevice | avdevice-63.dll | 63.5.100 |
+| avfilter | avfilter-12.dll | 12.8.100 |
+| swscale | swscale-10.dll | 10.5.100 |
 
 Place the seven DLLs under `Runtime/Win64/` or `Runtime/Win32/` for `build.sh` to
 stage them beside executables. An application using only audio wrappers normally
@@ -22,27 +22,27 @@ transitive dependencies. Never mix architectures or ABI versions.
 ## Win64 reference package
 
 The bindings have been tested with the Gyan full shared release:
-[FFmpeg 9.0.2 full shared](https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build-shared.7z).
+[FFmpeg 9.1 full shared](https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z).
 Extract its `bin/*.dll` files into `Runtime/Win64/`. Keep the provider's license,
 configuration and source information when deploying its binaries. This package
 is GPL v3 and includes optional external codecs/filters.
 
 Archive SHA-256:
-`4d2060a8b34a940aa47d785142055bb92a63053781e55f2ace4546edd519a8f5`
+`6bc6f09cd4379ed914489728044c1e0115861a9d47f7a1c07d71b8bec02708d7`
 
 ## Win32 build recipe
 
-`Tools/build-runtime-win32.sh` builds upstream tag `n9.0.2` using LLVM-MinGW, native
+`Tools/build-runtime-win32.sh` builds upstream tag `n9.1` using LLVM-MinGW, native
 Windows Schannel HTTPS and built-in codecs/filters. External codec libraries are
 disabled by default. This default configuration is LGPL v2.1 or later and uses Windows/UCRT system
 libraries without GCC/LLVM runtime DLLs. Its optional codec/filter coverage differs
 from the Win64 reference package. Older Windows releases are not qualified here.
 
-Download the source archive to `Downloads/ffmpeg-n9.0.2.tar.gz`:
-[FFmpeg n9.0.2 source](https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.0.2.tar.gz).
+Download the source archive to `Downloads/ffmpeg-n9.1.tar.gz`:
+[FFmpeg n9.1 source](https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.1.tar.gz).
 
 Source archive SHA-256, checked by the build script:
-`6e374ed621e48faa40639307dff48ba6fe574a509977956d2cce9669b7cc27e9`
+`0ac7c9b9806b58eda00a528dcba316a2f33d291d949438900efa811d04b051bd`
 
 The reference toolchain is
 [LLVM-MinGW UCRT 20261020](https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz).
@@ -83,7 +83,7 @@ LLVM_MINGW_DIR=/path/to/llvm-mingw \
 ```
 
 Stage all seven matching DLLs together after successful building. This remains
-an FFmpeg n9.0.2 build with the same pinned library ABI versions. zlib is statically
+an FFmpeg n9.1 build with the same pinned library ABI versions. zlib is statically
 linked; its license is additional to the FFmpeg/runtime licenses. The general media facade requires avcodec,
 avformat, avutil, swresample and swscale; it does not import avdevice or avfilter.
 PNG availability alone does not establish H.264/Opus or device support.

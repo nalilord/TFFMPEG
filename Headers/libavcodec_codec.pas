@@ -88,6 +88,10 @@ const
  *)
   AV_CODEC_CAP_DR1                 = (1 shl  1);
 (**
+ * Encoder can be reconfigured by passing new initialization parameters.
+ *)
+  AV_CODEC_CAP_ENCODER_RECONF      = (1 shl  2);
+(**
  * Encoder or decoder requires flushing with NULL input at the end in order to
  * give the complete and correct output.
  *

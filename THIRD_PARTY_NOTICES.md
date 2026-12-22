@@ -3,7 +3,7 @@
 ## Pascal headers
 
 `Headers/` contains FFmpeg Pascal translations based on DelphiFFmpeg.com, updated
-to target FFmpeg 9.0.2. The original per-file copyrights, redistribution conditions
+to target FFmpeg 9.1. The original per-file copyrights, redistribution conditions
 and disclaimers are retained. Some files also retain FFmpeg's upstream LGPL
 notices. The wrapper license does not replace these notices.
 

@@ -390,6 +390,19 @@ function avio_check(const url: PAnsiChar; flags: Integer): Integer; cdecl; exter
 function avio_open_dir(s: PPAVIODirContext; const url: PAnsiChar; options: PPAVDictionary): Integer; cdecl; external AVFORMAT_LIBNAME name _PU + 'avio_open_dir';
 
 (**
+ * Open directory for reading, with an interrupt callback for the protocol.
+ *
+ * @param s       directory read context. Pointer to a NULL pointer must be passed.
+ * @param url     directory to be listed.
+ * @param int_cb  an interrupt callback to be used at the protocols level, may be NULL.
+ * @param options A dictionary filled with protocol-private options. On return
+ *                this parameter will be destroyed and replaced with a dictionary
+ *                containing options that were not found. May be NULL.
+ * @return >=0 on success or negative on error.
+ *)
+function avio_open_dir2(s: PPAVIODirContext; const url: PAnsiChar; const int_cb: PAVIOInterruptCB; options: PPAVDictionary): Integer; cdecl; external AVFORMAT_LIBNAME name _PU + 'avio_open_dir2';
+
+(**
  * Get next directory entry.
  *
  * Returned entry must be freed with avio_free_directory_entry(). In particular

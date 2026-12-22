@@ -485,6 +485,7 @@ const
   FF_BUG_MS               = 8192; ///< Work around various bugs in Microsoft's broken decoders.
   FF_BUG_TRUNCATED        = 16384;
   FF_BUG_IEDGE            = 32768;
+  FF_BUG_H264_DP_NNZ      = 65536; ///< H.264: JM's nC derivation for partitioned slices.
 
   // AVCodecContext.dct_algo
   FF_DCT_AUTO    = 0;
@@ -494,6 +495,7 @@ const
   FF_DCT_ALTIVEC = 5;
   FF_DCT_FAAN    = 6;
   FF_DCT_NEON    = 7;
+  FF_DCT_RVV     = 8; ///< RISC-V Vector forward DCT, when available
 
   // AVCodecContext.idct_algo
   FF_IDCT_AUTO          = 0;
@@ -1502,7 +1504,8 @@ type
 
     (**
      * Number of samples to skip after a discontinuity
-     * - decoding: unused
+     * - decoding: may be set by the user, a decoder may raise it to the
+     *             pre-roll it needs
      * - encoding: set by libavcodec
      *)
     seek_preroll: Integer;
@@ -1735,6 +1738,7 @@ type
 #define FF_BUG_MS               8192 ///< Work around various bugs in Microsoft's broken decoders.
 #define FF_BUG_TRUNCATED       16384
 #define FF_BUG_IEDGE           32768
+#define FF_BUG_H264_DP_NNZ     65536 ///< H.264: JM's nC derivation for partitioned slices.
 }
 
     (**
@@ -1916,6 +1920,7 @@ type
 #define FF_DCT_ALTIVEC 5
 #define FF_DCT_FAAN    6
 #define FF_DCT_NEON    7
+#define FF_DCT_RVV     8
 }
 
     (**
@@ -2469,6 +2474,16 @@ type
     decoded_side_data: PPAVFrameSideData;
     nb_decoded_side_data: Integer;
     alpha_mode: TAVAlphaMode;
+
+    (**
+     * Skip prediction (intra prediction and motion compensation) for
+     * selected frames. When skip_pred and skip_idct both discard a frame,
+     * the decoder may skip all pixel operations for it and output it with
+     * valid metadata and undefined pixels.
+     * - encoding: unused
+     * - decoding: Set by user.
+     *)
+    skip_pred: TAVDiscard;
 end;
 
 (**
@@ -2724,6 +2739,32 @@ function avcodec_parameters_to_context(codec: PAVCodecContext; const par: PAVCod
  *      av_dict_set(), av_opt_set(), av_opt_find(), avcodec_parameters_to_context()
  *)
 function avcodec_open2(avctx: PAVCodecContext; const codec: PAVCodec; options: PPAVDictionary): Integer; cdecl; external AVCODEC_LIBNAME name _PU + 'avcodec_open2';
+
+(**
+ * Try to reconfigure the encoder with the provided dictionary. May only be used
+ * if a codec with AV_CODEC_CAP_ENCODER_RECONF has been opened.
+ *
+ * Not all options can be changed, and it depends on the encoder. If any of the
+ * options can't be applied (Either because the option can't be changed, because
+ * invalid values for them were passed, or other errors), it is not guaranteed that
+ * the state of the encoder is the same as prior to calling this function, but in
+ * most cases it should.
+ * Unapplied options will remain in *dict, and owned by the caller.
+ *
+ * @param avctx   The context to reconfigure.
+ * @param options A dictionary filled with AVCodecContext and codec-private
+ *                options, which are set on top of the options already set in
+ *                avctx. Can't be NULL.
+ *
+ * @retval 0                         success
+ * @retval AVERROR_OPTION_NOT_FOUND  an entry with an invalid key was passed. The
+ *                                   context is untouched.
+ * @retval AVERROR(EINVAL)           an entry with an invalid value or an invalid
+ *                                   argument was passed.
+ * @retval AVERROR(ENOSYS)           unsupported encoder. The context is untouched.
+ * @retval "another negative error code" other errors.
+ *)
+function avcodec_encode_reconfigure(avctx: PAVCodecContext; options: PPAVDictionary): Integer; cdecl; external AVCODEC_LIBNAME name _PU + 'avcodec_encode_reconfigure';
 
 {$IFDEF FF_API_AVCODEC_CLOSE}
 (**
@@ -3054,7 +3095,8 @@ type
     AV_CODEC_CONFIG_CHANNEL_LAYOUT, ///< AVChannelLayout, terminated by begin 0 end
     AV_CODEC_CONFIG_COLOR_RANGE,    ///< AVColorRange, terminated by AVCOL_RANGE_UNSPECIFIED
     AV_CODEC_CONFIG_COLOR_SPACE,    ///< AVColorSpace, terminated by AVCOL_SPC_UNSPECIFIED
-    AV_CODEC_CONFIG_ALPHA_MODE
+    AV_CODEC_CONFIG_ALPHA_MODE,     ///< AVAlphaMode, terminated by AVALPHA_MODE_UNSPECIFIED
+    AV_CODEC_CONFIG_CHROMA_LOCATION ///< AVChromaLocation, terminated by AVCHROMA_LOC_UNSPECIFIED
   );
 
 (**

@@ -547,6 +547,15 @@ type
      *)
     AV_PIX_FMT_OHCODEC,
 
+    (**
+     * CUDA block-linear (opaque). data[0] is a CUarray in block-linear layout,
+     * e.g. from NVDEC opaque decode. Use for zero-copy to NVENC (CUDA array input).
+     *)
+    AV_PIX_FMT_CUARRAY,
+
+    AV_PIX_FMT_XYZP12LE,       ///< planar XYZ 4:4:4, 36 bpp, 2-byte little-endian components, the 4 lower bits are set to 0
+    AV_PIX_FMT_XYZP12BE,       ///< planar XYZ 4:4:4, 36 bpp, 2-byte big-endian components, the 4 lower bits are set to 0
+
     AV_PIX_FMT_NB         ///< number of pixel formats, DO NOT USE THIS if you want to link with shared libav* because the number of formats might differ between versions
   );
 
@@ -637,6 +646,7 @@ const
   AV_PIX_FMT_YUVA444P16 = AV_PIX_FMT_YUVA444P16LE;
 
   AV_PIX_FMT_XYZ12      = AV_PIX_FMT_XYZ12LE;
+  AV_PIX_FMT_XYZP12     = AV_PIX_FMT_XYZP12LE;
   AV_PIX_FMT_NV20       = AV_PIX_FMT_NV20LE;
   AV_PIX_FMT_AYUV64     = AV_PIX_FMT_AYUV64LE;
   AV_PIX_FMT_P010       = AV_PIX_FMT_P010LE;

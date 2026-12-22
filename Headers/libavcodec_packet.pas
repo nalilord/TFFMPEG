@@ -116,6 +116,12 @@ type
     AV_PKT_DATA_EXIF,
     AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5,
     AV_PKT_DATA_HEVC_CONF,
+    (**
+     * Parameters describing how to combine this gain map with its base image
+     * to form an alternate rendition. The payload is the AVGainMapParams
+     * struct defined in libavutil/gain_map.h.
+     *)
+    AV_PKT_DATA_GAIN_MAP_PARAMS,
     AV_PKT_DATA_NB
   );
 

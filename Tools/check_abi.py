@@ -23,21 +23,22 @@ if a.bds_dir is None:
 root = Path(__file__).resolve().parent.parent
 out = root/'Bin'/('abi-'+a.arch.lower())
 out.mkdir(parents=True, exist_ok=True)
-units = ['libavcodec','libavcodec_codec','libavcodec_codec_par','libavcodec_codec_id',
+units = ['libavcodec','libavcodec_bsf','libavcodec_codec','libavcodec_codec_par','libavcodec_codec_id',
          'libavcodec_codec_defs','libavcodec_packet','libavformat','libavformat_avio',
          'libavutil','libavutil_frame','libavutil_buffer','libavutil_channel_layout',
          'libavutil_dict','libavutil_rational','libavutil_log','libavutil_opt',
          'libavutil_hwcontext','libavutil_pixfmt','libavutil_samplefmt',
          'libavfilter','libavfilter_buffersrc','libavfilter_buffersink','libswscale']
-headers = ['libavcodec/avcodec.h','libavformat/avformat.h','libavutil/frame.h',
+headers = ['libavcodec/avcodec.h','libavcodec/bsf.h','libavformat/avformat.h','libavutil/frame.h',
            'libavutil/opt.h','libavutil/hwcontext.h','libavfilter/avfilter.h',
            'libavfilter/buffersrc.h','libavfilter/buffersink.h','libswscale/swscale.h']
 types = ['AVRational','AVPacket','AVPacketSideData','AVFrame','AVFrameSideData',
          'AVCodec','AVCodecParameters','AVCodecContext','AVCodecParser','AVCodecParserContext',
+         'AVBitStreamFilter','AVBSFContext','AVBitStreamFilterContext','AVBitStreamFilterGraph',
          'AVBufferRef','AVChannelLayout','AVChannelCustom','AVDictionaryEntry',
          'AVClass','AVOption','AVIOContext','AVIOInterruptCB','AVFormatContext',
          'AVInputFormat','AVOutputFormat','AVStream','AVProgram','AVChapter',
-         'AVStreamGroup','AVStreamGroupTileGrid','AVStreamGroupLayeredVideo','AVStreamGroupTREF',
+         'AVStreamGroup','AVStreamGroupEntry','AVStreamGroupTileGrid','AVStreamGroupLayeredVideo','AVStreamGroupTREF',
          'AVFilter','AVFilterContext','AVFilterLink','AVFilterGraph','AVFilterInOut',
          'AVBufferSrcParameters','SwsContext','SwsVector','SwsFilter']
 includes = '\n'.join('#include <'+h+'>' for h in headers)

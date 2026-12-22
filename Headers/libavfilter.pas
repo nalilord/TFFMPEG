@@ -229,6 +229,12 @@ type
     color_spaces: PAVFilterFormats;  ///< AVColorSpace
     color_ranges: PAVFilterFormats;  ///< AVColorRange
     alpha_modes: PAVFilterFormats;
+
+    (**
+     * List of supported chroma sample locations, only for video with
+     * subsampled chroma.
+     *)
+    chroma_locations: PAVFilterFormats; ///< AVChromaLocation
   end;
 
   TFormatsUnion = record
@@ -528,6 +534,11 @@ type
     side_data: PPAVFrameSideData;
     nb_side_data: Integer;
     alpha_mode: TAVAlphaMode;
+
+    (**
+     * Agreed upon chroma sample location, for video with subsampled chroma.
+     *)
+    chroma_location: TAVChromaLocation;
 
     (*****************************************************************
      * All fields below this line are not part of the public API. They

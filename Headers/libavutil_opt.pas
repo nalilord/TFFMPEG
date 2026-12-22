@@ -1168,6 +1168,7 @@ const
   AV_OPT_SERIALIZE_SKIP_DEFAULTS   = $00000001;  ///< Serialize options that are not set to default values only.
   AV_OPT_SERIALIZE_OPT_FLAGS_EXACT = $00000002;  ///< Serialize options that exactly match opt_flags only.
   AV_OPT_SERIALIZE_SEARCH_CHILDREN = $00000004;  ///< Serialize options in possible children of the given object.
+  AV_OPT_SERIALIZE_OPT_FLAGS_EXCLUDE = $00000008; ///< Serialize options with flags not in opt_flags.
 
 (**
  * Serialize object's options.

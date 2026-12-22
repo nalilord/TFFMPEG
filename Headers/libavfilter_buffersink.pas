@@ -167,6 +167,8 @@ function av_buffersink_get_h(const ctx: PAVFilterContext): Integer; cdecl; exter
 //AVRational       av_buffersink_get_sample_aspect_ratio (const AVFilterContext *ctx);
 function av_buffersink_get_colorspace(const ctx: PAVFilterContext): TAVColorSpace; cdecl; external AVFILTER_LIBNAME name _PU + 'av_buffersink_get_colorspace';
 function av_buffersink_get_color_range(const ctx: PAVFilterContext): TAVColorRange; cdecl; external AVFILTER_LIBNAME name _PU + 'av_buffersink_get_color_range';
+function av_buffersink_get_alpha_mode(const ctx: PAVFilterContext): TAVAlphaMode; cdecl; external AVFILTER_LIBNAME name _PU + 'av_buffersink_get_alpha_mode';
+function av_buffersink_get_chroma_location(const ctx: PAVFilterContext): TAVChromaLocation; cdecl; external AVFILTER_LIBNAME name _PU + 'av_buffersink_get_chroma_location';
 
 function av_buffersink_get_channels(const ctx: PAVFilterContext): Integer; cdecl; external AVFILTER_LIBNAME name _PU + 'av_buffersink_get_channels';
 function av_buffersink_get_ch_layout(const ctx: PAVFilterContext; ch_layout: PAVChannelLayout): Integer; cdecl; external AVFILTER_LIBNAME name _PU + 'av_buffersink_get_ch_layout';
