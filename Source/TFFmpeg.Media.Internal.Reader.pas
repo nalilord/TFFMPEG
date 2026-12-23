@@ -460,8 +460,6 @@ var
   Streams: TMediaStreams;
   I, Code: Integer;
   PresentationStart: TMediaTime;
-  DelayBase: TAVRational;
-  DelayTicks: Int64;
 begin
   inherited Create;
   FPendingDecoder:=-1;
@@ -523,23 +521,8 @@ begin
     if ((Streams[I].Index = FStreamIndexes[0]) OR (Streams[I].Index = FStreamIndexes[1])) AND Streams[I].StartTime.Valid then
     begin
       PresentationStart:=Streams[I].StartTime;
-      Stream:=PPtrIdx(FInput.FormatContext.streams, Streams[I].Index);
-      if (Streams[I].Kind = mkAudio) AND (Stream.codecpar.initial_padding > 0) AND
-        (UTF8PtrToString(FInput.FormatContext.iformat.name) = 'matroska,webm') then
-      begin
-        // Matroska subtracts CodecDelay from packet times. Native decoding then
-        // trims those samples and advances PTS. Normalize the presentation start,
-        // not the priming packet start; do not trim the PCM a second time.
-        DelayBase.num:=1;
-        DelayBase.den:=Stream.codecpar.sample_rate;
-        if Stream.codecpar.codec_id = AV_CODEC_ID_OPUS then
-          DelayBase.den:=48000;
-        if DelayBase.den > 0 then
-        begin
-          DelayTicks:=av_rescale_q(Stream.codecpar.initial_padding, DelayBase, Stream.time_base);
-          PresentationStart:=PresentationStart.Add(TMediaTime.FromTicks(DelayTicks, PublicRate(Stream.time_base)));
-        end;
-      end;
+      // libavformat already advances the start time past encoder priming that the
+      // decoder trims. Adding the codec delay here would shift every timestamp.
       if NOT FOrigin.Valid OR (PresentationStart.Compare(FOrigin) < 0) then
         FOrigin:=PresentationStart;
     end;

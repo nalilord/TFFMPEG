@@ -109,7 +109,8 @@ end;
 
 Copied video can only start at a keyframe. A clip therefore begins at the last
 keyframe at or before the requested start and reports it as `ActualStart`; its
-end stays at the requested position. Use `ConvertFile` when re-encoding is acceptable.
+end stays at the requested position. Use `ConvertFile` when the
+start must be exact.
 
 Subtitles, attachments, data and cover art that the target container cannot hold
 are skipped and listed in `SkippedStreams`; unsupported audio or video fails. Set
@@ -158,7 +159,8 @@ begin
 end;
 ```
 
-For coordinated audio/video conversion, choose the output size and preset:
+For audio/video, the presets keep the displayed size and frame rate of the source
+and encode at constant quality. Set `Start` and `Duration` for an exact clip:
 
 ```pascal
 uses
@@ -170,12 +172,21 @@ var
   Settings: TMediaAVConvertSettings;
   Converted: TMediaConversionResult;
 begin
-  Settings:=TMediaAVConvertSettings.H264OpusMatroska(
-    1280, 720, TMediaRate.Create(30000, 1001));
+  Settings:=TMediaAVConvertSettings.H264OpusMatroska;
+  Settings.Start:=TMediaTime.FromSeconds(12.5);
+  Settings.Duration:=TMediaTime.FromSeconds(10);
   Converted:=TFFmpegMedia.ConvertFile('input.mp4', 'output.mkv', Settings);
   WriteLn('Video frames: ', Converted.VideoFrames);
 end;
 ```
+
+The clip starts with the picture displayed at `Start`, and audio is cut to the
+sample, as precisely as the source timestamps allow (0.5 ms in Matroska); both begin
+at zero. `ConvertAudio` settings accept the same range.
+
+To choose the format yourself, use
+`H264OpusMatroska(1280, 720, TMediaRate.Create(30000, 1001))`, which encodes at a fixed 2 Mbit/s unless changed. Setting only a width or height
+keeps the aspect ratio.
 
 Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use

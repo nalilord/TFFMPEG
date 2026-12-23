@@ -24,6 +24,10 @@ function EncodeImage(const AFrame: IMediaVideoFrame; const ASettings: TMediaImag
 procedure SaveImageFile(const AFrame: IMediaVideoFrame; const AFilename: String; const ASettings: TMediaImageWriteSettings;
   const AToken: IMediaCancellationToken);
 
+// Even output dimensions for a stream as displayed. Zero in either argument
+// derives it from the other one, or from the source when both are zero.
+procedure ResolveOutputSize(const AStream: TMediaStreamInfo; AGeometry: TMediaImageGeometry; var AWidth, AHeight: Integer);
+
 implementation
 
 uses
@@ -107,6 +111,53 @@ begin
     raise EFFmpegMediaError.Create(mecUnsupported, 'Render image', 'Only orthogonal quarter-turn rotations and mirroring are supported');
 end;
 
+procedure DisplaySize(AWidth, AHeight: Integer; const AStream: TMediaStreamInfo; AGeometry: TMediaImageGeometry;
+  out ADisplayWidth, ADisplayHeight: Double; out A, B, C, D: Integer);
+var
+  SwapValue: Double;
+begin
+  ADisplayWidth:=AWidth;
+  ADisplayHeight:=AHeight;
+  A:=1;
+  B:=0;
+  C:=0;
+  D:=1;
+  if AGeometry = migDisplay then
+  begin
+    if AStream.PixelAspect.Known then
+      ADisplayWidth:=ADisplayWidth * AStream.PixelAspect.Numerator / AStream.PixelAspect.Denominator;
+    Orientation(AStream.DisplayTransform, A, B, C, D);
+  end;
+  if A = 0 then
+  begin
+    SwapValue:=ADisplayWidth;
+    ADisplayWidth:=ADisplayHeight;
+    ADisplayHeight:=SwapValue;
+  end;
+end;
+
+procedure ResolveOutputSize(const AStream: TMediaStreamInfo; AGeometry: TMediaImageGeometry; var AWidth, AHeight: Integer);
+var
+  DisplayWidth, DisplayHeight: Double;
+  A, B, C, D: Integer;
+begin
+  if (AWidth > 0) AND (AHeight > 0) then
+    Exit;
+  CheckDimensions(AStream.Width, AStream.Height);
+  DisplaySize(AStream.Width, AStream.Height, AStream, AGeometry, DisplayWidth, DisplayHeight, A, B, C, D);
+  if AHeight > 0 then
+    AWidth:=2 * Dimension(AHeight * DisplayWidth / DisplayHeight / 2)
+  else
+  if AWidth > 0 then
+    AHeight:=2 * Dimension(AWidth * DisplayHeight / DisplayWidth / 2)
+  else
+  begin
+    AWidth:=2 * Dimension(DisplayWidth / 2);
+    AHeight:=2 * Dimension(DisplayHeight / 2);
+  end;
+  CheckDimensions(AWidth, AHeight);
+end;
+
 function AllocateImage(AWidth, AHeight: Integer): PAVFrame;
 var
   Required, Code: Integer;
@@ -136,7 +187,7 @@ function RenderImageControlled(const AFrame: IMediaVideoFrame; const AStream: TM
 var
   Source, Scaled, Destination: PAVFrame;
   Backing: TBytes;
-  DisplayWidth, DisplayHeight, ScaleFactor, SwapValue: Double;
+  DisplayWidth, DisplayHeight, ScaleFactor: Double;
   Width, Height, ContentWidth, ContentHeight, ScaleWidth, ScaleHeight: Integer;
   A, B, C, D, MinX, MinY, OffsetX, OffsetY: Integer;
   X, Y, U, V, SourceX, SourceY, Channel, Alpha: Integer;
@@ -153,24 +204,7 @@ begin
     CheckSDR(Source);
     if SameText(AStream.Color.Transfer, 'smpte2084') OR SameText(AStream.Color.Transfer, 'arib-std-b67') then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Render image', 'HDR to SDR requires unsupported tone mapping');
-    DisplayWidth:=Source.width;
-    DisplayHeight:=Source.height;
-    A:=1;
-    B:=0;
-    C:=0;
-    D:=1;
-    if ASettings.Geometry = migDisplay then
-    begin
-      if AStream.PixelAspect.Known then
-        DisplayWidth:=DisplayWidth * AStream.PixelAspect.Numerator / AStream.PixelAspect.Denominator;
-      Orientation(AStream.DisplayTransform, A, B, C, D);
-    end;
-    if A = 0 then
-    begin
-      SwapValue:=DisplayWidth;
-      DisplayWidth:=DisplayHeight;
-      DisplayHeight:=SwapValue;
-    end;
+    DisplaySize(Source.width, Source.height, AStream, ASettings.Geometry, DisplayWidth, DisplayHeight, A, B, C, D);
     Width:=ASettings.Width;
     Height:=ASettings.Height;
     if (Width = 0) AND (Height = 0) then
