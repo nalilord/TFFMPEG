@@ -8,10 +8,17 @@ uses
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Images;
 
+const
+  MEDIA_AUTO_THREADS = -1;
+
 type
   TMediaWriterState = (mwsConfiguring, mwsWriting, mwsFinished, mwsAborted, mwsFailed);
   TMediaWriterTiming = (mwtGenerate, mwtPreserve);
   TMediaFrameIndices = Array of Int64;
+  // Constant quality gives each picture the bits it needs. Equal levels look
+  // similar across codecs; newer codecs usually need fewer bits for them.
+  // mvqBitRate targets BitRate instead.
+  TMediaVideoQuality = (mvqBitRate, mvqCompact, mvqBalanced, mvqHigh, mvqVeryHigh);
 
   TMediaVideoEncoding = record
   private
@@ -22,6 +29,8 @@ type
     FFrameRate: TMediaRate;
     FPixelAspect: TMediaRate;
     FBitRate: Int64;
+    FQuality: TMediaVideoQuality;
+    FThreads: Integer;
     FOptions: TMediaOptions;
     FIntraFrames: TMediaFrameIndices;
     FClosedGOP: Boolean;
@@ -31,6 +40,10 @@ type
     procedure SetIntraFrames(const AValue: TMediaFrameIndices);
   public
     class function H264(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
+    // High constant quality with automatic threading: libx265, libsvtav1, libvpx-vp9.
+    class function HEVC(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
+    class function AV1(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
+    class function VP9(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
     property Enabled: Boolean read FEnabled write FEnabled;
     property EncoderName: String read FEncoderName write FEncoderName;
     property Width: Integer read FWidth write FWidth;
@@ -39,6 +52,11 @@ type
     // Unknown retains square pixels, preserving existing writer behavior.
     property PixelAspect: TMediaRate read FPixelAspect write FPixelAspect;
     property BitRate: Int64 read FBitRate write FBitRate;
+    // Supported by libx264, libx265, libsvtav1, libaom-av1 and libvpx-vp9. An
+    // explicit crf or qp encoder option takes precedence over the level.
+    property Quality: TMediaVideoQuality read FQuality write FQuality;
+    // Zero uses one encoder thread, MEDIA_AUTO_THREADS lets the encoder choose.
+    property Threads: Integer read FThreads write FThreads;
     property Options: TMediaOptions read GetOptions write SetOptions;
     // Sorted, distinct zero-based submission indices requesting intra pictures.
     // The encoder determines random-access semantics; inspect output when required.
@@ -63,6 +81,9 @@ type
     class function PCM(ASampleRate, AChannels: Integer): TMediaAudioEncoding; static;
     class function Opus(AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaAudioEncoding; static;
     class function AAC(ASampleRate: Integer = 48000; AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaAudioEncoding; static;
+    class function MP3(ASampleRate: Integer = 48000; AChannels: Integer = 2; ABitRate: Int64 = 192000): TMediaAudioEncoding; static;
+    // Lossless 16-bit.
+    class function FLAC(ASampleRate, AChannels: Integer): TMediaAudioEncoding; static;
     property Enabled: Boolean read FEnabled write FEnabled;
     property EncoderName: String read FEncoderName write FEncoderName;
     property SampleRate: Integer read FSampleRate write FSampleRate;
@@ -89,6 +110,8 @@ type
     class function H264MP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaWriterSettings; static;
     class function PCMWave(ASampleRate, AChannels: Integer): TMediaWriterSettings; static;
     class function OggOpus(AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaWriterSettings; static;
+    class function MP3(ASampleRate: Integer = 48000; AChannels: Integer = 2; ABitRate: Int64 = 192000): TMediaWriterSettings; static;
+    class function FLAC(ASampleRate, AChannels: Integer): TMediaWriterSettings; static;
     procedure Validate;
     property MuxerName: String read FMuxerName write FMuxerName;
     property Video: TMediaVideoEncoding read FVideo write FVideo;
@@ -223,6 +246,30 @@ begin
   Result.FBitRate:=2000000;
 end;
 
+class function TMediaVideoEncoding.HEVC(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding;
+begin
+  Result:=H264(AWidth, AHeight, AFrameRate);
+  Result.FEncoderName:='libx265';
+  Result.FQuality:=mvqHigh;
+  Result.FThreads:=MEDIA_AUTO_THREADS;
+end;
+
+class function TMediaVideoEncoding.AV1(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding;
+begin
+  Result:=HEVC(AWidth, AHeight, AFrameRate);
+  Result.FEncoderName:='libsvtav1';
+end;
+
+class function TMediaVideoEncoding.VP9(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding;
+begin
+  Result:=HEVC(AWidth, AHeight, AFrameRate);
+  Result.FEncoderName:='libvpx-vp9';
+  // libvpx defaults to a very slow mode that hardly uses more than one core.
+  SetLength(Result.FOptions, 2);
+  Result.FOptions[0]:=TMediaOption.Create(mosEncoder, 'cpu-used', '3');
+  Result.FOptions[1]:=TMediaOption.Create(mosEncoder, 'row-mt', '1');
+end;
+
 function TMediaVideoEncoding.GetOptions: TMediaOptions;
 begin
   Result:=Copy(FOptions);
@@ -266,6 +313,19 @@ begin
   Result.FBitRate:=ABitRate;
 end;
 
+class function TMediaAudioEncoding.MP3(ASampleRate, AChannels: Integer; ABitRate: Int64): TMediaAudioEncoding;
+begin
+  Result:=PCM(ASampleRate, AChannels);
+  Result.FEncoderName:='libmp3lame';
+  Result.FBitRate:=ABitRate;
+end;
+
+class function TMediaAudioEncoding.FLAC(ASampleRate, AChannels: Integer): TMediaAudioEncoding;
+begin
+  Result:=PCM(ASampleRate, AChannels);
+  Result.FEncoderName:='flac';
+end;
+
 function TMediaAudioEncoding.GetOptions: TMediaOptions;
 begin
   Result:=Copy(FOptions);
@@ -297,6 +357,20 @@ begin
   // support is queryable before IO, unlike the generic ogg muxer's extra codecs.
   Result.FMuxerName:='opus';
   Result.FAudio:=TMediaAudioEncoding.Opus(AChannels, ABitRate);
+end;
+
+class function TMediaWriterSettings.MP3(ASampleRate, AChannels: Integer; ABitRate: Int64): TMediaWriterSettings;
+begin
+  Result:=Default(TMediaWriterSettings);
+  Result.FMuxerName:='mp3';
+  Result.FAudio:=TMediaAudioEncoding.MP3(ASampleRate, AChannels, ABitRate);
+end;
+
+class function TMediaWriterSettings.FLAC(ASampleRate, AChannels: Integer): TMediaWriterSettings;
+begin
+  Result:=Default(TMediaWriterSettings);
+  Result.FMuxerName:='flac';
+  Result.FAudio:=TMediaAudioEncoding.FLAC(ASampleRate, AChannels);
 end;
 
 function TMediaWriterSettings.GetOptions: TMediaOptions;
@@ -334,8 +408,12 @@ begin
     if (FVideo.Width < 2) OR (FVideo.Height < 2) OR (Int64(FVideo.Width) * FVideo.Height > MEDIA_MAX_PIXELS) OR
       ((FVideo.Width MOD 2) <> 0) OR ((FVideo.Height MOD 2) <> 0) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'YUV420 output requires positive even dimensions within 64 million pixels');
-    if NOT FVideo.FrameRate.Known OR (FVideo.FrameRate.Value > 240) OR (FVideo.BitRate < 1) OR (FVideo.BitRate > 1000000000) then
+    if NOT FVideo.FrameRate.Known OR (FVideo.FrameRate.Value > 240) OR
+      ((FVideo.Quality = mvqBitRate) AND ((FVideo.BitRate < 1) OR (FVideo.BitRate > 1000000000))) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate of 1-1000000000 bits/s');
+    if (FVideo.Quality < Low(TMediaVideoQuality)) OR (FVideo.Quality > High(TMediaVideoQuality)) OR
+      (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level and at most 64 threads');
     ValidateOptions(FVideo.Options, mosEncoder);
     for I:=0 to Length(FVideo.FIntraFrames) - 1 do
     begin

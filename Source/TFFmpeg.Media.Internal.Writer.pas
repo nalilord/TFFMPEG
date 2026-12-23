@@ -56,6 +56,11 @@ const
   AUDIO_INPUT_CHUNK = 4096;
 
 type
+  TVideoInterval = record
+    PTS: Int64;
+    Duration: Int64;
+  end;
+
   TMediaWriterSession = class(TInterfacedObject, IMediaWriter)
   private
     FSettings: TMediaWriterSettings;
@@ -72,6 +77,8 @@ type
     FIntraFrames: TMediaFrameIndices;
     FNextIntraFrame: Integer;
     FLastVideoPTS: Int64;
+    // Pictures inside the encoder, bounded by its lookahead.
+    FVideoIntervals: Array of TVideoInterval;
     FAudioSamples: Int64;
     FAudioInputSamples: Int64;
     FAudioAnchor: TMediaTime;
@@ -83,6 +90,9 @@ type
     FInputFormat: TMediaSampleFormat;
     procedure CheckNative(ACode: Integer; ACategory: TMediaErrorCategory; const AOperation: String);
     procedure ConfigureVideo;
+    function VideoOptions: TMediaOptions;
+    procedure TagVideo;
+    procedure RestoreDuration;
     procedure ConfigureAudio;
     procedure ConfigureMovieClock(var AOptions: PAVDictionary);
     procedure OpenEncoder(AIndex: Integer; const AOptions: TMediaOptions);
@@ -190,6 +200,7 @@ begin
   if Assigned(FEncoders[0]) then
   begin
     CheckNative(FOutput.AddStream(FEncoders[0].CodecContext, FStreamIndexes[0]), mecUnsupported, 'Add video stream');
+    TagVideo;
     PPtrIdx(FOutput.FormatContext.streams, FStreamIndexes[0]).disposition:=AV_DISPOSITION_DEFAULT;
   end;
   if Assigned(FEncoders[1]) then
@@ -251,6 +262,66 @@ begin
   end;
 end;
 
+function HasOption(const AOptions: TMediaOptions; const AKey: String): Boolean;
+var
+  I: Integer;
+begin
+  Result:=False;
+  for I:=0 to Length(AOptions) - 1 do
+    Result:=Result OR (AOptions[I].Key = AKey);
+end;
+
+procedure AddOption(var AOptions: TMediaOptions; const AKey, AValue: String);
+begin
+  SetLength(AOptions, Length(AOptions) + 1);
+  AOptions[High(AOptions)]:=TMediaOption.Create(mosEncoder, AKey, AValue);
+end;
+
+function TMediaWriterSession.VideoOptions: TMediaOptions;
+const
+  // CRF values with similar measured SSIM; the encoders use different scales.
+  X264_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (28, 23, 20, 16);
+  X265_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (29, 24, 21, 17);
+  WIDE_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (43, 34, 28, 19);
+var
+  Name: String;
+  Quality: TMediaVideoQuality;
+  Value: Integer;
+begin
+  Result:=FSettings.Video.Options;
+  Name:=FEncoderNames[0];
+  Quality:=FSettings.Video.Quality;
+  if Quality <> mvqBitRate then
+  begin
+    if Name = 'libx264' then
+      Value:=X264_QUALITY[Quality]
+    else
+    if Name = 'libx265' then
+      Value:=X265_QUALITY[Quality]
+    else
+    if (Name = 'libsvtav1') OR (Name = 'libaom-av1') OR (Name = 'libvpx-vp9') then
+      Value:=WIDE_QUALITY[Quality]
+    else
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Configure video',
+        'No quality levels are defined for encoder ' + Name + '; use mvqBitRate with a bitrate or encoder options');
+    if NOT HasOption(Result, 'crf') AND NOT HasOption(Result, 'qp') then
+      AddOption(Result, 'crf', IntToStr(Value));
+  end;
+  // x265 writes its banner straight to stderr, bypassing FFmpeg's log callback.
+  if (Name = 'libx265') AND NOT HasOption(Result, 'x265-params') then
+    AddOption(Result, 'x265-params', 'log-level=error');
+end;
+
+procedure TMediaWriterSession.TagVideo;
+const
+  HVC1_TAG = Ord('h') OR (Ord('v') SHL 8) OR (Ord('c') SHL 16) OR (Ord('1') SHL 24);
+begin
+  // Apple players only accept HEVC in MP4/MOV under this sample entry. The
+  // global header already keeps parameter sets out of band, as it requires.
+  if IsMovieMuxer(FSettings.MuxerName) AND (FEncoders[0].CodecContext.codec_id = AV_CODEC_ID_HEVC) then
+    PPtrIdx(FOutput.FormatContext.streams, FStreamIndexes[0]).codecpar.codec_tag.tag:=HVC1_TAG;
+end;
+
 procedure TMediaWriterSession.ConfigureVideo;
 var
   Context: PAVCodecContext;
@@ -307,12 +378,20 @@ begin
     Context.sample_aspect_ratio.den:=FSettings.Video.PixelAspect.Denominator;
   end;
   Context.bit_rate:=FSettings.Video.BitRate;
+  if FSettings.Video.Quality <> mvqBitRate then
+    // A remaining bitrate would cap or override constant quality.
+    Context.bit_rate:=0;
   // Frame.duration is expressed in this encoder's time base. Without this flag
   // native send discards it and muxing falls back to the nominal frame-rate hint.
   Context.flags:=Context.flags OR AV_CODEC_FLAG_FRAME_DURATION;
   if FSettings.Video.ClosedGOP then
     Context.flags:=Context.flags OR AV_CODEC_FLAG_CLOSED_GOP;
-  Context.thread_count:=1;
+  Context.thread_count:=FSettings.Video.Threads;
+  if FSettings.Video.Threads = 0 then
+    Context.thread_count:=1
+  else
+  if FSettings.Video.Threads = MEDIA_AUTO_THREADS then
+    Context.thread_count:=0;
   Context.colorspace:=AVCOL_SPC_SMPTE170M;
   Context.color_range:=AVCOL_RANGE_MPEG;
   if Context.codec_id = AV_CODEC_ID_H264 then
@@ -322,7 +401,7 @@ begin
     // duration even when its composition end is correct. Use the encoder's
     // no-reorder mode; never repair this by manufacturing packet DTS.
     Context.max_b_frames:=0;
-  OpenEncoder(0, FSettings.Video.Options);
+  OpenEncoder(0, VideoOptions);
   if (Context.width <> FSettings.Video.Width) OR (Context.height <> FSettings.Video.Height) OR (Context.pix_fmt <> AV_PIX_FMT_YUV420P) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Configure video', 'Encoder changed the fixed video dimensions/pixel format');
   if (FSettings.Timing = mwtPreserve) AND ((Context.max_b_frames > 0) OR (Context.has_b_frames > 0)) then
@@ -462,6 +541,23 @@ begin
   end;
 end;
 
+// Some encoders, such as SVT-AV1, drop frame durations. The muxer would then end
+// a variable-rate stream after a nominal frame instead of its real last interval.
+procedure TMediaWriterSession.RestoreDuration;
+var
+  I, J: Integer;
+begin
+  for I:=0 to Length(FVideoIntervals) - 1 do
+    if FVideoIntervals[I].PTS = FPacket.pts then
+    begin
+      FPacket.duration:=FVideoIntervals[I].Duration;
+      for J:=I to Length(FVideoIntervals) - 2 do
+        FVideoIntervals[J]:=FVideoIntervals[J + 1];
+      SetLength(FVideoIntervals, Length(FVideoIntervals) - 1);
+      Exit;
+    end;
+end;
+
 function TMediaWriterSession.ReceivePackets(AIndex: Integer; out ADone: Boolean): Integer;
 var
   Code: Integer;
@@ -483,6 +579,8 @@ begin
     try
       if (FPacket.size < 0) OR (FPacket.size > 64 * 1024 * 1024) then
         raise EFFmpegMediaError.Create(mecEncode, 'Write packet', 'Encoded packet exceeds 64 MiB');
+      if AIndex = 0 then
+        RestoreDuration;
       CheckNative(FOutput.WritePacket(FPacket, FStreamIndexes[AIndex]), mecInputOutput, 'Write packet');
       Inc(Result);
     finally
@@ -597,6 +695,9 @@ begin
       Converted.pict_type:=AV_PICTURE_TYPE_NONE;
       if ForceIntra then
         Converted.pict_type:=AV_PICTURE_TYPE_I;
+      SetLength(FVideoIntervals, Length(FVideoIntervals) + 1);
+      FVideoIntervals[High(FVideoIntervals)].PTS:=APTS;
+      FVideoIntervals[High(FVideoIntervals)].Duration:=ADuration;
       SendFrame(0, Converted);
       if ForceIntra then
         Inc(FNextIntraFrame);

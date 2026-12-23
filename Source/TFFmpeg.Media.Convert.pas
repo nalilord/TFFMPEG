@@ -24,9 +24,13 @@ type
     FProgressIntervalMilliseconds: Cardinal;
   public
     class function OggOpus(AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaAudioConvertSettings; static;
+    class function MP3(AChannels: Integer = 2; ABitRate: Int64 = 192000): TMediaAudioConvertSettings; static;
+    // Lossless 16-bit at the sample rate and mono/stereo layout of the source.
+    class function FLAC: TMediaAudioConvertSettings; static;
     procedure Validate;
     property Input: TMediaInputSettings read FInput write FInput;
     property AudioStreamIndex: Integer read FAudioStreamIndex write FAudioStreamIndex;
+    // A zero audio sample rate or channel count is taken from the source.
     property Output: TMediaWriterSettings read FOutput write FOutput;
     // Exact range relative to the presentation start; output begins at zero.
     // Unknown converts from the beginning or to the end. A source that ends
@@ -51,16 +55,25 @@ type
     FProgressIntervalMilliseconds: Cardinal;
   public
     // Without arguments, the displayed size and frame rate follow the source and
-    // x264 uses constant quality (encoder option crf=20) instead of a bitrate.
+    // encoding uses high constant quality. With arguments, H.264 instead targets
+    // 2 Mbit/s; change Output.Video.Quality or BitRate to choose.
     class function H264OpusMatroska: TMediaAVConvertSettings; overload; static;
     class function H264OpusMatroska(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings; overload; static;
     class function H264AACMP4: TMediaAVConvertSettings; overload; static;
     class function H264AACMP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings; overload; static;
+    // Usually smaller than H.264 at the same quality; need more encoding time.
+    class function HEVCAACMP4: TMediaAVConvertSettings; overload; static;
+    class function HEVCAACMP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings; overload; static;
+    class function AV1OpusWebM: TMediaAVConvertSettings; overload; static;
+    class function AV1OpusWebM(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings; overload; static;
+    class function VP9OpusWebM: TMediaAVConvertSettings; overload; static;
+    class function VP9OpusWebM(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings; overload; static;
     procedure Validate;
     property Input: TMediaInputSettings read FInput write FInput;
     property VideoStreamIndex: Integer read FVideoStreamIndex write FVideoStreamIndex;
     property AudioStreamIndex: Integer read FAudioStreamIndex write FAudioStreamIndex;
-    // A zero video width/height or unknown frame rate is taken from the source.
+    // A zero width, height, sample rate or channel count and an unknown frame
+    // rate are taken from the source.
     property Output: TMediaWriterSettings read FOutput write FOutput;
     property Image: TMediaImageSettings read FImage write FImage;
     property VideoTiming: TMediaVideoTimingPolicy read FVideoTiming write FVideoTiming;
@@ -123,7 +136,8 @@ uses
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
-  TFFmpeg.Media.Internal.Images;
+  TFFmpeg.Media.Internal.Images,
+  TFFmpeg.Media.Internal.Reader;
 
 procedure ValidateRange(const AStart, ADuration: TMediaTime; const AOperation: String);
 begin
@@ -135,12 +149,10 @@ end;
 procedure UseConstantQuality(var AOutput: TMediaWriterSettings);
 var
   Video: TMediaVideoEncoding;
-  Options: TMediaOptions;
 begin
-  SetLength(Options, 1);
-  Options[0]:=TMediaOption.Create(mosEncoder, 'crf', '20');
   Video:=AOutput.Video;
-  Video.Options:=Options;
+  Video.Quality:=mvqHigh;
+  Video.Threads:=MEDIA_AUTO_THREADS;
   AOutput.Video:=Video;
 end;
 
@@ -177,6 +189,73 @@ begin
   Result.FOutput.Audio:=TMediaAudioEncoding.AAC;
 end;
 
+class function TMediaAVConvertSettings.HEVCAACMP4: TMediaAVConvertSettings;
+begin
+  Result:=HEVCAACMP4(0, 0, TMediaRate.Unknown);
+end;
+
+class function TMediaAVConvertSettings.HEVCAACMP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings;
+begin
+  Result:=H264AACMP4(AWidth, AHeight, AFrameRate);
+  Result.FOutput.Video:=TMediaVideoEncoding.HEVC(AWidth, AHeight, AFrameRate);
+end;
+
+class function TMediaAVConvertSettings.AV1OpusWebM: TMediaAVConvertSettings;
+begin
+  Result:=AV1OpusWebM(0, 0, TMediaRate.Unknown);
+end;
+
+class function TMediaAVConvertSettings.AV1OpusWebM(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings;
+begin
+  Result:=H264OpusMatroska(AWidth, AHeight, AFrameRate);
+  Result.FOutput.MuxerName:='webm';
+  Result.FOutput.Video:=TMediaVideoEncoding.AV1(AWidth, AHeight, AFrameRate);
+end;
+
+class function TMediaAVConvertSettings.VP9OpusWebM: TMediaAVConvertSettings;
+begin
+  Result:=VP9OpusWebM(0, 0, TMediaRate.Unknown);
+end;
+
+class function TMediaAVConvertSettings.VP9OpusWebM(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings;
+begin
+  Result:=H264OpusMatroska(AWidth, AHeight, AFrameRate);
+  Result.FOutput.MuxerName:='webm';
+  Result.FOutput.Video:=TMediaVideoEncoding.VP9(AWidth, AHeight, AFrameRate);
+end;
+
+// Stands in for audio values that only the opened source can supply.
+function WithAudioFormat(const AOutput: TMediaWriterSettings): TMediaWriterSettings;
+var
+  Audio: TMediaAudioEncoding;
+begin
+  Result:=AOutput;
+  Audio:=Result.Audio;
+  if Audio.SampleRate = 0 then
+    Audio.SampleRate:=48000;
+  if Audio.Channels = 0 then
+    Audio.Channels:=2;
+  Result.Audio:=Audio;
+end;
+
+procedure ResolveAudio(const AInfo: TMediaInfo; AStreamIndex: Integer; var AOutput: TMediaWriterSettings);
+var
+  Audio: TMediaAudioEncoding;
+  Streams: TMediaStreams;
+  I, SampleRate, Channels: Integer;
+begin
+  Audio:=AOutput.Audio;
+  SampleRate:=Audio.SampleRate;
+  Channels:=Audio.Channels;
+  Streams:=AInfo.Streams;
+  for I:=0 to Length(Streams) - 1 do
+    if Streams[I].Index = AStreamIndex then
+      ResolveAudioFormat(Streams[I], SampleRate, Channels);
+  Audio.SampleRate:=SampleRate;
+  Audio.Channels:=Channels;
+  AOutput.Audio:=Audio;
+end;
+
 procedure TMediaAVConvertSettings.Validate;
 var
   Output: TMediaWriterSettings;
@@ -185,7 +264,7 @@ begin
   FInput.Validate;
   // Stand in for values that only the opened source can supply. The writer
   // validates the resolved settings again.
-  Output:=FOutput;
+  Output:=WithAudioFormat(FOutput);
   Video:=Output.Video;
   if Video.Width = 0 then
     Video.Width:=2;
@@ -220,10 +299,22 @@ begin
   Result.FProgressIntervalMilliseconds:=100;
 end;
 
+class function TMediaAudioConvertSettings.MP3(AChannels: Integer; ABitRate: Int64): TMediaAudioConvertSettings;
+begin
+  Result:=OggOpus;
+  Result.FOutput:=TMediaWriterSettings.MP3(48000, AChannels, ABitRate);
+end;
+
+class function TMediaAudioConvertSettings.FLAC: TMediaAudioConvertSettings;
+begin
+  Result:=OggOpus;
+  Result.FOutput:=TMediaWriterSettings.FLAC(0, 0);
+end;
+
 procedure TMediaAudioConvertSettings.Validate;
 begin
   FInput.Validate;
-  FOutput.Validate;
+  WithAudioFormat(FOutput).Validate;
   ValidateRange(FStart, FDuration, 'Audio conversion');
   if (FAudioStreamIndex < -1) OR NOT FOutput.Audio.Enabled OR FOutput.Video.Enabled then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Audio conversion', 'Select one audio stream and an audio-only writer');
@@ -460,9 +551,10 @@ begin
     if NOT TotalDuration.Valid then
       TotalDuration:=Reader.Info.Duration;
     TotalDuration:=RangeTotal(TotalDuration, ASettings.Start, ASettings.Duration);
-    Range.Open(ASettings.Start, ASettings.Duration, ASettings.Output.Audio.SampleRate);
-    SeekRange(Reader, ASettings.Start, False, True, 'Convert audio');
     WriterSettings:=ASettings.Output;
+    ResolveAudio(Reader.Info, Selected, WriterSettings);
+    Range.Open(ASettings.Start, ASettings.Duration, WriterSettings.Audio.SampleRate);
+    SeekRange(Reader, ASettings.Start, False, True, 'Convert audio');
     if ASettings.MetadataPolicy = mmpCopyContainerText then
       WriterSettings.Metadata:=MergeMetadata(Reader.Info.Metadata, WriterSettings.Metadata);
     Writer:=TMediaWriter.OpenFile(ADestination, WriterSettings, AToken);
@@ -733,6 +825,8 @@ begin
     if VideoEncoding.Enabled then
       ResolveVideo;
     WriterSettings.Video:=VideoEncoding;
+    if SelectedAudio >= 0 then
+      ResolveAudio(Reader.Info, SelectedAudio, WriterSettings);
     AudioEncoding:=WriterSettings.Audio;
     AudioEncoding.Enabled:=SelectedAudio >= 0;
     WriterSettings.Audio:=AudioEncoding;

@@ -32,6 +32,7 @@ type
     property AudioStreamIndex: Integer read FAudioStreamIndex write FAudioStreamIndex;
     property PixelFormat: TMediaPixelFormat read FPixelFormat write FPixelFormat;
     property SampleFormat: TMediaSampleFormat read FSampleFormat write FSampleFormat;
+    // Zero follows the source, limited to 8-192 kHz and mono/stereo.
     property SampleRate: Integer read FSampleRate write FSampleRate;
     property Channels: Integer read FChannels write FChannels;
     property MaxPacketBytes: Integer read FMaxPacketBytes write FMaxPacketBytes;
@@ -100,7 +101,7 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'Select at least one valid audio/video stream');
   if NOT (FPixelFormat IN [mpfRGB24, mpfBGRA32]) OR NOT (FSampleFormat IN [msfS16, msfFloat32]) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'An explicit supported pixel/sample format is required');
-  if (FSampleRate < 8000) OR (FSampleRate > 192000) OR (FChannels < 1) OR (FChannels > 2) then
+  if ((FSampleRate <> 0) AND ((FSampleRate < 8000) OR (FSampleRate > 192000))) OR (FChannels < 0) OR (FChannels > 2) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'Output audio requires 8-192 kHz and mono/stereo');
   if (FMaxPacketBytes < 1) OR (FMaxPacketBytes > MEDIA_MAX_BUFFER_BYTES) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'Packet limit must be between 1 byte and 256 MiB');

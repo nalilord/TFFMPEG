@@ -27,7 +27,7 @@ No VCL or FMX dependency is required.
 | **Extract and transform images** | Screenshots, BMP/PNG/JPEG, fit/fill/stretch, alpha compositing, pixel aspect and supported orientation transforms |
 | **Create media** | Raw audio/video encoding, still-image sequences, H.264 MP4, PCM WAV and Ogg/Opus |
 | **Remux and trim losslessly** | Change containers, cut ranges at keyframes, extract, drop or reorder tracks; keeps chapters, tags, cover art and attachments |
-| **Convert files** | MP3 to Opus, selected-track audio conversion, H.264/Opus Matroska and H.264/AAC MP4 presets |
+| **Convert files** | Opus, MP3 and FLAC audio; H.264, HEVC, AV1 and VP9 video presets with quality levels; exact ranges |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
 Progress, status and message events, cancellation, operation timeouts and explicit memory bounds
@@ -43,7 +43,8 @@ libraries** for your application's architecture and deploy them beside the
 executable. The [runtime guide](Runtime/README.md) lists the exact DLL versions,
 downloads and optional Win32 build recipes.
 
-The H.264 presets require `libx264`; Opus presets require `libopus`. PNG support
+The H.264 presets require `libx264`; Opus presets require `libopus`. Other presets
+name their encoders under [Convert audio or video](#convert-audio-or-video). PNG support
 requires a runtime built with zlib. Presets report missing capabilities explicitly.
 
 ### 2. Add the Pascal units
@@ -159,6 +160,10 @@ begin
 end;
 ```
 
+`TMediaAudioConvertSettings.MP3` (192 kbit/s by default) and `.FLAC` select other
+formats. FLAC keeps the sample rate and mono/stereo layout of the source and is
+lossless for sources up to 16 bits and two channels.
+
 For audio/video, the presets keep the displayed size and frame rate of the source
 and encode at constant quality. Set `Start` and `Duration` for an exact clip:
 
@@ -185,8 +190,34 @@ sample, as precisely as the source timestamps allow (0.5 ms in Matroska); both b
 at zero. `ConvertAudio` settings accept the same range.
 
 To choose the format yourself, use
-`H264OpusMatroska(1280, 720, TMediaRate.Create(30000, 1001))`, which encodes at a fixed 2 Mbit/s unless changed. Setting only a width or height
+`H264OpusMatroska(1280, 720, TMediaRate.Create(30000, 1001))`. The H.264 presets with
+explicit sizes encode at 2 Mbit/s unless changed. Setting only a width or height
 keeps the aspect ratio.
+
+| Preset | Encoders | Use |
+| --- | --- | --- |
+| `H264AACMP4` | `libx264`, `aac` | Plays almost everywhere |
+| `H264OpusMatroska` | `libx264`, `libopus` | Fast; tolerates delayed audio |
+| `HEVCAACMP4` | `libx265`, `aac` | Usually smaller files; tagged `hvc1` for Apple players |
+| `AV1OpusWebM` | `libsvtav1`, `libopus` | Usually smaller files; current browsers |
+| `VP9OpusWebM` | `libvpx-vp9`, `libopus` | Browsers without AV1; slowest |
+
+`Output.Video.Quality` selects `mvqCompact`, `mvqBalanced`, `mvqHigh` (the default) or
+`mvqVeryHigh`. A level aims for similar quality in every codec;
+the file size depends on the material, and synthetic or noisy pictures may not shrink. Use `mvqBitRate` to
+target `BitRate` instead:
+
+```pascal
+Settings:=TMediaAVConvertSettings.HEVCAACMP4;
+Output:=Settings.Output;            // TMediaWriterSettings
+Video:=Output.Video;                // TMediaVideoEncoding
+Video.Quality:=mvqBalanced;
+Output.Video:=Video;
+Settings.Output:=Output;
+```
+
+Encoders depend on the FFmpeg build. Check `TMediaCapabilities.HasEncoder` before
+offering a preset; a missing encoder raises `mecUnsupported`.
 
 Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use

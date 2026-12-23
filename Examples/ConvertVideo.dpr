@@ -24,9 +24,25 @@ var
   UseURL: Boolean;
 begin
   if ParamCount < 2 then
-    raise Exception.Create('Usage: ConvertVideo input output.mkv [--start seconds] [--duration seconds] [--width pixels] [--cfr] [--url]; '
-      + 'H264/Opus, source size and rate, no overwrite');
+    raise Exception.Create('Usage: ConvertVideo input output [--codec h264|hevc|av1|vp9] [--start seconds] [--duration seconds] [--width pixels] [--cfr] [--url]; '
+      + 'writes H264/Opus Matroska, HEVC/AAC MP4, AV1/Opus WebM or VP9/Opus WebM; source size and rate, no overwrite');
   Settings:=TMediaAVConvertSettings.H264OpusMatroska;
+  // The codec selects a whole preset, so it must be known before other options.
+  for I:=3 to ParamCount - 1 do
+    if ParamStr(I) = '--codec' then
+    begin
+      if ParamStr(I + 1) = 'hevc' then
+        Settings:=TMediaAVConvertSettings.HEVCAACMP4
+      else
+      if ParamStr(I + 1) = 'av1' then
+        Settings:=TMediaAVConvertSettings.AV1OpusWebM
+      else
+      if ParamStr(I + 1) = 'vp9' then
+        Settings:=TMediaAVConvertSettings.VP9OpusWebM
+      else
+      if ParamStr(I + 1) <> 'h264' then
+        raise Exception.Create('Unknown codec: ' + ParamStr(I + 1));
+    end;
   Output:=Settings.Output;
   UseURL:=False;
 {$IFDEF FPC}
@@ -38,6 +54,9 @@ begin
   I:=3;
   while I <= ParamCount do
   begin
+    if (ParamStr(I) = '--codec') AND (I < ParamCount) then
+      Inc(I)
+    else
     if (ParamStr(I) = '--start') AND (I < ParamCount) then
     begin
       Inc(I);

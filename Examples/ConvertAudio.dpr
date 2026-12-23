@@ -57,11 +57,17 @@ var
   CancelAfter: UInt64;
 begin
   if (ParamCount < 2) OR (ParamCount > 3) then
-    raise Exception.Create('Usage: ConvertAudio input.mp3 output.ogg [cancel-after-ms]; stereo, 48 kHz, 128000 bits/s, no overwrite');
+    raise Exception.Create('Usage: ConvertAudio input output.opus|.mp3|.flac [cancel-after-ms]; '
+      + 'Opus 128 kbit/s, MP3 192 kbit/s or lossless FLAC, no overwrite');
   CancelAfter:=0;
   if ParamCount = 3 then
     CancelAfter:=StrToUInt64(ParamStr(3));
   Settings:=TMediaAudioConvertSettings.OggOpus(2, 128000);
+  if SameText(ExtractFileExt(ParamStr(2)), '.mp3') then
+    Settings:=TMediaAudioConvertSettings.MP3
+  else
+  if SameText(ExtractFileExt(ParamStr(2)), '.flac') then
+    Settings:=TMediaAudioConvertSettings.FLAC;
   Input:=Settings.Input;
   Input.TimeoutMilliseconds:=5000;
   Settings.Input:=Input;

@@ -30,6 +30,8 @@ function OpenMediaDevice(const ADeviceName, AFormatName: String; const ASettings
 function Snapshot(AContext: PAVFormatContext): TMediaInfo;
 function InputOptions(const ASettings: TMediaInputSettings): PAVDictionary;
 procedure ValidateHTTPURL(const AURL: String);
+// Replaces zero with the source's own rate or channel count, within output limits.
+procedure ResolveAudioFormat(const AStream: TMediaStreamInfo; var ASampleRate, AChannels: Integer);
 
 implementation
 
@@ -450,6 +452,22 @@ begin
   Result:=ProbeInput('', ABytes, True, ASettings, AToken);
 end;
 
+procedure ResolveAudioFormat(const AStream: TMediaStreamInfo; var ASampleRate, AChannels: Integer);
+begin
+  if ASampleRate = 0 then
+  begin
+    ASampleRate:=48000;
+    if AStream.SampleRate > 0 then
+      ASampleRate:=Max(8000, Min(192000, AStream.SampleRate));
+  end;
+  if AChannels = 0 then
+  begin
+    AChannels:=2;
+    if AStream.ChannelLayout.Channels = 1 then
+      AChannels:=1;
+  end;
+end;
+
 constructor TMediaReaderSession.Create(const AFilename: String; const ABytes: TBytes; AUseBytes: Boolean;
   const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken; AUseURL: Boolean; const ADeviceFormat: String;
   const AStream: IMediaInputStream);
@@ -460,6 +478,7 @@ var
   Streams: TMediaStreams;
   I, Code: Integer;
   PresentationStart: TMediaTime;
+  SampleRate, Channels: Integer;
 begin
   inherited Create;
   FPendingDecoder:=-1;
@@ -525,6 +544,15 @@ begin
       // decoder trims. Adding the codec delay here would shift every timestamp.
       if NOT FOrigin.Valid OR (PresentationStart.Compare(FOrigin) < 0) then
         FOrigin:=PresentationStart;
+    end;
+  for I:=0 to Length(Streams) - 1 do
+    if Streams[I].Index = FStreamIndexes[1] then
+    begin
+      SampleRate:=FSettings.SampleRate;
+      Channels:=FSettings.Channels;
+      ResolveAudioFormat(Streams[I], SampleRate, Channels);
+      FSettings.SampleRate:=SampleRate;
+      FSettings.Channels:=Channels;
     end;
   if NOT FOrigin.Valid then
     FOrigin:=FInfo.StartTime;
