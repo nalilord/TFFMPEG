@@ -20,6 +20,7 @@ python3 Tools/check-media-boundary.py Tests/MediaContractCompile.dpr
 python3 Tests/Fixtures/generate-media.py
 python3 Tests/Fixtures/generate-reader.py
 python3 Tests/Fixtures/generate-remux.py
+python3 Tests/Fixtures/generate-filter.py
 FAILED=0
 BUILD_FLAGS=()
 build_windows_project() {

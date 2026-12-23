@@ -27,6 +27,10 @@ procedure SaveImageFile(const AFrame: IMediaVideoFrame; const AFilename: String;
 // Even output dimensions for a stream as displayed. Zero in either argument
 // derives it from the other one, or from the source when both are zero.
 procedure ResolveOutputSize(const AStream: TMediaStreamInfo; AGeometry: TMediaImageGeometry; var AWidth, AHeight: Integer);
+// Whether pictures need neither rotation nor stretching for display.
+function IsUpright(const AStream: TMediaStreamInfo): Boolean;
+// The size RenderImage gives a picture by default.
+procedure DisplayedSize(const AStream: TMediaStreamInfo; out AWidth, AHeight: Integer);
 
 implementation
 
@@ -155,6 +159,27 @@ begin
     AWidth:=2 * Dimension(DisplayWidth / 2);
     AHeight:=2 * Dimension(DisplayHeight / 2);
   end;
+  CheckDimensions(AWidth, AHeight);
+end;
+
+function IsUpright(const AStream: TMediaStreamInfo): Boolean;
+var
+  DisplayWidth, DisplayHeight: Double;
+  A, B, C, D: Integer;
+begin
+  DisplaySize(AStream.Width, AStream.Height, AStream, migDisplay, DisplayWidth, DisplayHeight, A, B, C, D);
+  Result:=(A = 1) AND (D = 1) AND (DisplayWidth = AStream.Width);
+end;
+
+procedure DisplayedSize(const AStream: TMediaStreamInfo; out AWidth, AHeight: Integer);
+var
+  DisplayWidth, DisplayHeight: Double;
+  A, B, C, D: Integer;
+begin
+  CheckDimensions(AStream.Width, AStream.Height);
+  DisplaySize(AStream.Width, AStream.Height, AStream, migDisplay, DisplayWidth, DisplayHeight, A, B, C, D);
+  AWidth:=Dimension(DisplayWidth);
+  AHeight:=Dimension(DisplayHeight);
   CheckDimensions(AWidth, AHeight);
 end;
 

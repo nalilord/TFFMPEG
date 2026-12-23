@@ -10,6 +10,7 @@ type
     class function HasDecoder(const AName: String): Boolean; static;
     class function HasMuxer(const AName: String): Boolean; static;
     class function HasDemuxer(const AName: String): Boolean; static;
+    class function HasFilter(const AName: String): Boolean; static;
     class function RuntimeVersion: String; static;
   end;
 
@@ -22,6 +23,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   libavcodec_codec,
+  libavfilter,
   libavformat,
   libavutil,
   TFFmpeg.Utils,
@@ -66,6 +68,11 @@ end;
 class function TMediaCapabilities.HasDemuxer(const AName: String): Boolean;
 begin
   Result:=Assigned(av_find_input_format(PAnsiChar(CapabilityName(AName))));
+end;
+
+class function TMediaCapabilities.HasFilter(const AName: String): Boolean;
+begin
+  Result:=Assigned(avfilter_get_by_name(PAnsiChar(CapabilityName(AName))));
 end;
 
 class function TMediaCapabilities.RuntimeVersion: String;

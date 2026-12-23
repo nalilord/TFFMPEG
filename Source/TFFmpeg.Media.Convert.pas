@@ -6,6 +6,8 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Events,
+  TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Filters,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Images;
 
@@ -20,6 +22,8 @@ type
     FOutput: TMediaWriterSettings;
     FStart: TMediaTime;
     FDuration: TMediaTime;
+    FFilters: TMediaAudioFilters;
+    FSpeed: Double;
     FMetadataPolicy: TMediaMetadataPolicy;
     FProgressIntervalMilliseconds: Cardinal;
   public
@@ -37,6 +41,10 @@ type
     // earlier yields a shorter output. A nonzero start needs a seekable source.
     property Start: TMediaTime read FStart write FStart;
     property Duration: TMediaTime read FDuration write FDuration;
+    property Filters: TMediaAudioFilters read FFilters write FFilters;
+    // Playback speed from 0.1 to 10 at the original pitch; zero means normal.
+    // The range above is measured in the source, filter times in the output.
+    property Speed: Double read FSpeed write FSpeed;
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
     property ProgressIntervalMilliseconds: Cardinal read FProgressIntervalMilliseconds write FProgressIntervalMilliseconds;
   end;
@@ -50,6 +58,10 @@ type
     FImage: TMediaImageSettings;
     FStart: TMediaTime;
     FDuration: TMediaTime;
+    FDeinterlace: TMediaDeinterlace;
+    FVideoFilters: TMediaVideoFilters;
+    FAudioFilters: TMediaAudioFilters;
+    FSpeed: Double;
     FVideoTiming: TMediaVideoTimingPolicy;
     FMetadataPolicy: TMediaMetadataPolicy;
     FProgressIntervalMilliseconds: Cardinal;
@@ -82,6 +94,13 @@ type
     // earlier yields a shorter output. A nonzero start needs a seekable source.
     property Start: TMediaTime read FStart write FStart;
     property Duration: TMediaTime read FDuration write FDuration;
+    property Deinterlace: TMediaDeinterlace read FDeinterlace write FDeinterlace;
+    // Applied in order, before scaling to the output size.
+    property VideoFilters: TMediaVideoFilters read FVideoFilters write FVideoFilters;
+    property AudioFilters: TMediaAudioFilters read FAudioFilters write FAudioFilters;
+    // Playback speed from 0.1 to 10 at the original pitch; zero means normal.
+    // The range above is measured in the source, filter times in the output.
+    property Speed: Double read FSpeed write FSpeed;
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
     property ProgressIntervalMilliseconds: Cardinal read FProgressIntervalMilliseconds write FProgressIntervalMilliseconds;
   end;
@@ -133,9 +152,9 @@ uses
 {$ENDIF}
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
-  TFFmpeg.Media.Reader,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
+  TFFmpeg.Media.Internal.Filters,
   TFFmpeg.Media.Internal.Images,
   TFFmpeg.Media.Internal.Reader;
 
@@ -144,6 +163,26 @@ begin
   if (AStart.Valid AND ((AStart.Microseconds < 0) OR (AStart.Microseconds > High(Int64) DIV 4))) OR
     (ADuration.Valid AND ((ADuration.Microseconds <= 0) OR (ADuration.Microseconds > High(Int64) DIV 4))) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, AOperation, 'A nonnegative start and positive duration are required');
+end;
+
+procedure ValidateSpeed(ASpeed: Double; const AOperation: String);
+begin
+  if (ASpeed <> 0) AND NOT ((ASpeed >= 0.1) AND (ASpeed <= 10)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, AOperation, 'A speed from 0.1 to 10 is required');
+end;
+
+function EffectiveSpeed(ASpeed: Double): Double;
+begin
+  Result:=ASpeed;
+  if Result = 0 then
+    Result:=1;
+end;
+
+function AtSpeed(const ATime: TMediaTime; ASpeed: Double): TMediaTime;
+begin
+  Result:=ATime;
+  if Result.Valid AND (EffectiveSpeed(ASpeed) <> 1) then
+    Result:=TMediaTime.FromMicroseconds(Round(Result.Microseconds / ASpeed), Result.Estimated);
 end;
 
 procedure UseConstantQuality(var AOutput: TMediaWriterSettings);
@@ -275,6 +314,7 @@ begin
   Output.Video:=Video;
   Output.Validate;
   ValidateRange(FStart, FDuration, 'AV conversion');
+  ValidateSpeed(FSpeed, 'AV conversion');
   FImage.Validate;
   if (FVideoStreamIndex < -2) OR (FAudioStreamIndex < -2) OR
     ((NOT FOutput.Video.Enabled OR (FVideoStreamIndex = -2)) AND (NOT FOutput.Audio.Enabled OR (FAudioStreamIndex = -2))) then
@@ -316,6 +356,7 @@ begin
   FInput.Validate;
   WithAudioFormat(FOutput).Validate;
   ValidateRange(FStart, FDuration, 'Audio conversion');
+  ValidateSpeed(FSpeed, 'Audio conversion');
   if (FAudioStreamIndex < -1) OR NOT FOutput.Audio.Enabled OR FOutput.Video.Enabled then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Audio conversion', 'Select one audio stream and an audio-only writer');
   if FOutput.Timing <> mwtGenerate then
@@ -502,7 +543,9 @@ end;
 function ConvertAudioInput(const ASource, ADestination: String; const ASettings: TMediaAudioConvertSettings;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaConversionResult;
 var
-  Reader: IMediaReader;
+  Reader, Source: IMediaReader;
+  Stage: TMediaFilterStage;
+  Limit: TMediaTime;
   Writer: IMediaWriter;
   ReaderSettings: TMediaReaderSettings;
   WriterSettings: TMediaWriterSettings;
@@ -550,11 +593,29 @@ begin
     // Matroska commonly records only the container duration.
     if NOT TotalDuration.Valid then
       TotalDuration:=Reader.Info.Duration;
-    TotalDuration:=RangeTotal(TotalDuration, ASettings.Start, ASettings.Duration);
+    TotalDuration:=AtSpeed(RangeTotal(TotalDuration, ASettings.Start, ASettings.Duration), ASettings.Speed);
     WriterSettings:=ASettings.Output;
     ResolveAudio(Reader.Info, Selected, WriterSettings);
-    Range.Open(ASettings.Start, ASettings.Duration, WriterSettings.Audio.SampleRate);
     SeekRange(Reader, ASettings.Start, False, True, 'Convert audio');
+    Source:=Reader;
+    if (Length(ASettings.Filters) > 0) OR (EffectiveSpeed(ASettings.Speed) <> 1) then
+    begin
+      Stage:=Default(TMediaFilterStage);
+      Stage.Audio:=ASettings.Filters;
+      Stage.Speed:=EffectiveSpeed(ASettings.Speed);
+      Stage.VideoIndex:=-1;
+      Stage.Origin:=TMediaTime.FromMicroseconds(0);
+      if ASettings.Start.Valid then
+        Stage.Origin:=ASettings.Start;
+      Stage.Total:=TotalDuration;
+      Source:=OpenFilteredReader(Reader, Stage, AToken);
+      // From here on time runs from the start of the output.
+      Limit:=TMediaTime.Unknown;
+      if ASettings.Start.Valid then
+        Limit:=TMediaTime.FromMicroseconds(0);
+      Range.Open(Limit, AtSpeed(ASettings.Duration, ASettings.Speed), WriterSettings.Audio.SampleRate);
+    end else
+      Range.Open(ASettings.Start, ASettings.Duration, WriterSettings.Audio.SampleRate);
     if ASettings.MetadataPolicy = mmpCopyContainerText then
       WriterSettings.Metadata:=MergeMetadata(Reader.Info.Metadata, WriterSettings.Metadata);
     Writer:=TMediaWriter.OpenFile(ADestination, WriterSettings, AToken);
@@ -565,7 +626,7 @@ begin
       Report(mpsProcessing, True);
       while NOT Range.Done do
       begin
-        Status:=Reader.ReadSample(Sample);
+        Status:=Source.ReadSample(Sample);
         case Status of
           mrsEndOfInput: Break;
           mrsCancelled: raise EMediaCancelled.Create('Convert audio');
@@ -638,7 +699,9 @@ end;
 function ConvertAVInput(const ASource, ADestination: String; AUseURL: Boolean; const ASettings: TMediaAVConvertSettings;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaConversionResult;
 var
-  Reader: IMediaReader;
+  Reader, Source: IMediaReader;
+  Stage: TMediaFilterStage;
+  Limit: TMediaTime;
   Writer: IMediaWriter;
   ReaderSettings: TMediaReaderSettings;
   WriterSettings: TMediaWriterSettings;
@@ -658,8 +721,8 @@ var
   Started, LastProgress: UInt64;
   PendingStream: TMediaStreamInfo;
   Range: TAudioRange;
-  RangeStart: TMediaTime;
-  VideoDone, AutomaticSize: Boolean;
+  RangeStart, RangeOrigin: TMediaTime;
+  VideoDone, AutomaticSize, SkipsEarly: Boolean;
   SourceWidth, SourceHeight: Integer;
 
   procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
@@ -674,7 +737,7 @@ var
     Rate: TMediaRate;
     Width, Height, I: Integer;
   begin
-    Streams:=Reader.Info.Streams;
+    Streams:=Source.Info.Streams;
     for I:=0 to Length(Streams) - 1 do
       if Streams[I].Index = SelectedVideo then
       begin
@@ -747,8 +810,8 @@ var
       StartTime:=RangeStart;
     StartTime:=StartTime.Subtract(RangeStart);
     EndTime:=AEnd.Subtract(RangeStart);
-    if ASettings.Duration.Valid AND (EndTime.Compare(ASettings.Duration) > 0) then
-      EndTime:=ASettings.Duration;
+    if Limit.Valid AND (EndTime.Compare(Limit) > 0) then
+      EndTime:=Limit;
     if EndTime.Compare(StartTime) <= 0 then
     begin
       Pending:=nil;
@@ -800,6 +863,7 @@ begin
   ReaderSettings.Input:=ASettings.Input;
   ReaderSettings.VideoStreamIndex:=ASettings.VideoStreamIndex;
   ReaderSettings.AudioStreamIndex:=ASettings.AudioStreamIndex;
+  ReaderSettings.Deinterlace:=ASettings.Deinterlace;
   if NOT ASettings.Output.Video.Enabled then
     ReaderSettings.VideoStreamIndex:=-2;
   if ASettings.Output.Audio.Enabled then
@@ -818,6 +882,34 @@ begin
     if ((ReaderSettings.VideoStreamIndex = -1) AND (SelectedVideo < 0) AND HasRequestedKind(Reader.Info, mkVideo)) OR
       ((ReaderSettings.AudioStreamIndex = -1) AND (SelectedAudio < 0) AND HasRequestedKind(Reader.Info, mkAudio)) then
       raise EFFmpegMediaError.Create(mecUnsupported, 'AV conversion', 'A requested media kind is present but has no available decoder');
+    TotalDuration:=SelectedDuration(Reader.Info, SelectedVideo, SelectedAudio, Reader.PresentationOrigin);
+    if NOT TotalDuration.Valid then
+      TotalDuration:=Reader.Info.Duration;
+    TotalDuration:=AtSpeed(RangeTotal(TotalDuration, ASettings.Start, ASettings.Duration), ASettings.Speed);
+    RangeStart:=TMediaTime.FromMicroseconds(0);
+    if ASettings.Start.Valid then
+      RangeStart:=ASettings.Start;
+    SkipsEarly:=RangeStart.Microseconds > 0;
+    RangeOrigin:=ASettings.Start;
+    Limit:=ASettings.Duration;
+    Source:=Reader;
+    if (Length(ASettings.VideoFilters) > 0) OR (Length(ASettings.AudioFilters) > 0) OR (EffectiveSpeed(ASettings.Speed) <> 1) then
+    begin
+      Stage:=Default(TMediaFilterStage);
+      Stage.Video:=ASettings.VideoFilters;
+      Stage.Audio:=ASettings.AudioFilters;
+      Stage.Speed:=EffectiveSpeed(ASettings.Speed);
+      Stage.VideoIndex:=SelectedVideo;
+      Stage.Origin:=RangeStart;
+      Stage.Total:=TotalDuration;
+      Stage.Upright:=ASettings.Image.Geometry = migDisplay;
+      Source:=OpenFilteredReader(Reader, Stage, AToken);
+      // From here on time runs from the start of the output.
+      RangeStart:=TMediaTime.FromMicroseconds(0);
+      if RangeOrigin.Valid then
+        RangeOrigin:=RangeStart;
+      Limit:=AtSpeed(Limit, ASettings.Speed);
+    end;
     WriterSettings:=ASettings.Output;
     VideoEncoding:=WriterSettings.Video;
     VideoEncoding.Enabled:=SelectedVideo >= 0;
@@ -837,14 +929,7 @@ begin
     ImageSettings.Height:=VideoEncoding.Height;
     if ImageSettings.TimeoutMilliseconds = 0 then
       ImageSettings.TimeoutMilliseconds:=WriterSettings.TimeoutMilliseconds;
-    TotalDuration:=SelectedDuration(Reader.Info, SelectedVideo, SelectedAudio, Reader.PresentationOrigin);
-    if NOT TotalDuration.Valid then
-      TotalDuration:=Reader.Info.Duration;
-    TotalDuration:=RangeTotal(TotalDuration, ASettings.Start, ASettings.Duration);
-    RangeStart:=TMediaTime.FromMicroseconds(0);
-    if ASettings.Start.Valid then
-      RangeStart:=ASettings.Start;
-    Range.Open(ASettings.Start, ASettings.Duration, WriterSettings.Audio.SampleRate);
+    Range.Open(RangeOrigin, Limit, WriterSettings.Audio.SampleRate);
     SeekRange(Reader, ASettings.Start, SelectedVideo >= 0, SelectedAudio >= 0, 'Convert AV');
     VideoDone:=SelectedVideo < 0;
     FrameBase:=TMediaRate.Unknown;
@@ -869,7 +954,7 @@ begin
       Report(mpsProcessing, True);
       while NOT VideoDone OR NOT ((SelectedAudio < 0) OR Range.Done) do
       begin
-        Status:=Reader.ReadSample(Sample);
+        Status:=Source.ReadSample(Sample);
         case Status of
           mrsEndOfInput: Break;
           mrsCancelled: raise EMediaCancelled.Create('Convert AV');
@@ -877,8 +962,8 @@ begin
         end;
         // One stream may end before the range does; do not decode the remaining
         // source just to prove it.
-        if ASettings.Duration.Valid AND Sample.Timestamp.Valid AND
-          (Sample.Timestamp.Subtract(RangeStart).Subtract(ASettings.Duration).Microseconds > 10000000) then
+        if Limit.Valid AND Sample.Timestamp.Valid AND
+          (Sample.Timestamp.Subtract(RangeStart).Subtract(Limit).Microseconds > 10000000) then
           Break;
         if Sample.Kind = mkVideo then
         begin
@@ -886,15 +971,15 @@ begin
             Continue;
           Video:=Sample AS IMediaVideoFrame;
           // Media before a later range start is discarded, including priming.
-          if NOT Video.Timestamp.Valid OR ((Video.Timestamp.Microseconds < 0) AND (RangeStart.Microseconds = 0)) then
+          if NOT Video.Timestamp.Valid OR ((Video.Timestamp.Microseconds < 0) AND NOT SkipsEarly) then
             raise EFFmpegMediaError.Create(mecUnsupported, 'AV conversion', 'Video conversion requires known nonnegative presentation timestamps');
           EmitPending(Video.Timestamp);
-          Streams:=Reader.Info.Streams;
+          Streams:=Source.Info.Streams;
           Stream:=Default(TMediaStreamInfo);
           for I:=0 to Length(Streams) - 1 do
             if Streams[I].Index = Video.StreamIndex then
               Stream:=Streams[I];
-          if ASettings.Duration.Valid AND (Video.Timestamp.Subtract(RangeStart).Compare(ASettings.Duration) >= 0) then
+          if Limit.Valid AND (Video.Timestamp.Subtract(RangeStart).Compare(Limit) >= 0) then
             VideoDone:=True
           else
           begin

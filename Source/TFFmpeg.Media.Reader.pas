@@ -14,6 +14,10 @@ uses
   TFFmpeg.Media.Frames;
 
 type
+  // Applied only to pictures marked as interlaced. mdiFields makes one picture of
+  // each field: twice the rate and the full smoothness of motion.
+  TMediaDeinterlace = (mdiOff, mdiFrames, mdiFields);
+
   TMediaReaderSettings = record
   private
     FInput: TMediaInputSettings;
@@ -24,6 +28,7 @@ type
     FSampleRate: Integer;
     FChannels: Integer;
     FMaxPacketBytes: Integer;
+    FDeinterlace: TMediaDeinterlace;
   public
     class function Default: TMediaReaderSettings; static;
     procedure Validate;
@@ -36,6 +41,7 @@ type
     property SampleRate: Integer read FSampleRate write FSampleRate;
     property Channels: Integer read FChannels write FChannels;
     property MaxPacketBytes: Integer read FMaxPacketBytes write FMaxPacketBytes;
+    property Deinterlace: TMediaDeinterlace read FDeinterlace write FDeinterlace;
   end;
 
   IMediaReader = interface

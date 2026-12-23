@@ -59,6 +59,7 @@ uses
   TFFmpeg.Decoder,
   TFFmpeg.AudioResampler,
   TFFmpeg.VideoScaler,
+  TFFmpeg.Media.Internal.FilterGraph,
   TFFmpeg.Input,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
@@ -100,6 +101,13 @@ type
     FVideoWidth: Integer;
     FVideoHeight: Integer;
     FVideoFormat: Integer;
+    // Runs on decoded fields, before their colors are mixed by conversion.
+    FDeinterlacer: TMediaFilterGraph;
+    FDeinterlacerFinished: Boolean;
+    FDeinterlacerFormat: Array[0..2] of Integer;
+    FVideoSourceBase: TMediaRate;
+    function ReceiveVideo: Integer;
+    procedure OpenDeinterlacer;
     function FrameTime(ADecoder: Integer; AValue: Int64): TMediaTime;
     function VideoSample: IMediaSample;
     function AudioSample(AFlush: Boolean): IMediaSample;
@@ -566,6 +574,8 @@ begin
       if (I = 1) AND (Stream.codecpar.ch_layout.nb_channels > MEDIA_MAX_CHANNELS) then
         raise EFFmpegMediaError.Create(mecUnsupported, 'Open reader', 'Selected audio exceeds the 32-channel input limit');
       FTimeBases[I]:=PublicRate(Stream.time_base);
+      if I = 0 then
+        FVideoSourceBase:=FTimeBases[0];
       if I = 1 then
         FAudioPacketDuration:=(Stream.codecpar.codec_id = AV_CODEC_ID_AAC) AND
           (Pos(',mov,', ',' + UTF8PtrToString(FInput.FormatContext.iformat.name) + ',') > 0);
@@ -607,6 +617,7 @@ begin
   av_frame_free(@FFrame);
   FResampler.Free;
   FResampler:=nil;
+  FreeAndNil(FDeinterlacer);
   av_channel_layout_uninit(@FAudioInputLayout);
   for I:=0 to 1 do
   begin
@@ -653,6 +664,9 @@ begin
   FVideoWidth:=0;
   FVideoHeight:=0;
   FVideoFormat:=-1;
+  FreeAndNil(FDeinterlacer);
+  FDeinterlacerFinished:=False;
+  FTimeBases[0]:=FVideoSourceBase;
 end;
 
 function TMediaReaderSession.FrameTime(ADecoder: Integer; AValue: Int64): TMediaTime;
@@ -660,6 +674,64 @@ begin
   Result:=PublicTime(AValue, FTimeBases[ADecoder]);
   if Result.Valid then
     Result:=Result.Subtract(FOrigin);
+end;
+
+procedure TMediaReaderSession.OpenDeinterlacer;
+const
+  MODES: Array[TMediaDeinterlace] of UTF8String = ('', 'send_frame', 'send_field');
+var
+  Base, Rate: TAVRational;
+begin
+  FreeAndNil(FDeinterlacer);
+  Base.num:=FVideoSourceBase.Numerator;
+  Base.den:=FVideoSourceBase.Denominator;
+  Rate:=PPtrIdx(FInput.FormatContext.streams, FStreamIndexes[0]).avg_frame_rate;
+  FDeinterlacer:=TMediaFilterGraph.Create(True, FFrame, Base, Rate, '[in]bwdif=mode=' + MODES[FSettings.Deinterlace] +
+    ':deint=interlaced[out]', []);
+  Base:=FDeinterlacer.TimeBase;
+  FTimeBases[0]:=TMediaRate.Create(Base.num, Base.den);
+  FDeinterlacerFormat[0]:=FFrame.width;
+  FDeinterlacerFormat[1]:=FFrame.height;
+  FDeinterlacerFormat[2]:=FFrame.format;
+end;
+
+// Returns decoder codes: a deinterlaced picture in FFrame, EAGAIN or EOF.
+function TMediaReaderSession.ReceiveVideo: Integer;
+var
+  Ended: Boolean;
+begin
+  while True do
+  begin
+    if Assigned(FDeinterlacer) then
+    begin
+      if FDeinterlacer.Receive(FFrame, Ended) then
+      begin
+        FFrame.best_effort_timestamp:=FFrame.pts;
+        Exit(0);
+      end;
+      if Ended then
+        Exit(AVERROR_EOF);
+    end;
+    Result:=FDecoders[0].ReceiveFrame(FFrame);
+    if (Result = AVERROR_EOF) AND Assigned(FDeinterlacer) AND NOT FDeinterlacerFinished then
+    begin
+      FDeinterlacerFinished:=True;
+      FDeinterlacer.Finish;
+      Continue;
+    end;
+    if Result < 0 then
+      Exit;
+    if FFrame.decode_error_flags <> 0 then
+      Exit;
+    if NOT Assigned(FDeinterlacer) then
+      OpenDeinterlacer
+    else
+    if (FDeinterlacerFormat[0] <> FFrame.width) OR (FDeinterlacerFormat[1] <> FFrame.height) OR (FDeinterlacerFormat[2] <> FFrame.format) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Deinterlace', 'The picture format changes within the source');
+    FFrame.pts:=FFrame.best_effort_timestamp;
+    FDeinterlacer.Send(FFrame);
+    av_frame_unref(FFrame);
+  end;
 end;
 
 function TMediaReaderSession.VideoSample: IMediaSample;
@@ -885,7 +957,10 @@ begin
     for I:=0 to 1 do
       if NOT FDecoderDone[I] then
       begin
-        Code:=FDecoders[I].ReceiveFrame(FFrame);
+        if (I = 0) AND (FSettings.Deinterlace <> mdiOff) then
+          Code:=ReceiveVideo
+        else
+          Code:=FDecoders[I].ReceiveFrame(FFrame);
         if Code = AVERROR_EOF then
           FDecoderDone[I]:=True
         else

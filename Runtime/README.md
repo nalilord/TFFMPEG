@@ -85,7 +85,7 @@ LLVM_MINGW_DIR=/path/to/llvm-mingw \
 Stage all seven matching DLLs together after successful building. This remains
 an FFmpeg n9.1 build with the same pinned library ABI versions. zlib is statically
 linked; its license is additional to the FFmpeg/runtime licenses. The general media facade requires avcodec,
-avformat, avutil, swresample and swscale; it does not import avdevice or avfilter.
+avformat, avfilter, avutil, swresample and swscale; it does not import avdevice.
 PNG availability alone does not establish H.264/Opus or device support.
 
 ### Win32 H.264 and Opus support

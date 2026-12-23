@@ -106,6 +106,12 @@ GOPs with two B frames, plus four seconds of 48 kHz stereo AAC.
   nonzero transport start time.
 - `remux.mp4`: closed GOPs with encoder priming in an edit list.
 
+Run `python3 Tests/Fixtures/generate-filter.py` for the filter fixture, pinned by
+`filter-hashes.json`.
+
+- `interlaced.mkv`: 50 top-field-first MPEG-2 frames of 128x96 at 25 fps. A white
+  32x48 box on black moves 4 pixels per field and starts at x = 4.
+
 Corruption tests create truncated MP4/BMP files in owned test directories and
 remove them on all paths. Encoded outputs are checked with public decoders and
 independent BMP/PNG/JPEG header properties; the SDR PNG example is independently

@@ -401,6 +401,9 @@ begin
   begin
     Context.time_base.num:=1;
     Context.time_base.den:=1000000;
+    // MPEG-4 stores the clock in 16 bits. This one fits all common rates.
+    if Context.codec_id = AV_CODEC_ID_MPEG4 then
+      Context.time_base.den:=60000;
   end;
   Context.framerate.num:=FVideo.FrameRate.Numerator;
   Context.framerate.den:=FVideo.FrameRate.Denominator;
@@ -615,6 +618,8 @@ end;
 procedure TMediaEncoderCore.SubmitVideoAt(const AFrame: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
 var
   EndTime: TMediaTime;
+  Clock: TMediaRate;
+  First, Next: Int64;
 begin
   if FTiming <> mwtPreserve then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Explicit timing requires the preserve timestamp policy');
@@ -623,9 +628,14 @@ begin
   EndTime:=ATimestamp.Add(ADuration);
   if EndTime.Compare(ATimestamp) <= 0 then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Video interval must advance');
-  if (FVideoFrames > 0) AND (ATimestamp.Microseconds <= FLastVideoPTS) then
+  Clock:=TMediaRate.Create(1, FEncoder.CodecContext.time_base.den);
+  First:=ATimestamp.ToTicks(Clock);
+  Next:=EndTime.ToTicks(Clock);
+  if Next <= First then
+    Next:=First + 1;
+  if (FVideoFrames > 0) AND (First <= FLastVideoPTS) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Video timestamps must increase strictly');
-  SubmitVideo(AFrame, ATimestamp.Microseconds, ADuration.Microseconds);
+  SubmitVideo(AFrame, First, Next - First);
 end;
 
 procedure TMediaEncoderCore.SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);

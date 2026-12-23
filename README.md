@@ -30,6 +30,7 @@ No VCL or FMX dependency is required.
 | **Encode and multiplex yourself** | [Encoders](Source/TFFmpeg.Media.Encoder.pas) chosen by codec, encoded [packets](Source/TFFmpeg.Media.Packets.pas) from any source, and a [multiplexer](Source/TFFmpeg.Media.Multiplexer.pas) for files, streams and network output |
 | **Broadcast transport streams** | Several services with names, PIDs and languages; DVB or ATSC signalling, constant rate, PCR and table intervals |
 | **Convert files** | Opus, MP3 and FLAC audio; H.264, HEVC, AV1 and VP9 video presets with quality levels; exact ranges |
+| **Filter** | [Crop, rotate, flip, fade, text, logos, volume, loudness](Source/TFFmpeg.Media.Filters.pas), speed and deinterlacing, or any FFmpeg filter description; in conversion, on a reader or before your own encoder |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
 Progress, status and message events, cancellation, operation timeouts and explicit memory bounds
@@ -225,6 +226,34 @@ Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
 `ConvertURL` for explicit HTTP/HTTPS input.
 
+### Apply filters
+
+Add [typed filters](Source/TFFmpeg.Media.Filters.pas) to a conversion. They run in
+order on upright pictures, before scaling to the output size:
+
+```pascal
+Settings:=TMediaAVConvertSettings.H264AACMP4;
+Settings.Deinterlace:=mdiFields;              // 50 fields become 50 pictures
+Settings.Speed:=1.25;                         // keeps the pitch
+Settings.VideoFilters:=[
+  TMediaVideoFilter.Crop(0, 60, 1920, 960),
+  TMediaVideoFilter.Overlay('logo.png', TMediaOverlaySettings.Create(manTopRight)),
+  TMediaVideoFilter.Text('Live', TMediaTextSettings.Create(48, manBottomLeft)),
+  TMediaVideoFilter.Custom('eq=saturation=1.2'),
+  TMediaVideoFilter.FadeOut(TMediaTime.FromSeconds(1))];
+Settings.AudioFilters:=[
+  TMediaAudioFilter.Loudness(-23),            // EBU R 128
+  TMediaAudioFilter.FadeOut(TMediaTime.FromSeconds(1))];
+TMediaConvert.MediaFile('input.mxf', 'output.mp4', Settings);
+```
+
+Filter times count from the start of the output; `Start` and `Duration` select the
+range in the source. `TMediaFilters.Apply` wraps any reader the same way, and
+`CreateVideo` and `CreateAudio` filter your own pictures and sound before an
+encoder. `Custom` accepts any FFmpeg filter description; never build one from
+untrusted text. Filters depend on the FFmpeg build, so check
+`TMediaCapabilities.HasFilter`; text needs `drawtext`.
+
 ### Encode and multiplex your own media
 
 Choose a codec, feed the encoder pictures or sound from any source and connect it
@@ -330,6 +359,7 @@ Every high-level example is a complete console program using public units.
 | [WriteSamples](Examples/WriteSamples.dpr) | Generate and write raw PCM audio |
 | [ImagesToMP4](Examples/ImagesToMP4.dpr) | Turn still images into H.264 video with rational timing |
 | [RemuxMedia](Examples/RemuxMedia.dpr) | Remux, trim or extract audio without re-encoding, printing events |
+| [FilterVideo](Examples/FilterVideo.dpr) | Deinterlace, change speed, add text, a logo, fades and loudness |
 | [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |
 | [ConvertVideo](Examples/ConvertVideo.dpr) | Convert AV tracks with preserved timing or explicit CFR |
