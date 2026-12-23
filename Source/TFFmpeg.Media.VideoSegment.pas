@@ -9,6 +9,7 @@ interface
 uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
+  TFFmpeg.Media.Events,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Images;
 
@@ -39,7 +40,8 @@ type
     // Relative to the first video presentation timestamp. Sample-and-hold CFR;
     // last output frame may pad less than one period, without inventing source coverage.
     class function ConvertFile(const ASource, ADestination: String; const ASettings: TMediaVideoSegmentSettings;
-      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil): TMediaVideoSegmentResult; static;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaVideoSegmentResult; static;
   end;
 
 implementation
@@ -55,6 +57,7 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files;
 
 procedure TMediaVideoSegmentSettings.Validate;
@@ -74,7 +77,7 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Video segment', 'A repeat cycle requires a known positive duration');
 end;
 
-class function TMediaVideoSegment.ConvertFile(const ASource, ADestination: String; const ASettings: TMediaVideoSegmentSettings;
+function ConvertSegment(const ASource, ADestination: String; const ASettings: TMediaVideoSegmentSettings;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaVideoSegmentResult;
 var
   Reader: IMediaReader;
@@ -90,6 +93,7 @@ var
   RepeatFinish: TMediaTime;
   Progress: TMediaProgress;
   FrameIndex, DecodedFrames: Int64;
+  Started: UInt64;
   Selected: Integer;
 
   procedure Check;
@@ -140,6 +144,8 @@ var
       Progress:=Default(TMediaProgress);
       Progress.Stage:=AStage;
       Progress.ProcessedTime:=ATime;
+      Progress.TotalTime:=ASettings.FDuration;
+      Progress.ElapsedMilliseconds:=MediaClock - Started;
       AProgress(Progress);
     end;
     Check;
@@ -173,6 +179,7 @@ var
 begin
   Result:=Default(TMediaVideoSegmentResult);
   DecodedFrames:=0;
+  Started:=MediaClock;
   ASettings.Validate;
   RequireDifferentFiles(ASource, ADestination);
   Check;
@@ -298,6 +305,25 @@ begin
     finally
       SourceGuard.Free;
     end;
+  end;
+end;
+
+class function TMediaVideoSegment.ConvertFile(const ASource, ADestination: String; const ASettings: TMediaVideoSegmentSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaVideoSegmentResult;
+var
+  Scope: TMediaEventScope;
+begin
+  Scope:=TMediaEventScope.Create('Convert video segment', AEvents, AProgress);
+  try
+    try
+      Result:=ConvertSegment(ASource, ADestination, ASettings, Scope.Callback, AToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
   end;
 end;
 

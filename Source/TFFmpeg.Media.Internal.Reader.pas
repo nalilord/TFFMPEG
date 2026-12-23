@@ -8,6 +8,8 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  libavformat,
+  libavutil_dict,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Streams,
@@ -24,6 +26,11 @@ function ProbeRemoteURL(const AURL: String; const ASettings: TMediaInputSettings
 function OpenMediaDevice(const ADeviceName, AFormatName: String; const ASettings: TMediaReaderSettings;
   const AToken: IMediaCancellationToken): IMediaReader;
 
+// Shared native helpers. The caller owns the returned dictionary.
+function Snapshot(AContext: PAVFormatContext): TMediaInfo;
+function InputOptions(const ASettings: TMediaInputSettings): PAVDictionary;
+procedure ValidateHTTPURL(const AURL: String);
+
 implementation
 
 uses
@@ -36,11 +43,9 @@ uses
   libavcodec_codec_id,
   libavcodec_codec_par,
   libavcodec_packet,
-  libavformat,
   libavformat_avio,
   libavutil,
   libavutil_channel_layout,
-  libavutil_dict,
   libavutil_display,
   libavutil_error,
   libavutil_frame,

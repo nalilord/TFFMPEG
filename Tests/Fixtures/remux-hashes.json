@@ -1,0 +1,8 @@
+{
+  "generator": "ffmpeg version 8.1.3 Copyright (c) 2000-2026 the FFmpeg developers",
+  "sha256": {
+    "remux.mkv": "778553aa030057adf0fb3e09d6acd5be839827f0a7f326b9a9b8591d974bda1d",
+    "remux-open.ts": "b7f3b0d0b962a31302eaf0ba2d92624f194fa483cdbfdf2036ea68ee881656ce",
+    "remux.mp4": "bb806384c05c4cdba83aeca066cf13a4e3f4a65b03ffba458e5ed1d999b9b59d"
+  }
+}

@@ -33,6 +33,9 @@ type
     destructor Destroy; override;
     function Allocate(const AMuxerName, AFilename: String): Integer;
     function AddStream(ACodecContext: PAVCodecContext; out AStreamIndex: Integer): Integer;
+    // Copies codec parameters without an encoder. WritePacket then expects
+    // timestamps in ATimeBase, usually ASource.time_base. Borrows the source.
+    function AddCopyStream(ASource: PAVStream; const ATimeBase: TAVRational; out AStreamIndex: Integer): Integer;
     // AOptions remains caller-owned; native code consumes recognized entries.
     // Interrupt state is borrowed until Close or successful Finish closes IO.
     function WriteHeader(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
@@ -137,6 +140,45 @@ begin
   Stream.avg_frame_rate:=ACodecContext.framerate;
   SetLength(FEncoderTimeBases, FFormatContext.nb_streams);
   FEncoderTimeBases[Stream.index]:=ACodecContext.time_base;
+  AStreamIndex:=Stream.index;
+  Result:=0;
+end;
+
+function TFFmpegOutput.AddCopyStream(ASource: PAVStream; const ATimeBase: TAVRational; out AStreamIndex: Integer): Integer;
+var
+  Stream: PAVStream;
+  Tag, OtherTag: Cardinal;
+begin
+  Result:=AVERROR_EINVAL;
+  AStreamIndex:=-1;
+  if NOT Assigned(FFormatContext) OR NOT Assigned(ASource) OR FHeaderWritten OR FFinished OR FFailed OR
+    (ATimeBase.num <= 0) OR (ATimeBase.den <= 0) OR (FFormatContext.nb_streams >= 256) then
+    Exit;
+  Stream:=avformat_new_stream(FFormatContext, nil);
+  if NOT Assigned(Stream) then
+    Exit(AVERROR_ENOMEM);
+  Result:=avcodec_parameters_copy(Stream.codecpar, ASource.codecpar);
+  if Result < 0 then
+  begin
+    FFailed:=True;
+    Exit;
+  end;
+  // Keep the sample-entry tag only where the target container knows it. This
+  // distinguishes hvc1 from hev1 in MP4; foreign tags would be rejected.
+  Tag:=ASource.codecpar.codec_tag.tag;
+  Stream.codecpar.codec_tag.tag:=0;
+  OtherTag:=0;
+  if NOT Assigned(FFormatContext.oformat.codec_tag) OR
+    (av_codec_get_id(FFormatContext.oformat.codec_tag, Tag) = ASource.codecpar.codec_id) OR
+    (av_codec_get_tag2(FFormatContext.oformat.codec_tag, ASource.codecpar.codec_id, @OtherTag) = 0) then
+    Stream.codecpar.codec_tag.tag:=Tag;
+  Stream.time_base:=ATimeBase;
+  Stream.avg_frame_rate:=ASource.avg_frame_rate;
+  Stream.r_frame_rate:=ASource.r_frame_rate;
+  Stream.sample_aspect_ratio:=ASource.sample_aspect_ratio;
+  Stream.disposition:=ASource.disposition;
+  SetLength(FEncoderTimeBases, FFormatContext.nb_streams);
+  FEncoderTimeBases[Stream.index]:=ATimeBase;
   AStreamIndex:=Stream.index;
   Result:=0;
 end;

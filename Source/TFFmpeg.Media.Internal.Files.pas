@@ -12,7 +12,8 @@ type
     FOverwrite: Boolean;
     FPublished: Boolean;
   public
-    constructor Create(const ADestination: String; AOverwrite: Boolean);
+    // AKeepExtension suits muxers that inspect the extension of their own file.
+    constructor Create(const ADestination: String; AOverwrite: Boolean; AKeepExtension: Boolean = False);
     destructor Destroy; override;
     procedure Publish;
     property Temporary: String read FTemporary;
@@ -145,7 +146,7 @@ begin
 {$ENDIF}
 end;
 
-constructor TMediaLocalOutput.Create(const ADestination: String; AOverwrite: Boolean);
+constructor TMediaLocalOutput.Create(const ADestination: String; AOverwrite: Boolean; AKeepExtension: Boolean);
 var
   Identifier: TGUID;
   Candidate: String;
@@ -166,6 +167,8 @@ begin
     if CreateGUID(Identifier) <> 0 then
       raise EFFmpegMediaError.Create(mecInputOutput, 'Create output', 'Cannot generate a temporary filename');
     Candidate:=FDestination + '.tffmpeg-' + GUIDToString(Identifier) + '.tmp';
+    if AKeepExtension then
+      Candidate:=Candidate + ExtractFileExt(FDestination);
     if ReserveFile(Candidate) then
     begin
       FTemporary:=Candidate;

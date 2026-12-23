@@ -3,11 +3,17 @@ unit TFFmpeg.Media.Internal.Writer;
 interface
 
 uses
+  libavutil_dict,
+  TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Writer;
 
 function OpenMediaOutput(const AFilename: String; const ASettings: TMediaWriterSettings;
   const AToken: IMediaCancellationToken): IMediaWriter;
+
+// Shared native helpers. The caller owns the dictionary.
+procedure MakeOptions(const AOptions: TMediaOptions; var ADictionary: PAVDictionary);
+procedure RequireConsumed(ADictionary: PAVDictionary; const AOperation: String);
 
 implementation
 
@@ -28,7 +34,6 @@ uses
   libavutil,
   libavutil_audio_fifo,
   libavutil_channel_layout,
-  libavutil_dict,
   libavutil_error,
   libavutil_frame,
   libavutil_imgutils,
@@ -40,7 +45,6 @@ uses
   TFFmpeg.Output,
   TFFmpeg.Utils,
   TFFmpeg.VideoScaler,
-  TFFmpeg.Media.Types,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Internal.Files,

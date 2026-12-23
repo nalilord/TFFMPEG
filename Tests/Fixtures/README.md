@@ -96,6 +96,16 @@ synthetic media under the repository license; no public media is downloaded.
   TIFF orientation 6 entry (90 degrees clockwise). Display dimensions are 2x3;
   explicit coded geometry stays 3x2. JPEG color assertions use codec tolerances.
 
+Run `python3 Tests/Fixtures/generate-remux.py` for the remux fixtures, pinned by
+`remux-hashes.json`. All hold 100 64x48 test-pattern frames at 25 fps in one-second
+GOPs with two B frames, plus four seconds of 48 kHz stereo AAC.
+
+- `remux.mkv`: closed GOPs, German audio tag, two SubRip cues and two chapters.
+  Millisecond Matroska times exercise sample-clock reconstruction.
+- `remux-open.ts`: open GOPs with leading pictures, Annex B/ADTS packing and a
+  nonzero transport start time.
+- `remux.mp4`: closed GOPs with encoder priming in an edit list.
+
 Corruption tests create truncated MP4/BMP files in owned test directories and
 remove them on all paths. Encoded outputs are checked with public decoders and
 independent BMP/PNG/JPEG header properties; the SDR PNG example is independently

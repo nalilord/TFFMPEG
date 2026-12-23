@@ -5,6 +5,7 @@ interface
 uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
+  TFFmpeg.Media.Events,
   TFFmpeg.Media.Devices,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Images;
@@ -63,13 +64,14 @@ type
     // Stop finalizes valid queued media; cancellation aborts unpublished output.
     class function WriteFile(const AFilename: String; const ASettings: TMediaRecordingSettings;
       AProgress: TMediaProgressCallback = nil; const AStopToken: IMediaCancellationToken = nil;
-      const ACancelToken: IMediaCancellationToken = nil): TMediaRecordingResult; static;
+      const ACancelToken: IMediaCancellationToken = nil; AEvents: TMediaEvents = nil): TMediaRecordingResult; static;
   end;
 
 implementation
 
 uses
   TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Recording;
 
 class function TMediaRecordingSettings.H264MP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaRecordingSettings;
@@ -138,9 +140,22 @@ begin
 end;
 
 class function TMediaRecording.WriteFile(const AFilename: String; const ASettings: TMediaRecordingSettings;
-  AProgress: TMediaProgressCallback; const AStopToken, ACancelToken: IMediaCancellationToken): TMediaRecordingResult;
+  AProgress: TMediaProgressCallback; const AStopToken, ACancelToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaRecordingResult;
+var
+  Scope: TMediaEventScope;
 begin
-  Result:=WriteCaptureRecording(AFilename, ASettings, nil, AProgress, AStopToken, ACancelToken);
+  Scope:=TMediaEventScope.Create('Record device', AEvents, AProgress);
+  try
+    try
+      Result:=WriteCaptureRecording(AFilename, ASettings, nil, Scope.Callback, AStopToken, ACancelToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
+  end;
 end;
 
 end.

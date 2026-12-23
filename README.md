@@ -26,10 +26,11 @@ No VCL or FMX dependency is required.
 | **Work with individual frames** | [Displayed-frame access](Source/TFFmpeg.Media.VideoCursor.pas), optional MPEG-2 indexing and [video segments](Source/TFFmpeg.Media.VideoSegment.pas) with repeat support |
 | **Extract and transform images** | Screenshots, BMP/PNG/JPEG, fit/fill/stretch, alpha compositing, pixel aspect and supported orientation transforms |
 | **Create media** | Raw audio/video encoding, still-image sequences, H.264 MP4, PCM WAV and Ogg/Opus |
+| **Remux and trim losslessly** | Change containers, cut ranges at keyframes, extract, drop or reorder tracks; keeps chapters, tags, cover art and attachments |
 | **Convert files** | MP3 to Opus, selected-track audio conversion, H.264/Opus Matroska and H.264/AAC MP4 presets |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
-Progress callbacks, cancellation, operation timeouts and explicit memory bounds
+Progress, status and message events, cancellation, operation timeouts and explicit memory bounds
 are part of the API. Writers publish completed output only after successful
 finalization; existing destinations are protected by default.
 
@@ -86,6 +87,59 @@ end.
 Screenshot extraction selects the first displayed frame at or after the requested
 time and reports the actual timestamp. Returned metadata and image buffers remain
 valid after the input closes.
+
+### Change the container, trim or extract without re-encoding
+
+```pascal
+uses
+  TFFmpeg.Media,
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Remux;
+
+var
+  Remuxed: TMediaRemuxResult;
+begin
+  TFFmpegMedia.RemuxFile('movie.mkv', 'movie.mp4');
+  TFFmpegMedia.RemuxFile('movie.mkv', 'audio.m4a', TMediaRemuxSettings.AudioOnly);
+  Remuxed:=TFFmpegMedia.RemuxFile('movie.mkv', 'clip.mp4',
+    TMediaRemuxSettings.Range(TMediaTime.FromSeconds(60), TMediaTime.FromSeconds(30)));
+  WriteLn('Clip starts at ', Remuxed.ActualStart.Seconds:0:3, ' s');
+end;
+```
+
+Copied video can only start at a keyframe. A clip therefore begins at the last
+keyframe at or before the requested start and reports it as `ActualStart`; its
+end stays at the requested position. Use `ConvertFile` when re-encoding is acceptable.
+
+Subtitles, attachments, data and cover art that the target container cannot hold
+are skipped and listed in `SkippedStreams`; unsupported audio or video fails. Set
+`UnsupportedStreams` to change this, or `StreamIndexes` to choose and order tracks.
+Sources without usable timestamps, such as raw H.264, must be converted instead.
+
+### Follow progress, status and messages
+
+Assign handlers to a `TMediaEvents` object and pass it as the last argument of a
+remux, conversion, video segment or recording:
+
+```pascal
+Events:=TMediaEvents.Create;
+try
+  Events.OnProgress:=HandleProgress; // Percent, Speed, RemainingMilliseconds, ...
+  Events.OnStatus:=HandleStatus;     // Opening ... completed, cancelled or failed
+  Events.OnMessage:=HandleMessage;   // Library notes and FFmpeg's own log lines
+  TFFmpegMedia.RemuxFile('movie.mkv', 'movie.mp4', TMediaRemuxSettings.Default,
+    nil, nil, Events);
+finally
+  Events.Free;
+end;
+```
+
+Handlers run on the thread that called the operation. From a worker thread, forward
+to VCL/FMX controls with `TThread.Queue`. An exception in a handler stops the
+operation. While `OnMessage` is assigned, the library uses FFmpeg's process-wide log
+callback and restores FFmpeg's default afterwards; set `NativeMessages:=False` if the
+application installs its own. Messages from FFmpeg's internal worker threads and the
+live capture thread still go to FFmpeg's default output.
 
 ### Convert audio or video
 
@@ -184,6 +238,7 @@ Every high-level example is a complete console program using public units.
 | [GrabFrame](Examples/GrabFrame.dpr) | Save a screenshot as BMP, PNG or JPEG |
 | [WriteSamples](Examples/WriteSamples.dpr) | Generate and write raw PCM audio |
 | [ImagesToMP4](Examples/ImagesToMP4.dpr) | Turn still images into H.264 video with rational timing |
+| [RemuxMedia](Examples/RemuxMedia.dpr) | Remux, trim or extract audio without re-encoding, printing events |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |
 | [ConvertVideo](Examples/ConvertVideo.dpr) | Convert AV tracks with preserved timing or explicit CFR |
 | [ListDevices](Examples/ListDevices.dpr) | Enumerate cameras, microphones and their modes |

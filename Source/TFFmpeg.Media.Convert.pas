@@ -5,6 +5,7 @@ interface
 uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
+  TFFmpeg.Media.Events,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Images;
 
@@ -79,12 +80,15 @@ type
   TMediaConvert = class sealed
   public
     class function MediaFile(const ASource, ADestination: String; const ASettings: TMediaAVConvertSettings;
-      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil): TMediaConversionResult; static;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaConversionResult; static;
     class function MediaURL(const AURL, ADestination: String; const ASettings: TMediaAVConvertSettings;
-      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil): TMediaConversionResult; static;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaConversionResult; static;
     class function AudioFile(const ASource, ADestination: String): TMediaConversionResult; overload; static;
     class function AudioFile(const ASource, ADestination: String; const ASettings: TMediaAudioConvertSettings;
-      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil): TMediaConversionResult; overload; static;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaConversionResult; overload; static;
   end;
 
 implementation
@@ -94,61 +98,12 @@ uses
   SysUtils,
 {$ELSE}
   System.SysUtils,
-  System.Diagnostics,
 {$ENDIF}
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files;
-
-function ClockMilliseconds: UInt64;
-{$IFNDEF FPC}
-var
-  Ticks, Frequency: Int64;
-{$ENDIF}
-begin
-{$IFDEF FPC}
-  Result:=GetTickCount64;
-{$ELSE}
-  Ticks:=TStopwatch.GetTimeStamp;
-  Frequency:=TStopwatch.Frequency;
-  Result:=UInt64(Ticks DIV Frequency) * 1000 + UInt64((Ticks MOD Frequency) * 1000 DIV Frequency);
-{$ENDIF}
-end;
-
-procedure ReportProgress(AProgress: TMediaProgressCallback; AInterval: Cardinal; AStage: TMediaProgressStage;
-  const ATotalDuration, AProcessedTime: TMediaTime; ABytes: Int64; AStarted: UInt64; var ALastProgress: UInt64; AForce: Boolean);
-var
-  Progress: TMediaProgress;
-  NowMilliseconds: UInt64;
-  Percent: Int64;
-begin
-  if NOT Assigned(AProgress) then
-    Exit;
-  NowMilliseconds:=ClockMilliseconds;
-  if NOT AForce AND (NowMilliseconds - ALastProgress < AInterval) then
-    Exit;
-  ALastProgress:=NowMilliseconds;
-  Progress:=Default(TMediaProgress);
-  Progress.Stage:=AStage;
-  Progress.ProcessedTime:=AProcessedTime;
-  Progress.Bytes:=ABytes;
-  Progress.ElapsedMilliseconds:=NowMilliseconds - AStarted;
-  if ATotalDuration.Valid AND (ATotalDuration.Microseconds > 0) then
-  begin
-    Percent:=99;
-    if AProcessedTime.Compare(ATotalDuration) < 0 then
-      Percent:=Trunc(AProcessedTime.Microseconds / ATotalDuration.Microseconds * 100);
-    if Percent < 0 then
-      Percent:=0;
-    if Percent > 99 then
-      Percent:=99;
-    if AStage = mpsCompleted then
-      Percent:=100;
-    Progress.Percent:=TMediaOptionalInt64.Create(Percent, AStage <> mpsCompleted);
-  end;
-  AProgress(Progress);
-end;
 
 class function TMediaAVConvertSettings.H264OpusMatroska(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings;
 begin
@@ -235,7 +190,7 @@ begin
   Result:=AudioFile(ASource, ADestination, TMediaAudioConvertSettings.OggOpus);
 end;
 
-class function TMediaConvert.AudioFile(const ASource, ADestination: String; const ASettings: TMediaAudioConvertSettings;
+function ConvertAudioInput(const ASource, ADestination: String; const ASettings: TMediaAudioConvertSettings;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaConversionResult;
 var
   Reader: IMediaReader;
@@ -254,7 +209,7 @@ var
 
   procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
   begin
-    ReportProgress(AProgress, ASettings.ProgressIntervalMilliseconds, AStage, TotalDuration, ProcessedTime,
+    ReportMediaProgress(AProgress, ASettings.ProgressIntervalMilliseconds, AStage, TotalDuration, ProcessedTime,
       ProcessedBytes, Started, LastProgress, AForce);
   end;
 
@@ -262,7 +217,7 @@ begin
   Result:=Default(TMediaConversionResult);
   ASettings.Validate;
   RequireDifferentFiles(ASource, ADestination);
-  Started:=ClockMilliseconds;
+  Started:=MediaClock;
   LastProgress:=Started;
   Samples:=0;
   ProcessedBytes:=0;
@@ -282,6 +237,9 @@ begin
     for I:=0 to Length(Streams) - 1 do
       if Streams[I].Index = Selected then
         TotalDuration:=Streams[I].Duration;
+    // Matroska commonly records only the container duration.
+    if NOT TotalDuration.Valid then
+      TotalDuration:=Reader.Info.Duration;
     WriterSettings:=ASettings.Output;
     if ASettings.MetadataPolicy = mmpCopyContainerText then
       WriterSettings.Metadata:=MergeMetadata(Reader.Info.Metadata, WriterSettings.Metadata);
@@ -289,6 +247,7 @@ begin
     try
       Result.FAudioEncoderName:=Writer.AudioEncoderName;
       Result.FAudioSampleRate:=WriterSettings.Audio.SampleRate;
+      PostMediaMessage(mmlInfo, 'Encoding audio stream ' + IntToStr(Selected) + ' with ' + Result.FAudioEncoderName);
       Report(mpsProcessing, True);
       while True do
       begin
@@ -316,7 +275,7 @@ begin
       Writer.Finish;
       Result.FAudioSamples:=Samples;
       Result.FDuration:=ProcessedTime;
-      Result.FElapsedMilliseconds:=ClockMilliseconds - Started;
+      Result.FElapsedMilliseconds:=MediaClock - Started;
       // Completion is observable only after Finish has closed and published.
       Report(mpsCompleted, True);
     finally
@@ -382,7 +341,7 @@ var
 
   procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
   begin
-    ReportProgress(AProgress, ASettings.ProgressIntervalMilliseconds, AStage, TotalDuration, ProcessedTime,
+    ReportMediaProgress(AProgress, ASettings.ProgressIntervalMilliseconds, AStage, TotalDuration, ProcessedTime,
       ProcessedBytes, Started, LastProgress, AForce);
   end;
 
@@ -443,7 +402,7 @@ begin
   ASettings.Validate;
   if NOT AUseURL then
     RequireDifferentFiles(ASource, ADestination);
-  Started:=ClockMilliseconds;
+  Started:=MediaClock;
   LastProgress:=Started;
   ProcessedBytes:=0;
   ProcessedTime:=TMediaTime.FromMicroseconds(0);
@@ -486,6 +445,8 @@ begin
     if ImageSettings.TimeoutMilliseconds = 0 then
       ImageSettings.TimeoutMilliseconds:=WriterSettings.TimeoutMilliseconds;
     TotalDuration:=SelectedDuration(Reader.Info, SelectedVideo, SelectedAudio, Reader.PresentationOrigin);
+    if NOT TotalDuration.Valid then
+      TotalDuration:=Reader.Info.Duration;
     FrameBase:=TMediaRate.Unknown;
     FramePeriod:=TMediaTime.Unknown;
     if VideoEncoding.Enabled then
@@ -500,6 +461,10 @@ begin
       Result.FAudioEncoderName:=Writer.AudioEncoderName;
       if AudioEncoding.Enabled then
         Result.FAudioSampleRate:=AudioEncoding.SampleRate;
+      if VideoEncoding.Enabled then
+        PostMediaMessage(mmlInfo, 'Encoding video stream ' + IntToStr(SelectedVideo) + ' with ' + Result.FVideoEncoderName);
+      if AudioEncoding.Enabled then
+        PostMediaMessage(mmlInfo, 'Encoding audio stream ' + IntToStr(SelectedAudio) + ' with ' + Result.FAudioEncoderName);
       Report(mpsProcessing, True);
       while True do
       begin
@@ -555,7 +520,7 @@ begin
       Report(mpsFinalizing, True);
       Writer.Finish;
       Result.FDuration:=ProcessedTime;
-      Result.FElapsedMilliseconds:=ClockMilliseconds - Started;
+      Result.FElapsedMilliseconds:=MediaClock - Started;
       Report(mpsCompleted, True);
     finally
       Writer.Abort;
@@ -565,16 +530,61 @@ begin
   end;
 end;
 
-class function TMediaConvert.MediaFile(const ASource, ADestination: String; const ASettings: TMediaAVConvertSettings;
-  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaConversionResult;
+class function TMediaConvert.AudioFile(const ASource, ADestination: String; const ASettings: TMediaAudioConvertSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaConversionResult;
+var
+  Scope: TMediaEventScope;
 begin
-  Result:=ConvertAVInput(ASource, ADestination, False, ASettings, AProgress, AToken);
+  Scope:=TMediaEventScope.Create('Convert audio', AEvents, AProgress);
+  try
+    try
+      Result:=ConvertAudioInput(ASource, ADestination, ASettings, Scope.Callback, AToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
+  end;
+end;
+
+class function TMediaConvert.MediaFile(const ASource, ADestination: String; const ASettings: TMediaAVConvertSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaConversionResult;
+var
+  Scope: TMediaEventScope;
+begin
+  Scope:=TMediaEventScope.Create('Convert file', AEvents, AProgress);
+  try
+    try
+      Result:=ConvertAVInput(ASource, ADestination, False, ASettings, Scope.Callback, AToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
+  end;
 end;
 
 class function TMediaConvert.MediaURL(const AURL, ADestination: String; const ASettings: TMediaAVConvertSettings;
-  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaConversionResult;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaConversionResult;
+var
+  Scope: TMediaEventScope;
 begin
-  Result:=ConvertAVInput(AURL, ADestination, True, ASettings, AProgress, AToken);
+  Scope:=TMediaEventScope.Create('Convert URL', AEvents, AProgress);
+  try
+    try
+      Result:=ConvertAVInput(AURL, ADestination, True, ASettings, Scope.Callback, AToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
+  end;
 end;
 
 end.

@@ -27,12 +27,18 @@ type
     FBytes: Int64;
     FElapsedMilliseconds: UInt64;
     FPercent: TMediaOptionalInt64;
+    FTotalTime: TMediaTime;
   public
+    // Media seconds processed per elapsed second; zero until measurable.
+    function Speed: Double;
+    // Estimated from the average speed; unknown without a known total time.
+    function RemainingMilliseconds: TMediaOptionalInt64;
     property Stage: TMediaProgressStage read FStage write FStage;
     property ProcessedTime: TMediaTime read FProcessedTime write FProcessedTime;
     property Bytes: Int64 read FBytes write FBytes;
     property ElapsedMilliseconds: UInt64 read FElapsedMilliseconds write FElapsedMilliseconds;
     property Percent: TMediaOptionalInt64 read FPercent write FPercent;
+    property TotalTime: TMediaTime read FTotalTime write FTotalTime;
   end;
   TMediaProgressCallback = procedure(const AProgress: TMediaProgress) of object;
 
@@ -64,6 +70,28 @@ type
     function IsCancellationRequested: Boolean;
     procedure ThrowIfCancellationRequested(const AOperation: String);
   end;
+
+function TMediaProgress.Speed: Double;
+begin
+  Result:=0;
+  if FProcessedTime.Valid AND (FElapsedMilliseconds > 0) then
+    Result:=FProcessedTime.Microseconds / 1000 / FElapsedMilliseconds;
+end;
+
+function TMediaProgress.RemainingMilliseconds: TMediaOptionalInt64;
+var
+  Remaining: Int64;
+begin
+  Result:=TMediaOptionalInt64.Unknown;
+  if FStage = mpsCompleted then
+    Exit(TMediaOptionalInt64.Create(0));
+  if NOT FTotalTime.Valid OR (Speed <= 0) then
+    Exit;
+  Remaining:=FTotalTime.Microseconds - FProcessedTime.Microseconds;
+  if Remaining < 0 then
+    Remaining:=0;
+  Result:=TMediaOptionalInt64.Create(Round(Remaining / 1000 / Speed), True);
+end;
 
 constructor TMediaCancellationState.Create;
 begin

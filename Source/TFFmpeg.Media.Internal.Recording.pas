@@ -84,6 +84,7 @@ var
     Progress:=Default(TMediaProgress);
     Progress.Stage:=AStage;
     Progress.ProcessedTime:=Result.Duration;
+    Progress.TotalTime:=ASettings.Duration;
     Progress.Bytes:=SubmittedBytes;
     Progress.ElapsedMilliseconds:=NowTime - Started;
     if ASettings.Duration.Valid then
