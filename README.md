@@ -226,6 +226,20 @@ Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
 `ConvertURL` for explicit HTTP/HTTPS input.
 
+Pictures stay in the decoder's YUV format from source to encoder and keep the
+source's color. Output is 8 bit 4:2:0 unless you ask for more:
+
+```pascal
+Video:=Output.Video;
+Video.PixelFormat:=mpfNative;                 // the source's depth and chroma, also HDR
+Video.Color:=TMediaColorInfo.Rec709;          // optional: convert to another YUV matrix
+Output.Video:=Video;
+```
+
+Set `TMediaReaderSettings.PixelFormat` to `mpfNative` or a YUV format to read such
+pictures yourself, and pass your own planes to `TMediaFrames.CopyVideo`. HDR needs
+10 bit output; tone mapping to SDR is not supported.
+
 ### Apply filters
 
 Add [typed filters](Source/TFFmpeg.Media.Filters.pas) to a conversion. They run in

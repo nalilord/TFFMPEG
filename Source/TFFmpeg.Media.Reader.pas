@@ -105,7 +105,7 @@ begin
   FInput.Validate;
   if (FVideoStreamIndex < -2) OR (FAudioStreamIndex < -2) OR ((FVideoStreamIndex = -2) AND (FAudioStreamIndex = -2)) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'Select at least one valid audio/video stream');
-  if NOT (FPixelFormat IN [mpfRGB24, mpfBGRA32]) OR NOT (FSampleFormat IN [msfS16, msfFloat32]) then
+  if (FPixelFormat < mpfRGB24) OR (FPixelFormat > High(TMediaPixelFormat)) OR NOT (FSampleFormat IN [msfS16, msfFloat32]) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'An explicit supported pixel/sample format is required');
   if ((FSampleRate <> 0) AND ((FSampleRate < 8000) OR (FSampleRate > 192000))) OR (FChannels < 0) OR (FChannels > 2) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'Output audio requires 8-192 kHz and mono/stereo');

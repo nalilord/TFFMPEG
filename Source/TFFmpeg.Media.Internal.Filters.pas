@@ -20,6 +20,8 @@ type
     Origin: TMediaTime;
     // Duration of the output, if known.
     Total: TMediaTime;
+    // The reader delivers the decoder's own pictures.
+    Native: Boolean;
     // Apply the source's rotation and pixel shape before filtering.
     Upright: Boolean;
   end;
@@ -42,6 +44,7 @@ uses
   libavutil_channel_layout,
   libavutil_frame,
   libavutil_mathematics,
+  libavutil_pixdesc,
   libavutil_pixfmt,
   libavutil_rational,
   libavutil_samplefmt,
@@ -51,7 +54,8 @@ uses
   TFFmpeg.Media.Images,
   TFFmpeg.Media.Internal.FilterGraph,
   TFFmpeg.Media.Internal.Frames,
-  TFFmpeg.Media.Internal.Images;
+  TFFmpeg.Media.Internal.Images,
+  TFFmpeg.Media.Internal.Pixels;
 
 type
   TVideoPipe = class(TInterfacedObject, IMediaVideoPipe)
@@ -66,11 +70,13 @@ type
     FStreamIndex: Integer;
     FUsed: Boolean;
     FFinished: Boolean;
-    procedure Open(AWidth, AHeight, AFormat: Integer);
+    procedure Open(AWidth, AHeight: Integer; AFormat: TAVPixelFormat; AMatrix: TAVColorSpace; ARange: TAVColorRange);
     procedure Collect;
   public
-    constructor Create(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer; const ARate: TMediaRate; const ATotal: TMediaTime);
+    constructor Create(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer; const ARate: TMediaRate; const ATotal: TMediaTime;
+      AFormat: TAVPixelFormat; AMatrix: TAVColorSpace; ARange: TAVColorRange);
     destructor Destroy; override;
+    function PixelFormatName: String;
     function GetWidth: Integer;
     function GetHeight: Integer;
     function OutputRate: TMediaRate;
@@ -115,6 +121,7 @@ type
     FWidth: Integer;
     FHeight: Integer;
     FRate: TMediaRate;
+    FFormatName: String;
     function FindStream(AIndex: Integer): TMediaStreamInfo;
     function Upright(const AFrame: IMediaVideoFrame): IMediaVideoFrame;
     procedure OpenVideo;
@@ -187,7 +194,7 @@ begin
 end;
 
 constructor TVideoPipe.Create(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer; const ARate: TMediaRate;
-  const ATotal: TMediaTime);
+  const ATotal: TMediaTime; AFormat: TAVPixelFormat; AMatrix: TAVColorSpace; ARange: TAVColorRange);
 begin
   inherited Create;
   if (AWidth < 1) OR (AHeight < 1) OR (Int64(AWidth) * AHeight > MEDIA_MAX_PIXELS) then
@@ -198,7 +205,7 @@ begin
   FStreamIndex:=-1;
   FFrame:=NewFrame;
   // Opened before the first picture, so that mistakes show up early.
-  Open(AWidth, AHeight, Ord(AV_PIX_FMT_BGRA));
+  Open(AWidth, AHeight, AFormat, AMatrix, ARange);
 end;
 
 destructor TVideoPipe.Destroy;
@@ -209,8 +216,23 @@ begin
   inherited Destroy;
 end;
 
-procedure TVideoPipe.Open(AWidth, AHeight, AFormat: Integer);
+function OverlayFormat(AFormat: TAVPixelFormat): String;
 var
+  WidthShift, HeightShift: Integer;
+begin
+  ChromaShifts(PlanarFormat(AFormat, False), WidthShift, HeightShift);
+  Result:='yuv444';
+  if WidthShift > 0 then
+    Result:='yuv422';
+  if HeightShift > 0 then
+    Result:='yuv420';
+  if PixelDepth(AFormat) > 8 then
+    Result:=Result + 'p10';
+end;
+
+procedure TVideoPipe.Open(AWidth, AHeight: Integer; AFormat: TAVPixelFormat; AMatrix: TAVColorSpace; ARange: TAVColorRange);
+var
+  Expression: String;
   Text, Current, Next: String;
   Stills: Array of PAVFrame;
   Backing: Array of TBytes;
@@ -222,10 +244,10 @@ begin
   FFormat:=NewFrame;
   FFormat.width:=AWidth;
   FFormat.height:=AHeight;
-  FFormat.format:=AFormat;
+  FFormat.format:=Ord(AFormat);
   FFormat.sample_aspect_ratio:=Rational(1, 1);
-  FFormat.colorspace:=AVCOL_SPC_RGB;
-  FFormat.color_range:=AVCOL_RANGE_JPEG;
+  FFormat.colorspace:=AMatrix;
+  FFormat.color_range:=ARange;
   Rate:=Rational(0, 1);
   if FRate.Known then
     Rate:=Rational(FRate.Numerator, FRate.Denominator);
@@ -247,14 +269,23 @@ begin
         Current:=Current + '[tffm_p' + IntToStr(Count) + ']';
         Inc(Count);
       end;
-      Text:=Text + Current + FFilters[I].Expression + FadeOutTimes(FFilters[I].OpenFadeOut, FTotal) + Next + ';';
+      Expression:=FFilters[I].Expression;
+      if IsYUVFormat(AFormat) AND (FFilters[I].PlanarExpression <> '') then
+        Expression:=FFilters[I].PlanarExpression
+      else
+      if IsYUVFormat(AFormat) AND Assigned(FFilters[I].Picture) then
+        // Stay in YUV. FFmpeg's automatic choice would reduce 10 bits to 8.
+        Expression:=StringReplace(Expression, 'overlay=format=rgb', 'overlay=format=' + OverlayFormat(AFormat), []);
+      Text:=Text + Current + Expression + FadeOutTimes(FFilters[I].OpenFadeOut, FTotal) + Next + ';';
       Current:=Next;
     end;
-    Text:=Text + Current + 'format=pix_fmts=';
-    if AFormat = Ord(AV_PIX_FMT_RGB24) then
-      Text:=Text + 'rgb24[out]'
+    if AFormat = AV_PIX_FMT_RGB24 then
+      Text:=Text + Current + 'format=pix_fmts=rgb24[out]'
     else
-      Text:=Text + 'bgra[out]';
+    if AFormat = AV_PIX_FMT_BGRA then
+      Text:=Text + Current + 'format=pix_fmts=bgra[out]'
+    else
+      Text:=Text + Current + 'null[out]';
     FGraph:=TMediaFilterGraph.Create(True, FFormat, Rational(1, 1000000), Rate, StringToUTF8String(Text), Stills);
   finally
     for I:=0 to Length(Stills) - 1 do
@@ -272,6 +303,11 @@ end;
 function TVideoPipe.GetHeight: Integer;
 begin
   Result:=FGraph.Height;
+end;
+
+function TVideoPipe.PixelFormatName: String;
+begin
+  Result:=UTF8PtrToString(av_get_pix_fmt_name(FGraph.Format));
 end;
 
 function TVideoPipe.OutputRate: TMediaRate;
@@ -324,7 +360,13 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Filter picture', 'A picture with a timestamp is required');
   Frame:=ReferenceVideo(AFrame, Backing);
   try
-    if (Frame.width <> FFormat.width) OR (Frame.height <> FFormat.height) OR (Frame.format <> FFormat.format) then
+    if NOT IsYUVFormat(TAVPixelFormat(Frame.format)) then
+    begin
+      Frame.colorspace:=AVCOL_SPC_RGB;
+      Frame.color_range:=AVCOL_RANGE_JPEG;
+    end;
+    if (Frame.width <> FFormat.width) OR (Frame.height <> FFormat.height) OR (Frame.format <> FFormat.format) OR
+      (Frame.colorspace <> FFormat.colorspace) OR (Frame.color_range <> FFormat.color_range) then
     begin
       // The source changed its format: finish the old pictures, then start again.
       if FUsed then
@@ -332,13 +374,13 @@ begin
         FGraph.Finish;
         Collect;
       end;
-      Open(Frame.width, Frame.height, Frame.format);
+      Open(Frame.width, Frame.height, TAVPixelFormat(Frame.format), Frame.colorspace, Frame.color_range);
     end;
     FUsed:=True;
     FStreamIndex:=AFrame.StreamIndex;
-    Frame.colorspace:=AVCOL_SPC_RGB;
-    Frame.color_range:=AVCOL_RANGE_JPEG;
     Frame.sample_aspect_ratio:=Rational(1, 1);
+    // Filters do not depend on it, but would complain about a change.
+    Frame.chroma_location:=FFormat.chroma_location;
     Frame.pts:=AFrame.Timestamp.Microseconds;
     Frame.duration:=0;
     if AFrame.Duration.Valid then
@@ -546,6 +588,9 @@ procedure TFilteredReader.OpenVideo;
 var
   Stream: TMediaStreamInfo;
   Pipe: TVideoPipe;
+  Format: TAVPixelFormat;
+  Color: TMediaNativeColor;
+  FullRange: Boolean;
   Width, Height: Integer;
   Rate: TMediaRate;
 begin
@@ -557,8 +602,19 @@ begin
   Rate:=Stream.FrameRate;
   if Rate.Known AND (FStage.Speed <> 1) then
     Rate:=TMediaRate.Create(Round(Rate.Value * FStage.Speed * 1000), 1000);
-  Pipe:=TVideoPipe.Create(FStage.Video, Width, Height, Rate, FStage.Total);
+  Format:=AV_PIX_FMT_NONE;
+  if FStage.Native then
+    Format:=ModernFormat(av_get_pix_fmt(PAnsiChar(AnsiString(Stream.PixelFormatName))), FullRange);
+  if IsYUVFormat(Format) then
+  begin
+    Color:=NativeColor(Stream.Color);
+    if FullRange then
+      Color.ColorRange:=AVCOL_RANGE_JPEG;
+    Pipe:=TVideoPipe.Create(FStage.Video, Width, Height, Rate, FStage.Total, Format, Color.Matrix, Color.ColorRange);
+  end else
+    Pipe:=TVideoPipe.Create(FStage.Video, Width, Height, Rate, FStage.Total, AV_PIX_FMT_BGRA, AVCOL_SPC_RGB, AVCOL_RANGE_JPEG);
   FVideo:=Pipe;
+  FFormatName:=Pipe.PixelFormatName;
   FWidth:=Pipe.GetWidth;
   FHeight:=Pipe.GetHeight;
   FRate:=Pipe.OutputRate;
@@ -587,14 +643,31 @@ end;
 
 function TFilteredReader.Upright(const AFrame: IMediaVideoFrame): IMediaVideoFrame;
 var
+  Frame: PAVFrame;
+  Backing: TBytes;
+  Color: TMediaNativeColor;
   Stream: TMediaStreamInfo;
 begin
   Result:=AFrame;
   if NOT FStage.Upright then
     Exit;
   Stream:=FindStream(AFrame.StreamIndex);
-  if NOT IsUpright(Stream) then
-    Result:=RenderImage(AFrame, Stream, TMediaImageSettings.Default, FToken);
+  if IsUpright(Stream) then
+    Exit;
+  Frame:=ReferenceVideo(AFrame, Backing);
+  try
+    if IsYUVFormat(TAVPixelFormat(Frame.format)) then
+    begin
+      Color:=Default(TMediaNativeColor);
+      Color.Matrix:=Frame.colorspace;
+      Color.ColorRange:=Frame.color_range;
+      Color.Transfer:=Frame.color_trc;
+      Result:=RenderNative(AFrame, Stream, TMediaImageSettings.Default, PlanarFormat(TAVPixelFormat(Frame.format), False), Color, FToken);
+    end else
+      Result:=RenderImage(AFrame, Stream, TMediaImageSettings.Default, FToken);
+  finally
+    av_frame_free(@Frame);
+  end;
 end;
 
 procedure TFilteredReader.SubmitVideo(const AFrame: IMediaVideoFrame);
@@ -690,6 +763,8 @@ begin
     begin
       Streams[I].Width:=FWidth;
       Streams[I].Height:=FHeight;
+      if FStage.Native then
+        Streams[I].PixelFormatName:=FFormatName;
       if FRate.Known then
         Streams[I].FrameRate:=FRate;
       if FStage.Upright then
@@ -725,7 +800,7 @@ end;
 function OpenVideoPipe(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer; const AFrameRate: TMediaRate;
   const ATotal: TMediaTime): IMediaVideoPipe;
 begin
-  Result:=TVideoPipe.Create(AFilters, AWidth, AHeight, AFrameRate, ATotal);
+  Result:=TVideoPipe.Create(AFilters, AWidth, AHeight, AFrameRate, ATotal, AV_PIX_FMT_BGRA, AVCOL_SPC_RGB, AVCOL_RANGE_JPEG);
 end;
 
 function OpenAudioPipe(const AFilters: TMediaAudioFilters; ASpeed: Double; const ATotal: TMediaTime): IMediaAudioPipe;

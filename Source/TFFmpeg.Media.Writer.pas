@@ -42,6 +42,8 @@ type
     FOptions: TMediaOptions;
     FIntraFrames: TMediaFrameIndices;
     FClosedGOP: Boolean;
+    FPixelFormat: TMediaPixelFormat;
+    FColor: TMediaColorInfo;
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
     function GetIntraFrames: TMediaFrameIndices;
@@ -83,6 +85,13 @@ type
     // Request independent groups through AV_CODEC_FLAG_CLOSED_GOP. False retains
     // encoder defaults; callers must inspect codec-specific output semantics.
     property ClosedGOP: Boolean read FClosedGOP write FClosedGOP;
+    // Chroma resolution and bit depth of the encoded video. mpfUnknown is 8 bit
+    // 4:2:0, which every player supports; mpfNative follows a converted source.
+    property PixelFormat: TMediaPixelFormat read FPixelFormat write FPixelFormat;
+    // Pictures are converted to this matrix and range. Primaries and transfer are
+    // only written as labels. Empty means the source's color in a conversion and
+    // BT.601 in limited range otherwise.
+    property Color: TMediaColorInfo read FColor write FColor;
   end;
 
   TMediaAudioEncoding = record
@@ -228,6 +237,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Writer;
 
 procedure ValidateName(const AName, ADescription: String);
@@ -488,6 +498,9 @@ begin
       (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) OR
       (FVideo.KeyframeInterval < 0) OR (FVideo.BFrames < MEDIA_NO_BFRAMES) OR (FVideo.BFrames > 16) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level, at most 64 threads, a nonnegative keyframe interval and at most 16 B-frames');
+    if FVideo.PixelFormat IN [mpfRGB24, mpfBGRA32] then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video is encoded in a YUV pixel format');
+    NativeColor(FVideo.Color);
     ValidateOptions(FVideo.Options, mosEncoder);
     for I:=0 to Length(FVideo.FIntraFrames) - 1 do
     begin

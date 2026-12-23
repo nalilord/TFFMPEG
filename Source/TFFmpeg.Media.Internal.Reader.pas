@@ -60,6 +60,7 @@ uses
   TFFmpeg.AudioResampler,
   TFFmpeg.VideoScaler,
   TFFmpeg.Media.Internal.FilterGraph,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Input,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
@@ -107,6 +108,7 @@ type
     FDeinterlacerFormat: Array[0..2] of Integer;
     FVideoSourceBase: TMediaRate;
     function ReceiveVideo: Integer;
+    procedure CheckColor;
     procedure OpenDeinterlacer;
     function FrameTime(ADecoder: Integer; AValue: Int64): TMediaTime;
     function VideoSample: IMediaSample;
@@ -734,11 +736,20 @@ begin
   end;
 end;
 
+procedure TMediaReaderSession.CheckColor;
+begin
+  if (FFrame.color_trc = AVCOL_TRC_SMPTE2084) OR (FFrame.color_trc = AVCOL_TRC_ARIB_STD_B67) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Read video', 'HDR to SDR conversion requires tone mapping, which is unsupported; mpfNative delivers HDR pictures');
+  if NOT (FFrame.colorspace IN [AVCOL_SPC_RGB, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_FCC,
+    AVCOL_SPC_BT470BG, AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Read video', 'Unsupported source color matrix');
+end;
+
 function TMediaReaderSession.VideoSample: IMediaSample;
 var
   Converted: PAVFrame;
   PixelFormat: TAVPixelFormat;
-  Changed: Boolean;
+  Changed, FullRange: Boolean;
   Duration: TMediaTime;
   Code, I: Integer;
   Streams: TMediaStreams;
@@ -751,11 +762,8 @@ var
   J: Integer;
 begin
   Result:=nil;
-  if (FFrame.color_trc = AVCOL_TRC_SMPTE2084) OR (FFrame.color_trc = AVCOL_TRC_ARIB_STD_B67) then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Read video', 'HDR to SDR conversion requires tone mapping, which is unsupported');
-  if NOT (FFrame.colorspace IN [AVCOL_SPC_RGB, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_FCC,
-    AVCOL_SPC_BT470BG, AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Read video', 'Unsupported source color matrix');
+  if FSettings.PixelFormat <> mpfNative then
+    CheckColor;
 
   Changed:=(FVideoWidth <> 0) AND ((FVideoWidth <> FFrame.width) OR (FVideoHeight <> FFrame.height) OR (FVideoFormat <> FFrame.format));
   Aspect:=PublicRate(FFrame.sample_aspect_ratio);
@@ -807,9 +815,13 @@ begin
   FVideoWidth:=FFrame.width;
   FVideoHeight:=FFrame.height;
   FVideoFormat:=FFrame.format;
-  PixelFormat:=AV_PIX_FMT_BGRA;
-  if FSettings.PixelFormat = mpfRGB24 then
-    PixelFormat:=AV_PIX_FMT_RGB24;
+  // Old formats that mean full range become today's formats with a tag.
+  FFrame.format:=Ord(ModernFormat(TAVPixelFormat(FFrame.format), FullRange));
+  if FullRange then
+    FFrame.color_range:=AVCOL_RANGE_JPEG;
+  PixelFormat:=NativePixelFormat(FSettings.PixelFormat);
+  if FSettings.PixelFormat = mpfNative then
+    PixelFormat:=TAVPixelFormat(FFrame.format);
   Converted:=nil;
   try
     if FFrame.format = Ord(PixelFormat) then
@@ -821,7 +833,13 @@ begin
         raise EFFmpegMediaError.Create(mecDecode, 'Retain video', 'Cannot retain decoded frame');
     end else
     begin
-      Code:=TFFmpegVideoScaler.Scale(FFrame, FFrame.width, FFrame.height, PixelFormat, Converted);
+      if NOT IsYUVFormat(PixelFormat) then
+        Code:=TFFmpegVideoScaler.Scale(FFrame, FFrame.width, FFrame.height, PixelFormat, Converted)
+      else
+      if IsYUVFormat(TAVPixelFormat(FFrame.format)) then
+        Code:=TFFmpegVideoScaler.ScaleToYUV(FFrame, FFrame.width, FFrame.height, PixelFormat, FFrame.colorspace, FFrame.color_range, Converted)
+      else
+        Code:=TFFmpegVideoScaler.ScaleToYUV(FFrame, FFrame.width, FFrame.height, PixelFormat, AVCOL_SPC_SMPTE170M, AVCOL_RANGE_MPEG, Converted);
       if Code < 0 then
         raise EFFmpegMediaError.Create(mecDecode, 'Convert video', FFmpegErrorText(Code), Code);
     end;

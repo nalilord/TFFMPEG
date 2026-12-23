@@ -9,6 +9,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   libavutil_frame,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Frames;
 
@@ -20,6 +21,8 @@ function CreateAudioCopy(const ABytes: TBytes; ASampleCount, ASampleRate: Intege
 // Transfers an already converted, independently owned native frame on success.
 function TakeVideoFrame(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer;
   AFormatChanged: Boolean): IMediaVideoFrame;
+function CreateColorCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
+  const AColor: TMediaNativeColor; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
 // Caller owns the returned native header/reference. If backing bytes are returned,
 // retain them until after freeing the frame; its data borrows those copied bytes.
 function ReferenceVideo(const AFrame: IMediaVideoFrame; out ABackingBytes: TBytes): PAVFrame;
@@ -27,6 +30,7 @@ function ReferenceVideo(const AFrame: IMediaVideoFrame; out ABackingBytes: TByte
 implementation
 
 uses
+  libavutil_imgutils,
   libavutil_pixfmt,
   TFFmpeg.Media.Errors;
 
@@ -44,6 +48,7 @@ type
     FStreamIndex: Integer;
     FFormatChanged: Boolean;
     FStride: Integer;
+    FSize: Integer;
     FPixelFormat: TMediaPixelFormat;
   public
     constructor Create(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean);
@@ -112,33 +117,21 @@ type
 
 constructor TMediaNativeVideo.Create(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime;
   AStreamIndex: Integer; AFormatChanged: Boolean);
-var
-  BytesPerPixel: Integer;
 begin
   inherited Create;
   if NOT Assigned(AFrame) then
     raise EFFmpegMediaError.Create(mecInvalidState, 'Take video', 'Missing converted frame');
-  case TAVPixelFormat(AFrame.format) of
-    AV_PIX_FMT_RGB24:
-    begin
-      FPixelFormat:=mpfRGB24;
-      BytesPerPixel:=3;
-    end;
-
-    AV_PIX_FMT_BGRA:
-    begin
-      FPixelFormat:=mpfBGRA32;
-      BytesPerPixel:=4;
-    end;
-
-    else raise EFFmpegMediaError.Create(mecUnsupported, 'Take video', 'Expected converted RGB/BGRA');
+  FPixelFormat:=PublicPixelFormat(TAVPixelFormat(AFrame.format));
+  FStride:=0;
+  FSize:=-1;
+  if (AFrame.width > 0) AND (AFrame.height > 0) AND (Int64(AFrame.width) * AFrame.height <= MEDIA_MAX_PIXELS) then
+  begin
+    FStride:=av_image_get_linesize(TAVPixelFormat(AFrame.format), AFrame.width, 0);
+    FSize:=av_image_get_buffer_size(TAVPixelFormat(AFrame.format), AFrame.width, AFrame.height, 1);
   end;
-  if (AFrame.width <= 0) OR (AFrame.height <= 0) OR (Int64(AFrame.width) * AFrame.height > MEDIA_MAX_PIXELS) OR
-    (Int64(AFrame.width) * AFrame.height * BytesPerPixel > MEDIA_MAX_BUFFER_BYTES) OR
-    (AFrame.linesize[0] < Int64(AFrame.width) * BytesPerPixel) OR NOT Assigned(AFrame.data[0]) then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Take video', 'Invalid converted frame geometry or allocation limit exceeded');
+  if (FStride <= 0) OR (FSize <= 0) OR (FSize > MEDIA_MAX_BUFFER_BYTES) OR (Abs(AFrame.linesize[0]) < FStride) OR NOT Assigned(AFrame.data[0]) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Take video', 'Invalid picture geometry or allocation limit exceeded');
 
-  FStride:=AFrame.width * BytesPerPixel;
   FTimestamp:=ATimestamp;
   FDuration:=ADuration;
   FStreamIndex:=AStreamIndex;
@@ -179,14 +172,13 @@ begin
 end;
 
 function TMediaNativeVideo.CopyBytes: TBytes;
-var
-  Y: Integer;
 begin
   Result:=nil;
-  SetLength(Result, FStride * FFrame.height);
+  SetLength(Result, FSize);
   // Return only initialized pixels. Native row padding is private storage.
-  for Y:=0 to FFrame.height - 1 do
-    Move(PByte(NativeUInt(FFrame.data[0]) + NativeUInt(Y) * NativeUInt(FFrame.linesize[0]))^, Result[Y * FStride], FStride);
+  if av_image_copy_to_buffer(@Result[0], FSize, @FFrame.data[0], @FFrame.linesize[0], TAVPixelFormat(FFrame.format), FFrame.width,
+    FFrame.height, 1) < 0 then
+    raise EFFmpegMediaError.Create(mecDecode, 'Copy video', 'Cannot copy picture');
 end;
 
 function TMediaNativeVideo.GetWidth: Integer;
@@ -349,9 +341,57 @@ begin
   Result:=FChannelLayout;
 end;
 
+function CopyYUV(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
+  const AColor: TMediaNativeColor): PAVFrame;
+var
+  Format: TAVPixelFormat;
+  Planes: Array[0..3] of PByte;
+  Strides: Array[0..3] of Integer;
+  Copied: Boolean;
+begin
+  Format:=NativePixelFormat(APixelFormat);
+  if (Format = AV_PIX_FMT_NONE) OR (AWidth < 1) OR (AHeight < 1) OR (Int64(AWidth) * AHeight > MEDIA_MAX_PIXELS) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'Valid dimensions and an explicit supported pixel format are required');
+  if (AStride <> av_image_get_linesize(Format, AWidth, 0)) OR (Length(ABytes) > MEDIA_MAX_BUFFER_BYTES) OR
+    (Length(ABytes) <> av_image_get_buffer_size(Format, AWidth, AHeight, 1)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'YUV pictures need whole planes without padding');
+  Result:=av_frame_alloc;
+  if NOT Assigned(Result) then
+    raise EFFmpegMediaError.Create(mecDecode, 'Copy video', 'Cannot allocate picture');
+  Result.width:=AWidth;
+  Result.height:=AHeight;
+  Result.format:=Ord(Format);
+  TagFrame(Result, AColor);
+  Copied:=(av_frame_get_buffer(Result, 0) >= 0) AND
+    (av_image_fill_arrays(@Planes[0], @Strides[0], @ABytes[0], Format, AWidth, AHeight, 1) >= 0);
+  if Copied then
+    av_image_copy(@Result.data[0], @Result.linesize[0], @Planes[0], @Strides[0], Format, AWidth, AHeight)
+  else
+  begin
+    av_frame_free(@Result);
+    raise EFFmpegMediaError.Create(mecDecode, 'Copy video', 'Cannot allocate picture');
+  end;
+end;
+
+function CreateColorCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
+  const AColor: TMediaNativeColor; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
+var
+  Frame: PAVFrame;
+begin
+  Frame:=CopyYUV(ABytes, AWidth, AHeight, AStride, APixelFormat, AColor);
+  try
+    Result:=TakeVideoFrame(Frame, ATimestamp, TMediaTime.Unknown, AStreamIndex, AFormatChanged);
+  finally
+    av_frame_free(@Frame);
+  end;
+end;
+
 function CreateVideoCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
   const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
 begin
+  if APixelFormat IN [mpfYUV420P..mpfP010] then
+    Exit(CreateColorCopy(ABytes, AWidth, AHeight, AStride, APixelFormat, NativeColor(Default(TMediaColorInfo)), ATimestamp, AStreamIndex,
+      AFormatChanged));
   Result:=TMediaOwnedVideo.Create(ABytes, AWidth, AHeight, AStride, APixelFormat, ATimestamp, AStreamIndex, AFormatChanged);
 end;
 
@@ -385,10 +425,14 @@ begin
     Exit;
   end;
 
+  // Pictures of the application's own classes; YUV planes are taken as a copy.
+  if AFrame.PixelFormat IN [mpfYUV420P..mpfP010] then
+    Exit(CopyYUV(AFrame.CopyBytes, AFrame.Width, AFrame.Height, AFrame.Stride, AFrame.PixelFormat, NativeColor(Default(TMediaColorInfo))));
+
   case AFrame.PixelFormat of
     mpfRGB24: BytesPerPixel:=3;
     mpfBGRA32: BytesPerPixel:=4;
-    else raise EFFmpegMediaError.Create(mecInvalidSettings, 'Reference video', 'An RGB/BGRA frame is required');
+    else raise EFFmpegMediaError.Create(mecInvalidSettings, 'Reference video', 'A frame with a named pixel format is required');
   end;
   if (AFrame.Width < 1) OR (AFrame.Height < 1) OR (Int64(AFrame.Width) * AFrame.Height > MEDIA_MAX_PIXELS) OR
     (AFrame.Stride < Int64(AFrame.Width) * BytesPerPixel) OR (Int64(AFrame.Stride) * AFrame.Height > MEDIA_MAX_BUFFER_BYTES) then

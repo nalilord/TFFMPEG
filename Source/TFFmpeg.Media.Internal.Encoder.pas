@@ -16,6 +16,7 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Writer,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Native;
 
 const
@@ -47,6 +48,7 @@ type
     FEncoderName: String;
     FCodecName: String;
     FPixelFormat: TAVPixelFormat;
+    FColor: TMediaNativeColor;
     FPacket: PAVPacket;
     FVideoFrames: Int64;
     FIntraFrames: TMediaFrameIndices;
@@ -65,6 +67,7 @@ type
     FInputFormat: TMediaSampleFormat;
     constructor CreateCore(AKind: TMediaKind; ATiming: TMediaWriterTiming; AGlobalHeader: Boolean; AOperation: TMediaOperation;
       AOnPacket: TNativePacketEvent);
+    function PrepareVideo(ASource: PAVFrame): PAVFrame;
     procedure CheckNative(ACode: Integer; ACategory: TMediaErrorCategory; const AOperation: String);
     procedure ConfigureVideo;
     function VideoOptions: TMediaOptions;
@@ -108,6 +111,8 @@ type
 procedure MakeOptions(const AOptions: TMediaOptions; var ADictionary: PAVDictionary);
 procedure RequireConsumed(ADictionary: PAVDictionary; const AOperation: String);
 function IsMovieMuxer(const AName: String): Boolean;
+// The encoder's format closest to the source's; mpfUnknown if there is none.
+function ClosestPixelFormat(const AEncoderName: String; ASource: TAVPixelFormat): TMediaPixelFormat;
 // Gives MP4/MOV files with AAC a clock that represents every track exactly.
 procedure SetMovieClock(const AMuxerName: String; AContext: PAVFormatContext; var AOptions: PAVDictionary);
 
@@ -348,6 +353,42 @@ begin
     AddOption(Result, 'x265-params', 'log-level=error');
 end;
 
+function ListsFormat(AList: Pointer; ACount: Integer; AFormat: TAVPixelFormat): Boolean;
+var
+  I: Integer;
+begin
+  Result:=False;
+  for I:=0 to ACount - 1 do
+    Result:=Result OR (PInteger(NativeUInt(AList) + NativeUInt(I) * SizeOf(Integer))^ = Ord(AFormat));
+end;
+
+function ClosestPixelFormat(const AEncoderName: String; ASource: TAVPixelFormat): TMediaPixelFormat;
+var
+  Codec: PAVCodec;
+  Configs: Pointer;
+  List: Array[0..8] of TAVPixelFormat;
+  Format: TMediaPixelFormat;
+  Count, Used: Integer;
+begin
+  Result:=mpfUnknown;
+  Codec:=avcodec_find_encoder_by_name(PAnsiChar(StringToUTF8String(AEncoderName)));
+  Configs:=nil;
+  Count:=0;
+  if NOT Assigned(Codec) OR (ASource = AV_PIX_FMT_NONE) OR
+    (avcodec_get_supported_config(nil, Codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, @Configs, @Count) < 0) then
+    Exit;
+  Used:=0;
+  for Format:=mpfYUV420P to mpfP010 do
+    if NOT Assigned(Configs) OR ListsFormat(Configs, Count, NativePixelFormat(Format)) then
+    begin
+      List[Used]:=NativePixelFormat(Format);
+      Inc(Used);
+    end;
+  List[Used]:=AV_PIX_FMT_NONE;
+  if Used > 0 then
+    Result:=PublicPixelFormat(avcodec_find_best_pix_fmt_of_list(@List[0], ASource, 0, nil));
+end;
+
 procedure TMediaEncoderCore.ConfigureVideo;
 var
   Context: PAVCodecContext;
@@ -366,19 +407,27 @@ begin
   Configs:=nil;
   Count:=0;
   CheckNative(avcodec_get_supported_config(Context, nil, AV_CODEC_CONFIG_PIX_FORMAT, 0, @Configs, @Count), mecUnsupported, 'Query video formats');
-  Supported:=NOT Assigned(Configs);
+  if FVideo.PixelFormat = mpfNative then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Select video encoder', 'Without a source, a certain pixel format is required');
   FPixelFormat:=AV_PIX_FMT_YUV420P;
-  for I:=0 to Count - 1 do
-    Supported:=Supported OR (PInteger(NativeUInt(Configs) + NativeUInt(I) * SizeOf(Integer))^ = Ord(AV_PIX_FMT_YUV420P));
+  if FVideo.PixelFormat <> mpfUnknown then
+    FPixelFormat:=NativePixelFormat(FVideo.PixelFormat);
+  Supported:=NOT Assigned(Configs) OR ListsFormat(Configs, Count, FPixelFormat);
+  // Many hardware encoders only accept the interleaved 4:2:0 layouts, others only
+  // the planar ones. The pictures are the same.
   if NOT Supported then
   begin
-    // Some hardware encoders only accept the interleaved 4:2:0 layout.
-    FPixelFormat:=AV_PIX_FMT_NV12;
-    for I:=0 to Count - 1 do
-      Supported:=Supported OR (PInteger(NativeUInt(Configs) + NativeUInt(I) * SizeOf(Integer))^ = Ord(AV_PIX_FMT_NV12));
+    case FPixelFormat of
+      AV_PIX_FMT_YUV420P: FPixelFormat:=AV_PIX_FMT_NV12;
+      AV_PIX_FMT_YUV420P10LE: FPixelFormat:=AV_PIX_FMT_P010LE;
+      AV_PIX_FMT_NV12: FPixelFormat:=AV_PIX_FMT_YUV420P;
+      AV_PIX_FMT_P010LE: FPixelFormat:=AV_PIX_FMT_YUV420P10LE;
+    end;
+    Supported:=ListsFormat(Configs, Count, FPixelFormat);
   end;
   if NOT Supported then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Select video encoder', 'Encoder supports neither YUV420P nor NV12 pictures');
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Select video encoder', 'Encoder ' + FEncoderName + ' does not support the pixel format');
+  FColor:=NativeColor(FVideo.Color);
   CheckNative(avcodec_get_supported_config(Context, nil, AV_CODEC_CONFIG_FRAME_RATE, 0, @Configs, @Count), mecUnsupported, 'Query video rates');
   Supported:=NOT Assigned(Configs);
   for I:=0 to Count - 1 do
@@ -429,8 +478,11 @@ begin
   else
   if FVideo.Threads = MEDIA_AUTO_THREADS then
     Context.thread_count:=0;
-  Context.colorspace:=AVCOL_SPC_SMPTE170M;
-  Context.color_range:=AVCOL_RANGE_MPEG;
+  Context.colorspace:=FColor.Matrix;
+  Context.color_range:=FColor.ColorRange;
+  Context.color_primaries:=FColor.Primaries;
+  Context.color_trc:=FColor.Transfer;
+  Context.chroma_sample_location:=FColor.ChromaLocation;
   if Context.codec_id = AV_CODEC_ID_H264 then
     Context.max_b_frames:=2;
   if FVideo.BFrames = MEDIA_NO_BFRAMES then
@@ -638,6 +690,32 @@ begin
   SubmitVideo(AFrame, First, Next - First);
 end;
 
+// A picture in the encoder's format: the source's own memory where possible.
+function TMediaEncoderCore.PrepareVideo(ASource: PAVFrame): PAVFrame;
+var
+  FullRange: Boolean;
+begin
+  if IsHDR(ASource.color_trc) AND (FColor.Transfer <> ASource.color_trc) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Convert video', 'HDR to SDR requires unsupported tone mapping');
+  FullRange:=ASource.color_range = AVCOL_RANGE_JPEG;
+  if (ASource.format = Ord(FPixelFormat)) AND Assigned(ASource.buf[0]) AND (FullRange = (FColor.ColorRange = AVCOL_RANGE_JPEG)) AND
+    ((ASource.colorspace = FColor.Matrix) OR (ASource.colorspace = AVCOL_SPC_UNSPECIFIED) OR (FColor.Matrix = AVCOL_SPC_UNSPECIFIED)) then
+  begin
+    Result:=av_frame_clone(ASource);
+    if NOT Assigned(Result) then
+      raise EFFmpegMediaError.Create(mecEncode, 'Convert video', 'Cannot retain picture');
+    // The picture was decoded from another stream; its extras describe that one.
+    while Result.nb_side_data > 0 do
+      av_frame_remove_side_data(Result, Result.side_data^.type_);
+    Result.flags:=0;
+    Result.sample_aspect_ratio.num:=1;
+    Result.sample_aspect_ratio.den:=1;
+    Exit;
+  end;
+  CheckNative(TFFmpegVideoScaler.ScaleToYUV(ASource, ASource.width, ASource.height, FPixelFormat, FColor.Matrix, FColor.ColorRange, Result),
+    mecEncode, 'Convert video');
+end;
+
 procedure TMediaEncoderCore.SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);
 var
   Source, Converted: PAVFrame;
@@ -646,9 +724,8 @@ var
 begin
   if (FKind <> mkVideo) OR NOT Assigned(AFrame) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'Video stream and frame are required');
-  if (AFrame.Width <> FVideo.Width) OR (AFrame.Height <> FVideo.Height) OR
-    NOT (AFrame.PixelFormat IN [mpfRGB24, mpfBGRA32]) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'Frame must match configured dimensions and use RGB24/BGRA32');
+  if (AFrame.Width <> FVideo.Width) OR (AFrame.Height <> FVideo.Height) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'Frame must match configured dimensions');
   if FVideoFrames = High(Int64) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'Frame index overflow');
   FOperation.RestartTimeout;
@@ -660,11 +737,10 @@ begin
       if Assigned(FOnStart) then
         FOnStart;
       Source:=ReferenceVideo(AFrame, Backing);
-      CheckNative(TFFmpegVideoScaler.Scale(Source, AFrame.Width, AFrame.Height, FPixelFormat, Converted), mecEncode, 'Convert video');
+      Converted:=PrepareVideo(Source);
       Converted.pts:=APTS;
       Converted.duration:=ADuration;
-      Converted.colorspace:=FEncoder.CodecContext.colorspace;
-      Converted.color_range:=FEncoder.CodecContext.color_range;
+      TagFrame(Converted, FColor);
       ForceIntra:=False;
       if FNextIntraFrame < Length(FIntraFrames) then
         ForceIntra:=FIntraFrames[FNextIntraFrame] = FVideoFrames;

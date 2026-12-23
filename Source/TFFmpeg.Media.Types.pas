@@ -20,7 +20,11 @@ const
 
 type
   TMediaKind = (mkUnknown, mkVideo, mkAudio, mkSubtitle, mkAttachment, mkData);
-  TMediaPixelFormat = (mpfUnknown, mpfRGB24, mpfBGRA32);
+  // The YUV formats store whole planes one after another; 10 bit samples take two
+  // bytes, low byte first. mpfNative keeps the source's own layout: from a reader
+  // the decoder's pictures, in a conversion the closest one the encoder takes.
+  TMediaPixelFormat = (mpfUnknown, mpfRGB24, mpfBGRA32, mpfYUV420P, mpfYUV422P, mpfYUV444P, mpfYUV420P10, mpfYUV422P10,
+    mpfYUV444P10, mpfNV12, mpfP010, mpfNative);
   TMediaSampleFormat = (msfUnknown, msfS16, msfFloat32);
   TMediaReadStatus = (mrsSample, mrsEndOfInput, mrsTimedOut, mrsCancelled);
   TMediaFit = (mfFit, mfFill, mfStretch);
@@ -46,6 +50,12 @@ type
     FTransfer: String;
     FChromaLocation: String;
   public
+    // FFmpeg's names, such as bt709, bt2020nc or smpte2084.
+    class function Create(const AMatrix, APrimaries, ATransfer: String; const ARange: String = 'tv'): TMediaColorInfo; static;
+    class function Rec601: TMediaColorInfo; static;
+    class function Rec709: TMediaColorInfo; static;
+    class function Rec2020PQ: TMediaColorInfo; static;
+    class function Rec2020HLG: TMediaColorInfo; static;
     property Matrix: String read FMatrix write FMatrix;
     property RangeName: String read FRange write FRange;
     property Primaries: String read FPrimaries write FPrimaries;
@@ -369,6 +379,35 @@ begin
       InvalidValue('Time conversion overflow');
     Result:=Int64(Quotient);
   end;
+end;
+
+class function TMediaColorInfo.Create(const AMatrix, APrimaries, ATransfer, ARange: String): TMediaColorInfo;
+begin
+  Result:=Default(TMediaColorInfo);
+  Result.FMatrix:=AMatrix;
+  Result.FPrimaries:=APrimaries;
+  Result.FTransfer:=ATransfer;
+  Result.FRange:=ARange;
+end;
+
+class function TMediaColorInfo.Rec601: TMediaColorInfo;
+begin
+  Result:=Create('smpte170m', 'smpte170m', 'smpte170m');
+end;
+
+class function TMediaColorInfo.Rec709: TMediaColorInfo;
+begin
+  Result:=Create('bt709', 'bt709', 'bt709');
+end;
+
+class function TMediaColorInfo.Rec2020PQ: TMediaColorInfo;
+begin
+  Result:=Create('bt2020nc', 'bt2020', 'smpte2084');
+end;
+
+class function TMediaColorInfo.Rec2020HLG: TMediaColorInfo;
+begin
+  Result:=Create('bt2020nc', 'bt2020', 'arib-std-b67');
 end;
 
 class function TMediaRate.Unknown: TMediaRate;

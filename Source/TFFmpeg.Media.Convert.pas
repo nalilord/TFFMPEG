@@ -150,11 +150,15 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  libavutil_pixdesc,
+  libavutil_pixfmt,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
+  TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Filters,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Images,
   TFFmpeg.Media.Internal.Reader;
 
@@ -724,11 +728,37 @@ var
   RangeStart, RangeOrigin: TMediaTime;
   VideoDone, AutomaticSize, SkipsEarly: Boolean;
   SourceWidth, SourceHeight: Integer;
+  TargetFormat: TAVPixelFormat;
+  TargetColor: TMediaNativeColor;
 
   procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
   begin
     ReportMediaProgress(AProgress, ASettings.ProgressIntervalMilliseconds, AStage, TotalDuration, ProcessedTime,
       ProcessedBytes, Started, LastProgress, AForce);
+  end;
+
+  procedure ResolvePixels(const AStream: TMediaStreamInfo);
+  var
+    Color: TMediaColorInfo;
+    SourceFormat: TAVPixelFormat;
+  begin
+    SourceFormat:=av_get_pix_fmt(PAnsiChar(AnsiString(AStream.PixelFormatName)));
+    if VideoEncoding.PixelFormat = mpfNative then
+      VideoEncoding.PixelFormat:=ClosestPixelFormat(VideoEncoding.EncoderName, SourceFormat);
+    // Every part that the application left empty follows the source. RGB sources
+    // have no YUV matrix to follow.
+    Color:=VideoEncoding.Color;
+    if (Color.Matrix = '') AND IsYUVFormat(SourceFormat) AND (AStream.Color.Matrix <> 'gbr') then
+      Color.Matrix:=AStream.Color.Matrix;
+    if Color.Primaries = '' then
+      Color.Primaries:=AStream.Color.Primaries;
+    if Color.Transfer = '' then
+      Color.Transfer:=AStream.Color.Transfer;
+    VideoEncoding.Color:=Color;
+    TargetColor:=NativeColor(Color);
+    TargetFormat:=NativePixelFormat(VideoEncoding.PixelFormat);
+    if TargetFormat = AV_PIX_FMT_NONE then
+      TargetFormat:=AV_PIX_FMT_YUV420P;
   end;
 
   procedure ResolveVideo;
@@ -759,6 +789,7 @@ var
           end;
           VideoEncoding.FrameRate:=Rate;
         end;
+        ResolvePixels(Streams[I]);
       end;
   end;
 
@@ -786,7 +817,7 @@ var
         if (SourceWidth = ImageSettings.Width) AND (SourceHeight = ImageSettings.Height) then
           ImageSettings.Fit:=mfStretch;
       end;
-      Rendered:=TMediaImages.Render(Pending, PendingStream, ImageSettings, AToken);
+      Rendered:=RenderNative(Pending, PendingStream, ImageSettings, TargetFormat, TargetColor, AToken);
     end;
     if Result.FVideoFrames = High(Int64) then
       raise EFFmpegMediaError.Create(mecEncode, 'AV conversion', 'Output frame count overflow');
@@ -864,6 +895,7 @@ begin
   ReaderSettings.VideoStreamIndex:=ASettings.VideoStreamIndex;
   ReaderSettings.AudioStreamIndex:=ASettings.AudioStreamIndex;
   ReaderSettings.Deinterlace:=ASettings.Deinterlace;
+  ReaderSettings.PixelFormat:=mpfNative;
   if NOT ASettings.Output.Video.Enabled then
     ReaderSettings.VideoStreamIndex:=-2;
   if ASettings.Output.Audio.Enabled then
@@ -900,6 +932,7 @@ begin
       Stage.Audio:=ASettings.AudioFilters;
       Stage.Speed:=EffectiveSpeed(ASettings.Speed);
       Stage.VideoIndex:=SelectedVideo;
+      Stage.Native:=True;
       Stage.Origin:=RangeStart;
       Stage.Total:=TotalDuration;
       Stage.Upright:=ASettings.Image.Geometry = migDisplay;

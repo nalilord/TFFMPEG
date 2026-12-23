@@ -75,6 +75,7 @@ type
     FExpression: String;
     FPicture: IMediaVideoFrame;
     FPictureExpression: String;
+    FPlanarExpression: String;
     FFadeOut: TMediaTime;
   public
     class function Crop(ALeft, ATop, AWidth, AHeight: Integer): TMediaVideoFilter; static;
@@ -99,6 +100,8 @@ type
     property Expression: String read FExpression;
     property Picture: IMediaVideoFrame read FPicture;
     property PictureExpression: String read FPictureExpression;
+    // Replaces Expression for YUV pictures if not empty.
+    property PlanarExpression: String read FPlanarExpression;
     property OpenFadeOut: TMediaTime read FFadeOut;
   end;
 
@@ -262,6 +265,9 @@ class function TMediaVideoFilter.Crop(ALeft, ATop, AWidth, AHeight: Integer): TM
 begin
   Require((ALeft >= 0) AND (ATop >= 0) AND (AWidth > 0) AND (AHeight > 0), 'A crop needs a nonnegative position and a positive size');
   Result:=Custom('crop=x=' + IntToStr(ALeft) + ':y=' + IntToStr(ATop) + ':w=' + IntToStr(AWidth) + ':h=' + IntToStr(AHeight) + ':exact=1');
+  // Chroma shared by two pixels cannot be cut in between.
+  if ((ALeft OR ATop OR AWidth OR AHeight) AND 1) <> 0 then
+    Result.FPlanarExpression:='format=pix_fmts=yuv444p|yuv444p10le,' + Result.FExpression;
 end;
 
 class function TMediaVideoFilter.Rotate(ARotation: TMediaRotation): TMediaVideoFilter;

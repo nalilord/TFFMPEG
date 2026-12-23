@@ -12,6 +12,7 @@ uses
   libavfilter_buffersink,
   libavfilter_buffersrc,
   libavutil_frame,
+  libavutil_pixfmt,
   libavutil_rational;
 
 type
@@ -40,6 +41,7 @@ type
     function Receive(AFrame: PAVFrame; out AEnded: Boolean): Boolean;
     function TimeBase: TAVRational;
     function FrameRate: TAVRational;
+    function Format: TAVPixelFormat;
     function Width: Integer;
     function Height: Integer;
   end;
@@ -56,7 +58,6 @@ uses
   libavutil_channel_layout,
   libavutil_error,
   libavutil_mem,
-  libavutil_pixfmt,
   libavutil_samplefmt,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors;
@@ -266,6 +267,11 @@ end;
 function TMediaFilterGraph.FrameRate: TAVRational;
 begin
   Result:=av_buffersink_get_frame_rate(FSink);
+end;
+
+function TMediaFilterGraph.Format: TAVPixelFormat;
+begin
+  Result:=TAVPixelFormat(av_buffersink_get_format(FSink));
 end;
 
 function TMediaFilterGraph.Width: Integer;

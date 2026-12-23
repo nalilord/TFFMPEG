@@ -24,7 +24,7 @@ var
   UseURL: Boolean;
 begin
   if ParamCount < 2 then
-    raise Exception.Create('Usage: ConvertVideo input output [--codec h264|hevc|av1|vp9] [--start seconds] [--duration seconds] [--width pixels] [--cfr] [--url]; '
+    raise Exception.Create('Usage: ConvertVideo input output [--codec h264|hevc|av1|vp9] [--start seconds] [--duration seconds] [--width pixels] [--cfr] [--native] [--url]; '
       + 'writes H264/Opus Matroska, HEVC/AAC MP4, AV1/Opus WebM or VP9/Opus WebM; source size and rate, no overwrite');
   Settings:=TMediaAVConvertSettings.H264OpusMatroska;
   // The codec selects a whole preset, so it must be known before other options.
@@ -77,6 +77,13 @@ begin
     if ParamStr(I) = '--cfr' then
       Settings.VideoTiming:=mvpConstantRate
     else
+    if ParamStr(I) = '--native' then
+    begin
+      // Keep 10 bits, HDR and the chroma resolution where the encoder can.
+      Video:=Output.Video;
+      Video.PixelFormat:=mpfNative;
+      Output.Video:=Video;
+    end else
     if ParamStr(I) = '--url' then
       UseURL:=True
     else

@@ -8,10 +8,12 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  libavutil_pixfmt,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Images,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Native;
 
 function LoadImageFile(const AFilename: String; const ASettings: TMediaImageSettings; const AToken: IMediaCancellationToken): IMediaVideoFrame;
@@ -19,6 +21,10 @@ function RenderImage(const AFrame: IMediaVideoFrame; const AStream: TMediaStream
   const AToken: IMediaCancellationToken): IMediaVideoFrame;
 function RenderImageControlled(const AFrame: IMediaVideoFrame; const AStream: TMediaStreamInfo;
   const ASettings: TMediaImageSettings; AOperation: TMediaOperation): IMediaVideoFrame;
+// Renders for YUV output without a detour through RGB. The result can have another
+// layout than AFormat after rotation or blending, or be the given picture itself.
+function RenderNative(const AFrame: IMediaVideoFrame; const AStream: TMediaStreamInfo; const ASettings: TMediaImageSettings;
+  AFormat: TAVPixelFormat; const AColor: TMediaNativeColor; const AToken: IMediaCancellationToken): IMediaVideoFrame;
 function EncodeImage(const AFrame: IMediaVideoFrame; const ASettings: TMediaImageWriteSettings;
   const AToken: IMediaCancellationToken): TBytes;
 procedure SaveImageFile(const AFrame: IMediaVideoFrame; const AFilename: String; const ASettings: TMediaImageWriteSettings;
@@ -49,7 +55,6 @@ uses
   libavutil_error,
   libavutil_frame,
   libavutil_imgutils,
-  libavutil_pixfmt,
   libavutil_rational,
   TFFmpeg.Encoder,
   TFFmpeg.StillImage,
@@ -65,13 +70,18 @@ begin
     raise EFFmpegMediaError.Create(ACategory, AOperation, FFmpegErrorText(ACode), ACode);
 end;
 
+procedure CheckSDRMatrix(AFrame: PAVFrame);
+begin
+  if NOT (AFrame.colorspace IN [AVCOL_SPC_RGB, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_FCC,
+    AVCOL_SPC_BT470BG, AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Render image', 'Unsupported source color matrix');
+end;
+
 procedure CheckSDR(AFrame: PAVFrame);
 begin
   if AFrame.color_trc IN [AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67] then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Render image', 'HDR to SDR requires unsupported tone mapping');
-  if NOT (AFrame.colorspace IN [AVCOL_SPC_RGB, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_FCC,
-    AVCOL_SPC_BT470BG, AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Render image', 'Unsupported source color matrix');
+  CheckSDRMatrix(AFrame);
 end;
 
 procedure CheckDimensions(AWidth, AHeight: Integer);
@@ -207,12 +217,53 @@ begin
   end;
 end;
 
+// The size of the result and of the picture in it, before rounding to chroma.
+procedure Arrange(ASource: PAVFrame; const AStream: TMediaStreamInfo; const ASettings: TMediaImageSettings;
+  out Width, Height, ContentWidth, ContentHeight, A, B, C, D: Integer);
+var
+  DisplayWidth, DisplayHeight, ScaleFactor: Double;
+begin
+  DisplaySize(ASource.width, ASource.height, AStream, ASettings.Geometry, DisplayWidth, DisplayHeight, A, B, C, D);
+  Width:=ASettings.Width;
+  Height:=ASettings.Height;
+  if (Width = 0) AND (Height = 0) then
+  begin
+    Width:=Dimension(DisplayWidth);
+    Height:=Dimension(DisplayHeight);
+  end else
+  if Width = 0 then
+    Width:=Dimension(Height * DisplayWidth / DisplayHeight)
+  else
+  if Height = 0 then
+    Height:=Dimension(Width * DisplayHeight / DisplayWidth);
+  CheckDimensions(Width, Height);
+  ContentWidth:=Width;
+  ContentHeight:=Height;
+  if ASettings.Fit <> mfStretch then
+  begin
+    ScaleFactor:=Min(Width / DisplayWidth, Height / DisplayHeight);
+    if ASettings.Fit = mfFill then
+      ScaleFactor:=Max(Width / DisplayWidth, Height / DisplayHeight);
+    ContentWidth:=Dimension(DisplayWidth * ScaleFactor);
+    ContentHeight:=Dimension(DisplayHeight * ScaleFactor);
+    if ASettings.Fit = mfFit then
+    begin
+      ContentWidth:=Min(Width, ContentWidth);
+      ContentHeight:=Min(Height, ContentHeight);
+    end else
+    begin
+      ContentWidth:=Max(Width, ContentWidth);
+      ContentHeight:=Max(Height, ContentHeight);
+    end;
+  end;
+  CheckDimensions(ContentWidth, ContentHeight);
+end;
+
 function RenderImageControlled(const AFrame: IMediaVideoFrame; const AStream: TMediaStreamInfo;
   const ASettings: TMediaImageSettings; AOperation: TMediaOperation): IMediaVideoFrame;
 var
   Source, Scaled, Destination: PAVFrame;
   Backing: TBytes;
-  DisplayWidth, DisplayHeight, ScaleFactor: Double;
   Width, Height, ContentWidth, ContentHeight, ScaleWidth, ScaleHeight: Integer;
   A, B, C, D, MinX, MinY, OffsetX, OffsetY: Integer;
   X, Y, U, V, SourceX, SourceY, Channel, Alpha: Integer;
@@ -229,40 +280,7 @@ begin
     CheckSDR(Source);
     if SameText(AStream.Color.Transfer, 'smpte2084') OR SameText(AStream.Color.Transfer, 'arib-std-b67') then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Render image', 'HDR to SDR requires unsupported tone mapping');
-    DisplaySize(Source.width, Source.height, AStream, ASettings.Geometry, DisplayWidth, DisplayHeight, A, B, C, D);
-    Width:=ASettings.Width;
-    Height:=ASettings.Height;
-    if (Width = 0) AND (Height = 0) then
-    begin
-      Width:=Dimension(DisplayWidth);
-      Height:=Dimension(DisplayHeight);
-    end else
-    if Width = 0 then
-      Width:=Dimension(Height * DisplayWidth / DisplayHeight)
-    else
-    if Height = 0 then
-      Height:=Dimension(Width * DisplayHeight / DisplayWidth);
-    CheckDimensions(Width, Height);
-    ContentWidth:=Width;
-    ContentHeight:=Height;
-    if ASettings.Fit <> mfStretch then
-    begin
-      ScaleFactor:=Min(Width / DisplayWidth, Height / DisplayHeight);
-      if ASettings.Fit = mfFill then
-        ScaleFactor:=Max(Width / DisplayWidth, Height / DisplayHeight);
-      ContentWidth:=Dimension(DisplayWidth * ScaleFactor);
-      ContentHeight:=Dimension(DisplayHeight * ScaleFactor);
-      if ASettings.Fit = mfFit then
-      begin
-        ContentWidth:=Min(Width, ContentWidth);
-        ContentHeight:=Min(Height, ContentHeight);
-      end else
-      begin
-        ContentWidth:=Max(Width, ContentWidth);
-        ContentHeight:=Max(Height, ContentHeight);
-      end;
-    end;
-    CheckDimensions(ContentWidth, ContentHeight);
+    Arrange(Source, AStream, ASettings, Width, Height, ContentWidth, ContentHeight, A, B, C, D);
     ScaleWidth:=ContentWidth;
     ScaleHeight:=ContentHeight;
     if A = 0 then
@@ -323,6 +341,260 @@ begin
     av_frame_free(@Destination);
     av_frame_free(@Scaled);
     av_frame_free(@Source);
+  end;
+end;
+
+procedure CopyRotated(ASource: PByte; ASourceStride: NativeInt; ATarget: PByte; ATargetStride: NativeInt; ABytes, AWidth, AHeight,
+  A, B, C, D, ASourceWidth, ASourceHeight: Integer);
+var
+  Source, Target: PByte;
+  Step, Line, Start: NativeInt;
+  X, Y: Integer;
+begin
+  Step:=A * ABytes + C * ASourceStride;
+  Line:=B * ABytes + D * ASourceStride;
+  Start:=NativeInt(Min(0, A * (ASourceWidth - 1)) + Min(0, C * (ASourceHeight - 1))) * Step +
+    NativeInt(Min(0, B * (ASourceWidth - 1)) + Min(0, D * (ASourceHeight - 1))) * Line;
+  for Y:=0 to AHeight - 1 do
+  begin
+    Source:=ASource;
+    Inc(Source, Start + Y * Line);
+    Target:=ATarget;
+    Inc(Target, Y * ATargetStride);
+    if Step = ABytes then
+      Move(Source^, Target^, AWidth * ABytes)
+    else
+    if ABytes = 1 then
+      for X:=0 to AWidth - 1 do
+      begin
+        Target^:=Source^;
+        Inc(Source, Step);
+        Inc(Target);
+      end
+    else
+      for X:=0 to AWidth - 1 do
+      begin
+        PWord(Target)^:=PWord(Source)^;
+        Inc(Source, Step);
+        Inc(Target, 2);
+      end;
+  end;
+end;
+
+procedure FillPlane(ATarget: PByte; AStride: NativeInt; ABytes, AWidth, AHeight, AValue: Integer);
+var
+  Target: PByte;
+  X, Y: Integer;
+begin
+  for Y:=0 to AHeight - 1 do
+  begin
+    Target:=ATarget;
+    Inc(Target, Y * AStride);
+    if ABytes = 1 then
+      FillChar(Target^, AWidth, AValue)
+    else
+      for X:=0 to AWidth - 1 do
+      begin
+        PWord(Target)^:=AValue;
+        Inc(Target, 2);
+      end;
+  end;
+end;
+
+procedure BackgroundLevels(ARGB: Cardinal; const AColor: TMediaNativeColor; ADepth: Integer; out ALevels: Array of Integer);
+var
+  Red, Green, Blue, KR, KB, Luma, Scale: Double;
+begin
+  KR:=0.299;
+  KB:=0.114;
+  case AColor.Matrix of
+    AVCOL_SPC_BT709:
+    begin
+      KR:=0.2126;
+      KB:=0.0722;
+    end;
+
+    AVCOL_SPC_FCC:
+    begin
+      KR:=0.30;
+      KB:=0.11;
+    end;
+
+    AVCOL_SPC_SMPTE240M:
+    begin
+      KR:=0.212;
+      KB:=0.087;
+    end;
+
+    AVCOL_SPC_BT2020_NCL:
+    begin
+      KR:=0.2627;
+      KB:=0.0593;
+    end;
+  end;
+  Red:=((ARGB SHR 16) AND $FF) / 255;
+  Green:=((ARGB SHR 8) AND $FF) / 255;
+  Blue:=(ARGB AND $FF) / 255;
+  Luma:=KR * Red + (1 - KR - KB) * Green + KB * Blue;
+  Scale:=1 SHL (ADepth - 8);
+  if AColor.ColorRange = AVCOL_RANGE_JPEG then
+  begin
+    ALevels[0]:=Round(Luma * ((1 SHL ADepth) - 1));
+    ALevels[1]:=Round(128 * Scale + (Blue - Luma) / (2 * (1 - KB)) * ((1 SHL ADepth) - 1));
+    ALevels[2]:=Round(128 * Scale + (Red - Luma) / (2 * (1 - KR)) * ((1 SHL ADepth) - 1));
+    ALevels[1]:=Min(ALevels[1], (1 SHL ADepth) - 1);
+    ALevels[2]:=Min(ALevels[2], (1 SHL ADepth) - 1);
+  end else
+  begin
+    ALevels[0]:=Round((16 + 219 * Luma) * Scale);
+    ALevels[1]:=Round((128 + 224 * (Blue - Luma) / (2 * (1 - KB))) * Scale);
+    ALevels[2]:=Round((128 + 224 * (Red - Luma) / (2 * (1 - KR))) * Scale);
+  end;
+end;
+
+// Rounds a picture size and its border to whole chroma samples.
+procedure AlignContent(ASize, AShift: Integer; var AContent: Integer; out AOffset: Integer);
+var
+  Mask: Integer;
+begin
+  AOffset:=0;
+  if AContent = ASize then
+    Exit;
+  Mask:=(1 SHL AShift) - 1;
+  if AContent > ASize then
+    AContent:=(AContent + Mask) AND NOT Mask
+  else
+    AContent:=Max(Mask + 1, AContent AND NOT Mask);
+  if AContent = ASize then
+    Exit;
+  AOffset:=(ASize - AContent) DIV 2;
+  if AOffset < 0 then
+    AOffset:=-((-AOffset + Mask) AND NOT Mask)
+  else
+    AOffset:=AOffset AND NOT Mask;
+end;
+
+function RenderNative(const AFrame: IMediaVideoFrame; const AStream: TMediaStreamInfo; const ASettings: TMediaImageSettings;
+  AFormat: TAVPixelFormat; const AColor: TMediaNativeColor; const AToken: IMediaCancellationToken): IMediaVideoFrame;
+var
+  Operation: TMediaOperation;
+  Source, Scaled, Destination: PAVFrame;
+  Backing: TBytes;
+  Color: TMediaNativeColor;
+  Format: TAVPixelFormat;
+  Levels: Array[0..2] of Integer;
+  Width, Height, ContentWidth, ContentHeight, ScaleWidth, ScaleHeight, OffsetX, OffsetY: Integer;
+  A, B, C, D, Plane, Bytes, ShiftX, ShiftY, Left, Top, SkipX, SkipY, PlaneWidth, PlaneHeight, Code: Integer;
+  SourceWidth, SourceHeight: Integer;
+  Placed: Boolean;
+  Pixel, Target: PByte;
+
+  function Shifted(AValue, AShift: Integer): Integer;
+  begin
+    Result:=(AValue + (1 SHL AShift) - 1) SHR AShift;
+  end;
+
+begin
+  Result:=nil;
+  ASettings.Validate;
+  Scaled:=nil;
+  Destination:=nil;
+  Source:=nil;
+  Operation:=TMediaOperation.Create(AToken, ASettings.TimeoutMilliseconds);
+  try
+    Operation.Check('Render image');
+    Source:=ReferenceVideo(AFrame, Backing);
+    if HasTransparency(TAVPixelFormat(Source.format)) then
+      // Transparent parts must be blended with the background.
+      Exit(RenderImageControlled(AFrame, AStream, ASettings, Operation));
+    if IsHDR(Source.color_trc) AND ((PixelDepth(AFormat) < 10) OR (AColor.Transfer <> Source.color_trc)) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Render image',
+        'HDR to SDR requires unsupported tone mapping; 10 bit output with the source''s color keeps HDR');
+    Color:=AColor;
+    if Color.Matrix = AVCOL_SPC_UNSPECIFIED then
+      Color.Matrix:=Source.colorspace;
+    if Color.Matrix = AVCOL_SPC_RGB then
+      Color.Matrix:=AVCOL_SPC_SMPTE170M;
+    if (Color.Matrix <> Source.colorspace) then
+      CheckSDRMatrix(Source);
+    Arrange(Source, AStream, ASettings, Width, Height, ContentWidth, ContentHeight, A, B, C, D);
+    Placed:=(A <> 1) OR (D <> 1) OR (ContentWidth <> Width) OR (ContentHeight <> Height);
+    Format:=AFormat;
+    if Placed then
+      Format:=PlanarFormat(AFormat, A = 0);
+    ChromaShifts(Format, ShiftX, ShiftY);
+    AlignContent(Width, ShiftX, ContentWidth, OffsetX);
+    AlignContent(Height, ShiftY, ContentHeight, OffsetY);
+    ScaleWidth:=ContentWidth;
+    ScaleHeight:=ContentHeight;
+    if A = 0 then
+    begin
+      ScaleWidth:=ContentHeight;
+      ScaleHeight:=ContentWidth;
+    end;
+    if (Source.format = Ord(Format)) AND (Source.width = ScaleWidth) AND (Source.height = ScaleHeight) AND (Source.colorspace = Color.Matrix) AND
+      ((Source.color_range = AVCOL_RANGE_JPEG) = (Color.ColorRange = AVCOL_RANGE_JPEG)) then
+    begin
+      if NOT Placed then
+        Exit(AFrame);
+      Scaled:=av_frame_clone(Source);
+      if NOT Assigned(Scaled) then
+        raise EFFmpegMediaError.Create(mecDecode, 'Render image', 'Cannot retain picture');
+    end else
+      CheckCode(TFFmpegVideoScaler.ScaleToYUV(Source, ScaleWidth, ScaleHeight, Format, Color.Matrix, Color.ColorRange, Scaled), mecDecode, 'Resize image');
+    Operation.Check('Render image');
+    if NOT Placed then
+      Exit(TakeVideoFrame(Scaled, AFrame.Timestamp, AFrame.Duration, AFrame.StreamIndex, AFrame.FormatChanged));
+    CheckDimensions(Width, Height);
+    Destination:=av_frame_alloc;
+    if NOT Assigned(Destination) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Render image', 'Cannot allocate picture');
+    Destination.width:=Width;
+    Destination.height:=Height;
+    Destination.format:=Ord(Format);
+    Code:=av_frame_get_buffer(Destination, 0);
+    CheckCode(Code, mecDecode, 'Allocate image');
+    Destination.colorspace:=Color.Matrix;
+    Destination.color_range:=Color.ColorRange;
+    Destination.color_primaries:=Source.color_primaries;
+    Destination.color_trc:=Source.color_trc;
+    Destination.sample_aspect_ratio.num:=1;
+    Destination.sample_aspect_ratio.den:=1;
+    Bytes:=1 + Ord(PixelDepth(Format) > 8);
+    BackgroundLevels(ASettings.BackgroundRGB, Color, PixelDepth(Format), Levels);
+    for Plane:=0 to 2 do
+    begin
+      if Plane = 0 then
+      begin
+        ShiftX:=0;
+        ShiftY:=0;
+      end else
+        ChromaShifts(Format, ShiftX, ShiftY);
+      if (ContentWidth < Width) OR (ContentHeight < Height) then
+        FillPlane(Destination.data[Plane], Destination.linesize[Plane], Bytes, Shifted(Width, ShiftX), Shifted(Height, ShiftY), Levels[Plane]);
+      Left:=Max(0, OffsetX) SHR ShiftX;
+      Top:=Max(0, OffsetY) SHR ShiftY;
+      SkipX:=Max(0, -OffsetX) SHR ShiftX;
+      SkipY:=Max(0, -OffsetY) SHR ShiftY;
+      PlaneWidth:=Min(Shifted(Width, ShiftX) - Left, Shifted(ContentWidth, ShiftX) - SkipX);
+      PlaneHeight:=Min(Shifted(Height, ShiftY) - Top, Shifted(ContentHeight, ShiftY) - SkipY);
+      // Rotated formats have equal shifts, so either order fits.
+      SourceWidth:=Shifted(ScaleWidth, ShiftX);
+      SourceHeight:=Shifted(ScaleHeight, ShiftY);
+      Pixel:=Scaled.data[Plane];
+      Inc(Pixel, SkipX * (A * Bytes + C * NativeInt(Scaled.linesize[Plane])) + SkipY * (B * Bytes + D * NativeInt(Scaled.linesize[Plane])));
+      Target:=Destination.data[Plane];
+      Inc(Target, Top * NativeInt(Destination.linesize[Plane]) + Left * Bytes);
+      CopyRotated(Pixel, Scaled.linesize[Plane], Target, Destination.linesize[Plane], Bytes, PlaneWidth, PlaneHeight, A, B, C, D,
+        SourceWidth, SourceHeight);
+      Operation.Check('Render image');
+    end;
+    Result:=TakeVideoFrame(Destination, AFrame.Timestamp, AFrame.Duration, AFrame.StreamIndex, AFrame.FormatChanged);
+  finally
+    av_frame_free(@Destination);
+    av_frame_free(@Scaled);
+    av_frame_free(@Source);
+    Operation.Free;
   end;
 end;
 
@@ -489,6 +761,8 @@ begin
           if Row[X * 4 + 3] <> 255 then
             AlphaNeeded:=True;
       end;
+    if (ASettings.ImageFormat <> mifPNG) AND (Source.format <> Ord(AV_PIX_FMT_BGRA)) then
+      AlphaNeeded:=HasTransparency(TAVPixelFormat(Source.format));
     if AlphaNeeded then
     begin
       RenderSettings:=TMediaImageSettings.Default;
@@ -498,7 +772,11 @@ begin
       av_frame_free(@Source);
       Source:=ReferenceVideo(OpaqueFrame, Backing);
     end;
-    CheckCode(TFFmpegVideoScaler.Scale(Source, Source.width, Source.height, PixelFormat, Converted), mecEncode, 'Prepare image pixels');
+    if (ASettings.ImageFormat = mifJPEG) AND IsYUVFormat(TAVPixelFormat(Source.format)) then
+      Code:=TFFmpegVideoScaler.ScaleToYUV(Source, Source.width, Source.height, PixelFormat, AVCOL_SPC_BT470BG, AVCOL_RANGE_JPEG, Converted)
+    else
+      Code:=TFFmpegVideoScaler.Scale(Source, Source.width, Source.height, PixelFormat, Converted);
+    CheckCode(Code, mecEncode, 'Prepare image pixels');
     Encoder.CodecContext.width:=Converted.width;
     Encoder.CodecContext.height:=Converted.height;
     Encoder.CodecContext.pix_fmt:=PixelFormat;
