@@ -151,33 +151,6 @@ begin
     raise EFFmpegMediaError.Create(mecDecode, 'Open filters', 'Cannot allocate frame');
 end;
 
-// The same sample at another time.
-function ShiftSample(const ASample: IMediaSample; const ATime: TMediaTime): IMediaSample;
-var
-  Frame: PAVFrame;
-  Backing: TBytes;
-  Video: IMediaVideoFrame;
-  Audio: IMediaAudioBuffer;
-begin
-  if ASample.Kind = mkAudio then
-  begin
-    Audio:=ASample AS IMediaAudioBuffer;
-    Exit(TMediaFrames.CopyAudio(Audio.CopyBytes, Audio.SampleCount, Audio.SampleRate, Audio.SampleFormat, Audio.ChannelLayout, ATime,
-      Audio.StreamIndex, Audio.FormatChanged));
-  end;
-  Video:=ASample AS IMediaVideoFrame;
-  Frame:=ReferenceVideo(Video, Backing);
-  try
-    if Length(Backing) > 0 then
-      Result:=TMediaFrames.CopyVideo(Backing, Video.Width, Video.Height, Video.Stride, Video.PixelFormat, ATime, Video.StreamIndex,
-        Video.FormatChanged)
-    else
-      Result:=TakeVideoFrame(Frame, ATime, Video.Duration, Video.StreamIndex, Video.FormatChanged);
-  finally
-    av_frame_free(@Frame);
-  end;
-end;
-
 function FadeOutTimes(const ADuration, ATotal: TMediaTime): String;
 var
   Start: Double;

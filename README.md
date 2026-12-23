@@ -31,6 +31,8 @@ No VCL or FMX dependency is required.
 | **Broadcast transport streams** | Several services with names, PIDs and languages; DVB or ATSC signalling, constant rate, PCR and table intervals |
 | **Convert files** | Opus, MP3 and FLAC audio; H.264, HEVC, AV1 and VP9 video presets with quality levels; exact ranges |
 | **Filter** | [Crop, rotate, flip, fade, text, logos, volume, loudness](Source/TFFmpeg.Media.Filters.pas), speed and deinterlacing, or any FFmpeg filter description; in conversion, on a reader or before your own encoder |
+| **Join** | [Files one after another](Source/TFFmpeg.Media.Join.pas), copied without quality loss if their formats match and converted otherwise, with chapters |
+| **Preview** | [Thumbnail sheets](Source/TFFmpeg.Media.Thumbnails.pas) and [waveforms](Source/TFFmpeg.Media.Waveform.pas) as data or pictures |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
 Progress, status and message events, cancellation, operation timeouts and explicit memory bounds
@@ -268,6 +270,52 @@ encoder. `Custom` accepts any FFmpeg filter description; never build one from
 untrusted text. Filters depend on the FFmpeg build, so check
 `TMediaCapabilities.HasFilter`; text needs `drawtext`.
 
+### Join files, edit chapters and draw previews
+
+```pascal
+uses
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Images,
+  TFFmpeg.Media.Join,
+  TFFmpeg.Media.Remux,
+  TFFmpeg.Media.Thumbnails,
+  TFFmpeg.Media.Waveform;
+
+var
+  Joined: TMediaJoinResult;
+  Chapters: TMediaRemuxSettings;
+begin
+  Joined:=TMediaJoin.Files(['intro.mp4', 'talk.mp4', 'credits.mp4'], 'all.mp4');
+  if NOT Joined.Copied then
+    WriteLn('Converted, because ', Joined.Reason);
+
+  Chapters:=TMediaRemuxSettings.Default;
+  Chapters.Chapters:=[TMediaChapter.Create('Welcome', TMediaTime.FromSeconds(0)),
+    TMediaChapter.Create('Questions', TMediaTime.FromSeconds(1800))];
+  TMediaRemux.CopyFile('talk.mp4', 'talk-chapters.mp4', Chapters);
+
+  TMediaThumbnails.SheetFile('talk.mp4', 'sheet.jpg');
+  TMediaImages.SaveFile(TMediaWaveform.AnalyzeFile('talk.mp4').Render(1200, 200), 'wave.png', TMediaImageWriteSettings.Default);
+end;
+```
+
+Joining uses the default video and audio stream of every file. By default it
+copies when codec, size, pixel and sound format and encoder settings match, and
+otherwise converts everything to the format of the first file; `Joined.Reason`
+tells why. `Mode` forces either way. `TMediaJoin.Parts` joins ranges: an exact
+start needs conversion, while copying begins at the keyframe before it. Each file
+becomes a chapter; `Chapters` can keep the sources' own ones instead. A file without
+sound becomes a silent part.
+
+`TMediaInfo.Chapters` reads chapters. Conversions keep them, cut to the converted
+range and adjusted to its speed, unless `CopyChapters` is off or
+`Output.Chapters` supplies others.
+
+Thumbnails decode from the keyframe before each position. In long files,
+`Exact:=False` shows those keyframes themselves and is many times faster.
+A waveform holds minimum, maximum and RMS per channel; `Resample` fits it to
+the pixels you have without reading the file again.
+
 ### Encode and multiplex your own media
 
 Choose a codec, feed the encoder pictures or sound from any source and connect it
@@ -374,6 +422,7 @@ Every high-level example is a complete console program using public units.
 | [ImagesToMP4](Examples/ImagesToMP4.dpr) | Turn still images into H.264 video with rational timing |
 | [RemuxMedia](Examples/RemuxMedia.dpr) | Remux, trim or extract audio without re-encoding, printing events |
 | [FilterVideo](Examples/FilterVideo.dpr) | Deinterlace, change speed, add text, a logo, fades and loudness |
+| [JoinFiles](Examples/JoinFiles.dpr) | Join files, copying if their formats match |
 | [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |
 | [ConvertVideo](Examples/ConvertVideo.dpr) | Convert AV tracks with preserved timing or explicit CFR |

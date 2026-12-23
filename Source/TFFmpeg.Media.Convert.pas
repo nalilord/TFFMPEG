@@ -25,6 +25,7 @@ type
     FFilters: TMediaAudioFilters;
     FSpeed: Double;
     FMetadataPolicy: TMediaMetadataPolicy;
+    FCopyChapters: Boolean;
     FProgressIntervalMilliseconds: Cardinal;
   public
     class function OggOpus(AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaAudioConvertSettings; static;
@@ -46,6 +47,8 @@ type
     // The range above is measured in the source, filter times in the output.
     property Speed: Double read FSpeed write FSpeed;
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
+    // Chapters in Output replace them; ranges and speed are taken into account.
+    property CopyChapters: Boolean read FCopyChapters write FCopyChapters;
     property ProgressIntervalMilliseconds: Cardinal read FProgressIntervalMilliseconds write FProgressIntervalMilliseconds;
   end;
 
@@ -64,6 +67,7 @@ type
     FSpeed: Double;
     FVideoTiming: TMediaVideoTimingPolicy;
     FMetadataPolicy: TMediaMetadataPolicy;
+    FCopyChapters: Boolean;
     FProgressIntervalMilliseconds: Cardinal;
   public
     // Without arguments, the displayed size and frame rate follow the source and
@@ -102,6 +106,8 @@ type
     // The range above is measured in the source, filter times in the output.
     property Speed: Double read FSpeed write FSpeed;
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
+    // Chapters in Output replace them; ranges and speed are taken into account.
+    property CopyChapters: Boolean read FCopyChapters write FCopyChapters;
     property ProgressIntervalMilliseconds: Cardinal read FProgressIntervalMilliseconds write FProgressIntervalMilliseconds;
   end;
 
@@ -136,6 +142,12 @@ type
     class function MediaURL(const AURL, ADestination: String; const ASettings: TMediaAVConvertSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaConversionResult; static;
+    // From the reader's current position. Input and Deinterlace were chosen when
+    // the reader was opened and are ignored here. Open it with mpfNative to keep
+    // the source's pictures. The caller closes the reader.
+    class function FromReader(const AReader: IMediaReader; const ADestination: String; const ASettings: TMediaAVConvertSettings;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaConversionResult; static;
     class function AudioFile(const ASource, ADestination: String): TMediaConversionResult; overload; static;
     class function AudioFile(const ASource, ADestination: String; const ASettings: TMediaAudioConvertSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
@@ -159,6 +171,8 @@ uses
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Filters,
   TFFmpeg.Media.Internal.Pixels,
+  TFFmpeg.Media.Internal.Chapters,
+  TFFmpeg.Media.Internal.Ranges,
   TFFmpeg.Media.Internal.Images,
   TFFmpeg.Media.Internal.Reader;
 
@@ -223,6 +237,7 @@ begin
   Result.FOutput.Timing:=mwtPreserve;
   Result.FImage:=TMediaImageSettings.Default;
   Result.FProgressIntervalMilliseconds:=100;
+  Result.FCopyChapters:=True;
 end;
 
 class function TMediaAVConvertSettings.H264AACMP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings;
@@ -341,6 +356,7 @@ begin
   Result.FAudioStreamIndex:=-1;
   Result.FOutput:=TMediaWriterSettings.OggOpus(AChannels, ABitRate);
   Result.FProgressIntervalMilliseconds:=100;
+  Result.FCopyChapters:=True;
 end;
 
 class function TMediaAudioConvertSettings.MP3(AChannels: Integer; ABitRate: Int64): TMediaAudioConvertSettings;
@@ -388,148 +404,6 @@ begin
   end;
 end;
 
-type
-  // Cuts decoded audio to a sample-exact range and restarts its clock at zero.
-  TAudioRange = record
-  private
-    FActive: Boolean;
-    FStart: TMediaTime;
-    FDuration: TMediaTime;
-    FRate: Integer;
-    FBegan: Boolean;
-    FDone: Boolean;
-    FOrigin: TMediaTime;
-    FCount: Int64;
-    FLimit: Int64;
-    function Ticks(const ATime: TMediaTime): Int64;
-  public
-    procedure Open(const AStart, ADuration: TMediaTime; ARate: Integer);
-    // Returns nil for a buffer outside the range.
-    function Clip(const ABuffer: IMediaAudioBuffer): IMediaAudioBuffer;
-    property Done: Boolean read FDone;
-  end;
-
-function TAudioRange.Ticks(const ATime: TMediaTime): Int64;
-begin
-  Result:=ATime.Microseconds DIV 1000000 * FRate + (ATime.Microseconds MOD 1000000 * FRate + 500000) DIV 1000000;
-end;
-
-procedure TAudioRange.Open(const AStart, ADuration: TMediaTime; ARate: Integer);
-begin
-  Self:=Default(TAudioRange);
-  FActive:=AStart.Valid OR ADuration.Valid;
-  FStart:=TMediaTime.FromMicroseconds(0);
-  if AStart.Valid then
-    FStart:=AStart;
-  FDuration:=ADuration;
-  FRate:=ARate;
-  FLimit:=High(Int64);
-end;
-
-function TAudioRange.Clip(const ABuffer: IMediaAudioBuffer): IMediaAudioBuffer;
-var
-  Skip, Take: Int64;
-  Bytes: TBytes;
-  BlockSize: Integer;
-  Remaining: TMediaTime;
-begin
-  if NOT FActive then
-    Exit(ABuffer);
-  Result:=nil;
-  if FDone then
-    Exit;
-  Skip:=0;
-  if NOT FBegan then
-  begin
-    if NOT ABuffer.Timestamp.Valid then
-      raise EFFmpegMediaError.Create(mecUnsupported, 'Select range', 'A range requires known audio timestamps');
-    FOrigin:=TMediaTime.FromMicroseconds(0);
-    if ABuffer.Timestamp.Compare(FStart) < 0 then
-    begin
-      Skip:=Ticks(FStart.Subtract(ABuffer.Timestamp));
-      if Skip >= ABuffer.SampleCount then
-        Exit;
-    end else
-      FOrigin:=ABuffer.Timestamp.Subtract(FStart);
-    if FDuration.Valid then
-    begin
-      Remaining:=FDuration.Subtract(FOrigin);
-      FLimit:=0;
-      if Remaining.Microseconds > 0 then
-        FLimit:=Ticks(Remaining);
-    end;
-    FBegan:=True;
-  end;
-  // The reader guarantees a contiguous sample clock after the first buffer.
-  Take:=ABuffer.SampleCount - Skip;
-  if Take > FLimit - FCount then
-    Take:=FLimit - FCount;
-  FDone:=FCount + Take >= FLimit;
-  if Take <= 0 then
-    Exit;
-  BlockSize:=ABuffer.ChannelLayout.Channels * 2;
-  if ABuffer.SampleFormat = msfFloat32 then
-    BlockSize:=BlockSize * 2;
-  Bytes:=ABuffer.CopyBytes;
-  if Take < ABuffer.SampleCount then
-    Bytes:=Copy(Bytes, Integer(Skip) * BlockSize, Integer(Take) * BlockSize);
-  Result:=TMediaFrames.CopyAudio(Bytes, Integer(Take), ABuffer.SampleRate, ABuffer.SampleFormat, ABuffer.ChannelLayout,
-    FOrigin.Add(TMediaTime.FromTicks(FCount, TMediaRate.Create(1, FRate))), ABuffer.StreamIndex);
-  Inc(FCount, Take);
-end;
-
-// Positions the reader so that every selected stream delivers a sample at or
-// before the start, unless the source itself has none. Decoders also need this
-// run-up: the first samples after a seek may be incomplete.
-procedure SeekRange(const AReader: IMediaReader; const AStart: TMediaTime; AVideo, AAudio: Boolean; const AOperation: String);
-var
-  Back, Position: Int64;
-  Sample: IMediaSample;
-  VideoSeen, AudioSeen, Late: Boolean;
-begin
-  if NOT AStart.Valid OR (AStart.Microseconds = 0) then
-    Exit;
-  if AReader.Info.Duration.Valid AND NOT AReader.Info.Duration.Estimated AND (AStart.Compare(AReader.Info.Duration) >= 0) then
-    raise EFFmpegMediaError.Create(mecPositionUnavailable, AOperation, 'Start is beyond the end of the source');
-  Back:=1000000;
-  while True do
-  begin
-    Position:=AStart.Microseconds - Back;
-    if Position <= 0 then
-      Break;
-    AReader.Seek(TMediaTime.FromMicroseconds(Position));
-    VideoSeen:=NOT AVideo;
-    AudioSeen:=NOT AAudio;
-    Late:=False;
-    while NOT Late AND NOT (VideoSeen AND AudioSeen) do
-    begin
-      case AReader.ReadSample(Sample) of
-        mrsEndOfInput:
-          begin
-            Late:=True;
-            Break;
-          end;
-        mrsCancelled: raise EMediaCancelled.Create(AOperation);
-        mrsTimedOut: raise EMediaTimedOut.Create(AOperation);
-      end;
-      if NOT Sample.Timestamp.Valid then
-        raise EFFmpegMediaError.Create(mecUnsupported, AOperation, 'A range requires known presentation timestamps');
-      Late:=Sample.Timestamp.Compare(AStart) > 0;
-      if Sample.Kind = mkVideo then
-        VideoSeen:=True
-      else
-        AudioSeen:=True;
-    end;
-    if NOT Late then
-    begin
-      AReader.Seek(TMediaTime.FromMicroseconds(Position));
-      Exit;
-    end;
-    Back:=Back * 8;
-  end;
-  AReader.Seek(TMediaTime.FromMicroseconds(0));
-end;
-
 function RangeTotal(const ATotal, AStart, ADuration: TMediaTime): TMediaTime;
 begin
   Result:=ATotal;
@@ -562,7 +436,7 @@ var
   Started, LastProgress: UInt64;
   ProcessedBytes, Samples, AddedBytes: Int64;
   Selected, I: Integer;
-  Range: TAudioRange;
+  Range: TMediaAudioRange;
 
   procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
   begin
@@ -622,6 +496,8 @@ begin
       Range.Open(ASettings.Start, ASettings.Duration, WriterSettings.Audio.SampleRate);
     if ASettings.MetadataPolicy = mmpCopyContainerText then
       WriterSettings.Metadata:=MergeMetadata(Reader.Info.Metadata, WriterSettings.Metadata);
+    if ASettings.CopyChapters AND (Length(WriterSettings.Chapters) = 0) then
+      WriterSettings.Chapters:=CutChapters(Reader.Info.Chapters, ASettings.Start, ASettings.Duration, EffectiveSpeed(ASettings.Speed));
     Writer:=TMediaWriter.OpenFile(ADestination, WriterSettings, AToken);
     try
       Result.FAudioEncoderName:=Writer.AudioEncoderName;
@@ -700,7 +576,7 @@ begin
     end;
 end;
 
-function ConvertAVInput(const ASource, ADestination: String; AUseURL: Boolean; const ASettings: TMediaAVConvertSettings;
+function ConvertAVInput(const ASource, ADestination: String; AUseURL: Boolean; const AReader: IMediaReader; const ASettings: TMediaAVConvertSettings;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaConversionResult;
 var
   Reader, Source: IMediaReader;
@@ -724,7 +600,7 @@ var
   NextFrameIndex, ProcessedBytes: Int64;
   Started, LastProgress: UInt64;
   PendingStream: TMediaStreamInfo;
-  Range: TAudioRange;
+  Range: TMediaAudioRange;
   RangeStart, RangeOrigin: TMediaTime;
   VideoDone, AutomaticSize, SkipsEarly: Boolean;
   SourceWidth, SourceHeight: Integer;
@@ -882,7 +758,7 @@ var
 begin
   Result:=Default(TMediaConversionResult);
   ASettings.Validate;
-  if NOT AUseURL then
+  if NOT AUseURL AND NOT Assigned(AReader) then
     RequireDifferentFiles(ASource, ADestination);
   Started:=MediaClock;
   LastProgress:=Started;
@@ -904,6 +780,9 @@ begin
     ReaderSettings.Channels:=ASettings.Output.Audio.Channels;
   end else
     ReaderSettings.AudioStreamIndex:=-2;
+  if Assigned(AReader) then
+    Reader:=AReader
+  else
   if AUseURL then
     Reader:=TMediaReader.OpenURL(ASource, ReaderSettings, AToken)
   else
@@ -957,6 +836,8 @@ begin
     WriterSettings.Audio:=AudioEncoding;
     if ASettings.MetadataPolicy = mmpCopyContainerText then
       WriterSettings.Metadata:=MergeMetadata(Reader.Info.Metadata, WriterSettings.Metadata);
+    if ASettings.CopyChapters AND (Length(WriterSettings.Chapters) = 0) then
+      WriterSettings.Chapters:=CutChapters(Reader.Info.Chapters, ASettings.Start, ASettings.Duration, EffectiveSpeed(ASettings.Speed));
     ImageSettings:=ASettings.Image;
     ImageSettings.Width:=VideoEncoding.Width;
     ImageSettings.Height:=VideoEncoding.Height;
@@ -1059,7 +940,8 @@ begin
       Writer.Abort;
     end;
   finally
-    Reader.Close;
+    if NOT Assigned(AReader) then
+      Reader.Close;
   end;
 end;
 
@@ -1090,7 +972,28 @@ begin
   Scope:=TMediaEventScope.Create('Convert file', AEvents, AProgress);
   try
     try
-      Result:=ConvertAVInput(ASource, ADestination, False, ASettings, Scope.Callback, AToken);
+      Result:=ConvertAVInput(ASource, ADestination, False, nil, ASettings, Scope.Callback, AToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
+  end;
+end;
+
+class function TMediaConvert.FromReader(const AReader: IMediaReader; const ADestination: String; const ASettings: TMediaAVConvertSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaConversionResult;
+var
+  Scope: TMediaEventScope;
+begin
+  if NOT Assigned(AReader) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Convert', 'A reader is required');
+  Scope:=TMediaEventScope.Create('Convert', AEvents, AProgress);
+  try
+    try
+      Result:=ConvertAVInput('', ADestination, False, AReader, ASettings, Scope.Callback, AToken);
     except
       Scope.Fail;
       raise;
@@ -1109,7 +1012,7 @@ begin
   Scope:=TMediaEventScope.Create('Convert URL', AEvents, AProgress);
   try
     try
-      Result:=ConvertAVInput(AURL, ADestination, True, ASettings, Scope.Callback, AToken);
+      Result:=ConvertAVInput(AURL, ADestination, True, nil, ASettings, Scope.Callback, AToken);
     except
       Scope.Fail;
       raise;

@@ -131,7 +131,10 @@ type
     FTimeoutMilliseconds: Cardinal;
     FOptions: TMediaOptions;
     FMetadata: TMediaMetadata;
+    FChapters: TMediaChapters;
     FTiming: TMediaWriterTiming;
+    function GetChapters: TMediaChapters;
+    procedure SetChapters(const AValue: TMediaChapters);
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
     function GetMetadata: TMediaMetadata;
@@ -150,6 +153,8 @@ type
     property TimeoutMilliseconds: Cardinal read FTimeoutMilliseconds write FTimeoutMilliseconds;
     property Options: TMediaOptions read GetOptions write SetOptions;
     property Metadata: TMediaMetadata read GetMetadata write SetMetadata;
+    // In MP4, MOV, Matroska, WebM, Ogg and MP3; other containers ignore them.
+    property Chapters: TMediaChapters read GetChapters write SetChapters;
     property Timing: TMediaWriterTiming read FTiming write FTiming;
   end;
 
@@ -237,6 +242,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Writer;
 
@@ -466,6 +472,16 @@ begin
   FOptions:=Copy(AValue);
 end;
 
+function TMediaWriterSettings.GetChapters: TMediaChapters;
+begin
+  Result:=Copy(FChapters);
+end;
+
+procedure TMediaWriterSettings.SetChapters(const AValue: TMediaChapters);
+begin
+  FChapters:=Copy(AValue);
+end;
+
 function TMediaWriterSettings.GetMetadata: TMediaMetadata;
 begin
   Result:=Copy(FMetadata);
@@ -480,6 +496,7 @@ procedure TMediaWriterSettings.Validate;
 var
   I, J: Integer;
 begin
+  ValidateChapters(FChapters);
   ValidateName(FMuxerName, 'Muxer');
   if NOT (FTiming IN [mwtGenerate, mwtPreserve]) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Unsupported timestamp policy');

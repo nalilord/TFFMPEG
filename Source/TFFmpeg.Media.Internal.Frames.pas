@@ -26,6 +26,10 @@ function CreateColorCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer
 // Caller owns the returned native header/reference. If backing bytes are returned,
 // retain them until after freeing the frame; its data borrows those copied bytes.
 function ReferenceVideo(const AFrame: IMediaVideoFrame; out ABackingBytes: TBytes): PAVFrame;
+// The same picture with other times.
+function RetimeVideo(const AFrame: IMediaVideoFrame; const ATime, ADuration: TMediaTime; AStreamIndex: Integer): IMediaVideoFrame;
+// The same sample at another time.
+function ShiftSample(const ASample: IMediaSample; const ATime: TMediaTime): IMediaSample;
 
 implementation
 
@@ -454,6 +458,51 @@ begin
   Result.color_range:=AVCOL_RANGE_JPEG;
   Result.color_primaries:=AVCOL_PRI_BT709;
   Result.color_trc:=AVCOL_TRC_IEC61966_2_1;
+end;
+
+function ShiftSample(const ASample: IMediaSample; const ATime: TMediaTime): IMediaSample;
+var
+  Frame: PAVFrame;
+  Backing: TBytes;
+  Video: IMediaVideoFrame;
+  Audio: IMediaAudioBuffer;
+begin
+  if ASample.Kind = mkAudio then
+  begin
+    Audio:=ASample AS IMediaAudioBuffer;
+    Exit(CreateAudioCopy(Audio.CopyBytes, Audio.SampleCount, Audio.SampleRate, Audio.SampleFormat, Audio.ChannelLayout, ATime,
+      Audio.StreamIndex, Audio.FormatChanged));
+  end;
+  Video:=ASample AS IMediaVideoFrame;
+  Frame:=ReferenceVideo(Video, Backing);
+  try
+    if Length(Backing) > 0 then
+      Result:=CreateVideoCopy(Backing, Video.Width, Video.Height, Video.Stride, Video.PixelFormat, ATime, Video.StreamIndex,
+        Video.FormatChanged)
+    else
+      Result:=TakeVideoFrame(Frame, ATime, Video.Duration, Video.StreamIndex, Video.FormatChanged);
+  finally
+    av_frame_free(@Frame);
+  end;
+end;
+
+function RetimeVideo(const AFrame: IMediaVideoFrame; const ATime, ADuration: TMediaTime; AStreamIndex: Integer): IMediaVideoFrame;
+var
+  Frame, Owned: PAVFrame;
+  Backing: TBytes;
+begin
+  Owned:=nil;
+  Frame:=ReferenceVideo(AFrame, Backing);
+  try
+    // A clone copies pixels that are only borrowed from Backing.
+    Owned:=av_frame_clone(Frame);
+    if NOT Assigned(Owned) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Retime video', 'Cannot retain picture');
+    Result:=TakeVideoFrame(Owned, ATime, ADuration, AStreamIndex, AFrame.FormatChanged);
+  finally
+    av_frame_free(@Owned);
+    av_frame_free(@Frame);
+  end;
 end;
 
 end.

@@ -59,6 +59,7 @@ uses
   TFFmpeg.Decoder,
   TFFmpeg.AudioResampler,
   TFFmpeg.VideoScaler,
+  TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.FilterGraph,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Input,
@@ -357,6 +358,7 @@ begin
   for I:=0 to Length(Streams) - 1 do
     Streams[I]:=StreamSnapshot(PPtrIdx(AContext.streams, I), Estimated);
   Result.Streams:=Streams;
+  Result.Chapters:=ReadChapters(AContext);
 end;
 
 function InputOptions(const ASettings: TMediaInputSettings): PAVDictionary;

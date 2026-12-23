@@ -3,6 +3,8 @@ unit TFFmpeg.Media.Internal.Native;
 interface
 
 uses
+  libavcodec_codec_id,
+  libavformat,
   libavformat_avio,
   libavutil_frame,
   TFFmpeg.Media.Control,
@@ -28,6 +30,8 @@ type
 
 function PublicDisplayMatrix(AData: PByte; ASize: NativeUInt): TMediaDisplayTransform;
 function FrameDisplayMatrix(AFrame: PAVFrame): TMediaDisplayTransform;
+// Whether a container takes a codec, also for those that do not declare it.
+function MuxerHoldsCodec(AFormat: PAVOutputFormat; ACodec: TAVCodecID): Boolean;
 
 implementation
 
@@ -155,6 +159,23 @@ begin
     raise EMediaCancelled.Create(AOperation);
   if FTimedOut then
     raise EMediaTimedOut.Create(AOperation);
+end;
+
+function MuxerHoldsCodec(AFormat: PAVOutputFormat; ACodec: TAVCodecID): Boolean;
+var
+  Answer: Integer;
+begin
+  Answer:=avformat_query_codec(AFormat, ACodec, 0);
+  Result:=Answer > 0;
+  if Answer >= 0 then
+    Exit;
+  // FFmpeg only knows the default codecs of these. A container without video, or
+  // with cover art only, is a single-codec file such as FLAC; in others writing the header decides.
+  if String(AFormat.name) = 'ogg' then
+    Result:=(ACodec = AV_CODEC_ID_VORBIS) OR (ACodec = AV_CODEC_ID_OPUS) OR (ACodec = AV_CODEC_ID_FLAC) OR (ACodec = AV_CODEC_ID_SPEEX) OR
+      (ACodec = AV_CODEC_ID_THEORA) OR (ACodec = AV_CODEC_ID_VP8)
+  else
+    Result:=(AFormat.video_codec <> AV_CODEC_ID_NONE) AND (AFormat.video_codec <> AV_CODEC_ID_PNG);
 end;
 
 end.

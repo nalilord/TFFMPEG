@@ -32,6 +32,7 @@ uses
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native;
@@ -95,9 +96,9 @@ begin
     ConfigureEncoder(0);
   if ASettings.Audio.Enabled then
     ConfigureEncoder(1);
-  if Assigned(FEncoders[0]) AND (avformat_query_codec(FOutput.FormatContext.oformat, FEncoders[0].Context.codec_id, 0) <= 0) then
+  if Assigned(FEncoders[0]) AND NOT MuxerHoldsCodec(FOutput.FormatContext.oformat, FEncoders[0].Context.codec_id) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Preflight video container', 'Muxer does not declare support for the selected video codec');
-  if Assigned(FEncoders[1]) AND (avformat_query_codec(FOutput.FormatContext.oformat, FEncoders[1].Context.codec_id, 0) <= 0) then
+  if Assigned(FEncoders[1]) AND NOT MuxerHoldsCodec(FOutput.FormatContext.oformat, FEncoders[1].Context.codec_id) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Preflight audio container', 'Muxer does not declare support for the selected audio codec');
   if Assigned(FEncoders[0]) then
     CheckNative(FOutput.AddStream(FEncoders[0].Context, FStreamIndexes[0]), mecUnsupported, 'Preflight video container');
@@ -214,6 +215,7 @@ begin
     try
       FOperation.Check('Start writer');
       MakeOptions(FSettings.Options, Options);
+      AddChapters(FOutput.FormatContext, FSettings.Chapters);
       SetMovieClock(FSettings.MuxerName, FOutput.FormatContext, Options);
       CheckNative(FOutput.WriteHeader(Options, FOperation.Interrupt), mecInputOutput, 'Write header');
       RequireConsumed(Options, 'Write header');

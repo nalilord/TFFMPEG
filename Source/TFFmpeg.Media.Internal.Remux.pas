@@ -3,10 +3,30 @@ unit TFFmpeg.Media.Internal.Remux;
 interface
 
 uses
+  TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Remux;
 
+type
+  // One source of a joined file. StreamIndexes lists its stream for every track.
+  TRemuxPart = record
+    Source: String;
+    Start: TMediaTime;
+    Duration: TMediaTime;
+    StreamIndexes: TMediaStreamIndexes;
+    // Set by the join: where the part begins in the output.
+    Position: TMediaTime;
+  end;
+  TRemuxParts = Array of TRemuxPart;
+
 function RemuxInput(const ASource, ADestination: String; AUseURL: Boolean; const ASettings: TMediaRemuxSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaRemuxResult;
+// Where copying from a start would begin: the keyframe of the stream before it.
+function FindRemuxStart(const ASource: String; const AStart: TMediaTime; AStreamIndex: Integer; const AInput: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): TMediaTime;
+// Writes the parts one after another into the tracks of the first one. The caller
+// has checked that their codec parameters agree.
+function RemuxParts(var AParts: TRemuxParts; const ADestination: String; const ASettings: TMediaRemuxSettings; const ATotal: TMediaTime;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaRemuxResult;
 
 implementation
@@ -30,10 +50,10 @@ uses
   TFFmpeg.Input,
   TFFmpeg.Output,
   TFFmpeg.Utils,
-  TFFmpeg.Media.Types,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
@@ -44,6 +64,8 @@ const
   // Larger backward steps are timeline discontinuities, not timestamp jitter.
   MAX_REPAIRED_MICROSECONDS = 1000000;
   MAX_HELD_PACKETS = 64;
+  // Sound that outlasts the pictures by less than this does not delay the next part.
+  JOIN_TOLERANCE = 50000;
 
 type
   TRemuxTrack = record
@@ -57,11 +79,17 @@ type
     FirstPTS: Int64;
     LastDisplay: Int64;
     LastDTS: Int64;
+    // Whether the current source has supplied a decode time yet.
+    Timed: Boolean;
     Offset: Int64;
     // Rebuild the sample clock when the source rounds audio times, as Matroska
     // does to milliseconds; copying that jitter would create gaps in MP4.
     SampleClock: Boolean;
+    // Where the source continues, and its distance to the output, in samples.
     ClockState: Int64;
+    ClockOffset: Int64;
+    // The next packet follows the previous part without a gap.
+    Align: Boolean;
     OutputBase: TAVRational;
     // Leading video packets whose decode time the demuxer could not provide.
     Held: Array of PAVPacket;
@@ -69,6 +97,8 @@ type
     // Video packets displayed at or after the end of the range.
     Tail: Array of PAVPacket;
     TailCount: Integer;
+    // End of the latest packet in the output, in microseconds.
+    OutputEnd: Int64;
   end;
 
   TRemuxSession = class
@@ -96,6 +126,14 @@ type
     FStarted: UInt64;
     FLastProgress: UInt64;
     FResult: TMediaRemuxResult;
+    // Joining: output time where the current source begins.
+    FBase: Int64;
+    FJoined: Boolean;
+    // Another source follows, so the sound must not be trimmed at the end.
+    FContinues: Boolean;
+    // Only looks for the cut.
+    FPlanning: Boolean;
+    FTotal: TMediaTime;
     procedure CheckNative(ACode: Integer; ACategory: TMediaErrorCategory; const AOperation: String);
     procedure OpenInput(const ASource: String; AUseURL: Boolean);
     procedure SelectStreams(AFormat: PAVOutputFormat);
@@ -107,18 +145,24 @@ type
     procedure CopyMetadata;
     procedure CopyChapters;
     procedure WriteCoverArt;
+    procedure NextSource(const APart: TRemuxPart);
     procedure CopyPackets;
     procedure HoldTail(var ATrack: TRemuxTrack);
     procedure WriteTail(var ATrack: TRemuxTrack; AReferenced: Boolean);
     function AcceptPacket(var ATrack: TRemuxTrack): Boolean;
     procedure SubmitPacket(var ATrack: TRemuxTrack);
     procedure ReleaseHeld(var ATrack: TRemuxTrack; ANextDTS: Int64);
+    function SampleBase(const ATrack: TRemuxTrack): TAVRational;
+    function SampleSlack(const ATrack: TRemuxTrack): Int64;
+    function SampleTime(var ATrack: TRemuxTrack; ATime: Int64; ASamples: Integer; AJoint: Int64): Int64;
+    function PacketLength(const ATrack: TRemuxTrack; APacket: PAVPacket): Int64;
     procedure WriteTimedPacket(var ATrack: TRemuxTrack; APacket: PAVPacket);
     procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
   public
     constructor Create(const ASettings: TMediaRemuxSettings; AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken);
     destructor Destroy; override;
-    procedure Run(const ASource, ADestination: String; AUseURL: Boolean);
+    function LocateStart(const ASource: String; AStreamIndex: Integer): TMediaTime;
+    procedure Run(const ASource, ADestination: String; AUseURL: Boolean; var AParts: TRemuxParts; const ATotal: TMediaTime);
     property Outcome: TMediaRemuxResult read FResult;
   end;
 
@@ -191,9 +235,11 @@ begin
     EndTime:=FOrigin + FInfo.Duration.Microseconds;
   if (AStage <> mpsOpening) AND (EndTime <> High(Int64)) AND (EndTime > FCut) then
     Total:=TMediaTime.FromMicroseconds(EndTime - FCut);
-  Processed:=TMediaTime.FromMicroseconds(0);
+  if FTotal.Valid then
+    Total:=FTotal;
+  Processed:=TMediaTime.FromMicroseconds(FBase);
   if FLastEnd > FCut then
-    Processed:=TMediaTime.FromMicroseconds(FLastEnd - FCut);
+    Processed:=TMediaTime.FromMicroseconds(FBase + FLastEnd - FCut);
   ReportMediaProgress(FProgress, FSettings.ProgressIntervalMilliseconds, AStage, Total, Processed, FResult.Bytes,
     FStarted, FLastProgress, AForce);
 end;
@@ -445,6 +491,8 @@ begin
   FCut:=FTarget;
   if FKeyframeCut then
     FCut:=Best;
+  if FPlanning then
+    Exit;
   SeekSource(Position);
   if FTracks[FReference].Info.Kind = mkVideo then
     if NOT FKeyframeCut then
@@ -507,6 +555,11 @@ var
   I: Integer;
   StartTime, EndTime: Int64;
 begin
+  if Length(FSettings.Chapters) > 0 then
+  begin
+    AddChapters(FOutput.FormatContext, FSettings.Chapters);
+    Exit;
+  end;
   if NOT FSettings.CopyChapters OR (FInput.FormatContext.nb_chapters <= 0) then
     Exit;
   Context:=FOutput.FormatContext;
@@ -599,13 +652,74 @@ begin
     end;
 end;
 
+// The sound a packet decodes to, even if its container shortens the last one.
+function TRemuxSession.PacketLength(const ATrack: TRemuxTrack; APacket: PAVPacket): Int64;
+var
+  Samples: Integer;
+begin
+  Result:=ToMicroseconds(APacket.duration, ATrack.Source.time_base);
+  if (ATrack.Info.Kind <> mkAudio) OR (ATrack.Source.codecpar.sample_rate <= 0) then
+    Exit;
+  Samples:=av_get_audio_frame_duration2(ATrack.Source.codecpar, APacket.size);
+  if Samples > 0 then
+    Result:=Int64(Samples) * 1000000 DIV ATrack.Source.codecpar.sample_rate;
+end;
+
+function TRemuxSession.SampleBase(const ATrack: TRemuxTrack): TAVRational;
+begin
+  Result.num:=1;
+  Result.den:=ATrack.Source.codecpar.sample_rate;
+end;
+
+// One tick of the source clock: both the first and the current time are rounded.
+function TRemuxSession.SampleSlack(const ATrack: TRemuxTrack): Int64;
+begin
+  Result:=av_rescale_q(1, ATrack.Source.time_base, SampleBase(ATrack)) + 1;
+end;
+
+// Output time in samples for a source time from a coarse clock. Counting samples
+// avoids the jitter of that clock, which players and decoders take for gaps.
+function TRemuxSession.SampleTime(var ATrack: TRemuxTrack; ATime: Int64; ASamples: Integer; AJoint: Int64): Int64;
+var
+  Slack: Int64;
+begin
+  Result:=av_rescale_q(ATime, ATrack.Source.time_base, SampleBase(ATrack));
+  Slack:=SampleSlack(ATrack);
+  if ATrack.ClockState = AV_NOPTS_VALUE then
+  begin
+    ATrack.ClockOffset:=av_rescale_q(ATrack.Offset, ATrack.Source.time_base, SampleBase(ATrack));
+    if ATrack.Align then
+      ATrack.ClockOffset:=Result - av_rescale_q(AJoint, MicroBase, SampleBase(ATrack));
+    ATrack.Align:=False;
+  end else
+  if Abs(Result - ATrack.ClockState) <= Slack then
+    Result:=ATrack.ClockState
+  else
+  // A slightly different rate is followed in small steps, a real gap is kept.
+  if Abs(Result - ATrack.ClockState) <= 2 * Slack then
+    if Result > ATrack.ClockState then
+      Dec(Result, Slack)
+    else
+      Inc(Result, Slack);
+  ATrack.ClockState:=Result + ASamples;
+  Dec(Result, ATrack.ClockOffset);
+end;
+
 procedure TRemuxSession.WriteTimedPacket(var ATrack: TRemuxTrack; APacket: PAVPacket);
 var
-  Minimum, EndTime: Int64;
+  Minimum, EndTime, Length, Joint: Int64;
   Samples: Integer;
   Untimed: Boolean;
 begin
+  Joint:=ATrack.OutputEnd;
   Untimed:=(FOutput.FormatContext.oformat.flags AND AVFMT_NOTIMESTAMPS) <> 0;
+  if (ATrack.Info.Kind = mkAudio) AND FContinues AND (ATrack.OutputEnd > 0) then
+  begin
+    Length:=av_rescale_q(PacketLength(ATrack, APacket), MicroBase, ATrack.Source.time_base);
+    if Length > APacket.duration then
+      APacket.duration:=Length;
+    av_packet_side_data_remove(APacket.side_data, @APacket.side_data_elems, AV_PKT_DATA_SKIP_SAMPLES);
+  end;
   if APacket.dts <> AV_NOPTS_VALUE then
   begin
     if NOT ATrack.CoverArt AND (APacket.pts <> AV_NOPTS_VALUE) then
@@ -633,24 +747,35 @@ begin
       end;
     end;
     ATrack.LastDTS:=APacket.dts;
+    ATrack.Timed:=True;
     Dec(APacket.dts, ATrack.Offset);
   end;
   if APacket.pts <> AV_NOPTS_VALUE then
+  begin
     Dec(APacket.pts, ATrack.Offset);
+    EndTime:=ToMicroseconds(APacket.pts, ATrack.Source.time_base) + PacketLength(ATrack, APacket);
+    if EndTime > ATrack.OutputEnd then
+      ATrack.OutputEnd:=EndTime;
+  end;
   if ATrack.SampleClock AND (APacket.dts <> AV_NOPTS_VALUE) then
   begin
     Samples:=av_get_audio_frame_duration2(ATrack.Source.codecpar, APacket.size);
     if Samples > 0 then
     begin
-      APacket.dts:=av_rescale_delta(ATrack.Source.time_base, APacket.dts, ATrack.OutputBase, Samples, @ATrack.ClockState, ATrack.OutputBase);
-      APacket.duration:=Samples;
+      APacket.dts:=SampleTime(ATrack, APacket.dts + ATrack.Offset, Samples, Joint);
+      if APacket.dts + Samples > av_rescale_q(ATrack.OutputEnd, MicroBase, SampleBase(ATrack)) - SampleSlack(ATrack) then
+        ATrack.OutputEnd:=ToMicroseconds(APacket.dts + Samples, SampleBase(ATrack));
+      APacket.dts:=av_rescale_q(APacket.dts, SampleBase(ATrack), ATrack.OutputBase);
+      APacket.duration:=av_rescale_q(Samples, SampleBase(ATrack), ATrack.OutputBase);
     end else
     begin
       APacket.dts:=av_rescale_q(APacket.dts, ATrack.Source.time_base, ATrack.OutputBase);
       APacket.duration:=av_rescale_q(APacket.duration, ATrack.Source.time_base, ATrack.OutputBase);
     end;
     APacket.pts:=APacket.dts;
-  end;
+  end else
+  if av_cmp_q(ATrack.Source.time_base, ATrack.OutputBase) <> 0 then
+    av_packet_rescale_ts(APacket, ATrack.Source.time_base, ATrack.OutputBase);
   FOperation.RestartTimeout;
   CheckNative(FOutput.WritePacket(APacket, ATrack.Info.OutputIndex), mecInputOutput, 'Write packet');
   ATrack.Info.Packets:=ATrack.Info.Packets + 1;
@@ -733,7 +858,7 @@ begin
     if NOT Reordered then
       FPacket.dts:=FPacket.pts
     else
-    if ATrack.LastDTS <> AV_NOPTS_VALUE then
+    if ATrack.Timed then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Read source', 'Stream ' + IntToStr(ATrack.Info.SourceIndex) +
         ' loses decode timestamps; convert instead of remuxing')
     else
@@ -796,6 +921,7 @@ end;
 
 function TRemuxSession.AcceptPacket(var ATrack: TRemuxTrack): Boolean;
 var
+  Length: Int64;
   Time, Order: Int64;
   Key: Boolean;
 begin
@@ -816,6 +942,24 @@ begin
     Order:=Time;
   Time:=ToMicroseconds(Time, ATrack.Source.time_base);
   Order:=ToMicroseconds(Order, ATrack.Source.time_base);
+  if FJoined AND (ATrack.Info.Kind = mkAudio) AND NOT ATrack.Started then
+  begin
+    // Skip encoder priming and whatever the previous part's sound still covers.
+    Length:=PacketLength(ATrack, FPacket);
+    if FBase + Time - FCut < ATrack.OutputEnd - Length DIV 2 then
+      Exit;
+    ATrack.Started:=True;
+    if FBase + Time - FCut <= ATrack.OutputEnd + Length then
+    begin
+      // Continue exactly where the last packet ended. The sound moves by less than
+      // a packet, and the next part starts from its true position again.
+      Length:=FPacket.pts - av_rescale_q(ATrack.OutputEnd, MicroBase, ATrack.Source.time_base);
+      if ATrack.LastDTS <> AV_NOPTS_VALUE then
+        ATrack.LastDTS:=ATrack.LastDTS + Length - ATrack.Offset;
+      ATrack.Offset:=Length;
+      ATrack.Align:=True;
+    end;
+  end;
   if FUseCut then
   begin
     if ATrack.Info.Kind = mkVideo then
@@ -879,7 +1023,8 @@ var
   end;
 
 begin
-  WriteCoverArt;
+  if NOT FJoined then
+    WriteCoverArt;
   while NOT RangeFinished AND ReadPacket do
   begin
     // Demuxers may announce additional streams while reading.
@@ -901,13 +1046,101 @@ begin
     raise EFFmpegMediaError.Create(mecPositionUnavailable, 'Copy packets', 'The selected range contains no packets');
 end;
 
-procedure TRemuxSession.Run(const ASource, ADestination: String; AUseURL: Boolean);
+function TRemuxSession.LocateStart(const ASource: String; AStreamIndex: Integer): TMediaTime;
+begin
+  FPlanning:=True;
+  OpenInput(ASource, False);
+  if AStreamIndex >= Integer(FInput.FormatContext.nb_streams) then
+    raise EFFmpegMediaError.Create(mecInputOutput, 'Join', 'Source changed while joining: ' + ASource);
+  SetLength(FTracks, 1);
+  FReference:=0;
+  FTracks[0].Source:=PPtrIdx(FInput.FormatContext.streams, AStreamIndex);
+  FTracks[0].Info.Kind:=mkVideo;
+  ResolveRange;
+  if FUseCut then
+    FindCut;
+  Result:=TMediaTime.FromMicroseconds(FCut - FOrigin);
+end;
+
+procedure TRemuxSession.NextSource(const APart: TRemuxPart);
 var
+  VideoEnd, AudioEnd, Output: Int64;
+  OldBases: Array of TAVRational;
+  I: Integer;
+begin
+  VideoEnd:=0;
+  AudioEnd:=0;
+  SetLength(OldBases, Length(FTracks));
+  for I:=0 to Length(FTracks) - 1 do
+  begin
+    OldBases[I]:=FTracks[I].Source.time_base;
+    if FTracks[I].Info.Kind = mkVideo then
+      VideoEnd:=FTracks[I].OutputEnd
+    else
+    if FTracks[I].OutputEnd > AudioEnd then
+      AudioEnd:=FTracks[I].OutputEnd;
+  end;
+  FBase:=VideoEnd;
+  if AudioEnd > VideoEnd + JOIN_TOLERANCE then
+    FBase:=AudioEnd;
+  FJoined:=True;
+  av_packet_free(@FPacket);
+  FreeAndNil(FInput);
+  FSettings.Start:=APart.Start;
+  FSettings.Duration:=APart.Duration;
+  FUseCut:=False;
+  FKeyframeCut:=False;
+  OpenInput(APart.Source, False);
+  SetLength(FMap, FInput.FormatContext.nb_streams);
+  for I:=0 to Length(FMap) - 1 do
+  begin
+    FMap[I]:=-1;
+    PPtrIdx(FInput.FormatContext.streams, I).discard:=AVDISCARD_ALL;
+  end;
+  for I:=0 to Length(FTracks) - 1 do
+  begin
+    if APart.StreamIndexes[I] >= Length(FMap) then
+      raise EFFmpegMediaError.Create(mecInputOutput, 'Join', 'Source changed while joining: ' + APart.Source);
+    FMap[APart.StreamIndexes[I]]:=I;
+    FTracks[I].Source:=PPtrIdx(FInput.FormatContext.streams, APart.StreamIndexes[I]);
+    FTracks[I].Source.discard:=AVDISCARD_DEFAULT;
+    FTracks[I].Started:=False;
+    FTracks[I].Timed:=False;
+    FTracks[I].Done:=False;
+    FTracks[I].FirstPTS:=AV_NOPTS_VALUE;
+    FTracks[I].LastDisplay:=Low(Int64);
+    FTracks[I].ClockState:=AV_NOPTS_VALUE;
+    FTracks[I].Align:=False;
+    FTracks[I].SampleClock:=(FTracks[I].Info.Kind = mkAudio) AND (FTracks[I].Source.codecpar.sample_rate > 0) AND
+      (Int64(FTracks[I].Source.time_base.num) * FTracks[I].Source.codecpar.sample_rate > FTracks[I].Source.time_base.den);
+  end;
+  ResolveRange;
+  if FUseCut then
+    FindCut;
+  FLastEnd:=FCut;
+  for I:=0 to Length(FTracks) - 1 do
+  begin
+    Output:=FTracks[I].LastDTS;
+    if Output <> AV_NOPTS_VALUE then
+      Output:=av_rescale_q_rnd(Output - FTracks[I].Offset, OldBases[I], FTracks[I].Source.time_base, Ord(AV_ROUND_UP));
+    FTracks[I].Offset:=av_rescale_q(FCut - FBase, MicroBase, FTracks[I].Source.time_base);
+    if Output <> AV_NOPTS_VALUE then
+      Output:=Output + FTracks[I].Offset;
+    FTracks[I].LastDTS:=Output;
+  end;
+  PostMediaMessage(mmlInfo, 'Appending ' + ExtractFileName(APart.Source) + ' at ' + SecondsText(FBase));
+end;
+
+procedure TRemuxSession.Run(const ASource, ADestination: String; AUseURL: Boolean; var AParts: TRemuxParts; const ATotal: TMediaTime);
+var
+  Packets: Int64;
   OutputFormat: PAVOutputFormat;
   Name: UTF8String;
   Streams: TMediaRemuxStreams;
   I: Integer;
 begin
+  FTotal:=ATotal;
+  FContinues:=Length(AParts) > 1;
   Report(mpsOpening, True);
   Name:=StringToUTF8String(FSettings.MuxerName);
   if FSettings.MuxerName <> '' then
@@ -933,15 +1166,28 @@ begin
   CreateOutput(ADestination);
   Report(mpsProcessing, True);
   CopyPackets;
+  FResult.ActualStart:=TMediaTime.FromMicroseconds(FCut - FOrigin);
+  FResult.RequestedStart:=TMediaTime.FromMicroseconds(FTarget - FOrigin);
+  for I:=0 to Length(AParts) - 1 do
+  begin
+    if I > 0 then
+    begin
+      Packets:=FTracks[FReference].Info.Packets;
+      FContinues:=I < High(AParts);
+      NextSource(AParts[I]);
+      CopyPackets;
+      if FTracks[FReference].Info.Packets = Packets then
+        raise EFFmpegMediaError.Create(mecPositionUnavailable, 'Join', 'The selected range contains no packets: ' + AParts[I].Source);
+    end;
+    AParts[I].Position:=TMediaTime.FromMicroseconds(FBase);
+  end;
   Report(mpsFinalizing, True);
   FOperation.RestartTimeout;
   CheckNative(FOutput.Finish, mecInputOutput, 'Finalize output');
   FreeAndNil(FOutput);
   FFile.Publish;
 
-  FResult.RequestedStart:=TMediaTime.FromMicroseconds(FTarget - FOrigin);
-  FResult.ActualStart:=TMediaTime.FromMicroseconds(FCut - FOrigin);
-  FResult.Duration:=TMediaTime.FromMicroseconds(FLastEnd - FCut);
+  FResult.Duration:=TMediaTime.FromMicroseconds(FBase + FLastEnd - FCut);
   FResult.ElapsedMilliseconds:=MediaClock - FStarted;
   SetLength(Streams, Length(FTracks));
   for I:=0 to Length(FTracks) - 1 do
@@ -953,6 +1199,7 @@ end;
 function RemuxInput(const ASource, ADestination: String; AUseURL: Boolean; const ASettings: TMediaRemuxSettings;
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaRemuxResult;
 var
+  Parts: TRemuxParts;
   Session: TRemuxSession;
 begin
   ASettings.Validate;
@@ -962,7 +1209,45 @@ begin
     RequireDifferentFiles(ASource, ADestination);
   Session:=TRemuxSession.Create(ASettings, AProgress, AToken);
   try
-    Session.Run(ASource, ADestination, AUseURL);
+    Parts:=nil;
+    Session.Run(ASource, ADestination, AUseURL, Parts, TMediaTime.Unknown);
+    Result:=Session.Outcome;
+  finally
+    Session.Free;
+  end;
+end;
+
+function FindRemuxStart(const ASource: String; const AStart: TMediaTime; AStreamIndex: Integer; const AInput: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): TMediaTime;
+var
+  Session: TRemuxSession;
+  Settings: TMediaRemuxSettings;
+begin
+  Settings:=TMediaRemuxSettings.Default;
+  Settings.Input:=AInput;
+  Settings.Start:=AStart;
+  Session:=TRemuxSession.Create(Settings, nil, AToken);
+  try
+    Result:=Session.LocateStart(ASource, AStreamIndex);
+  finally
+    Session.Free;
+  end;
+end;
+
+function RemuxParts(var AParts: TRemuxParts; const ADestination: String; const ASettings: TMediaRemuxSettings; const ATotal: TMediaTime;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaRemuxResult;
+var
+  Session: TRemuxSession;
+  Settings: TMediaRemuxSettings;
+begin
+  Settings:=ASettings;
+  Settings.StreamIndexes:=AParts[0].StreamIndexes;
+  Settings.Start:=AParts[0].Start;
+  Settings.Duration:=AParts[0].Duration;
+  Settings.Validate;
+  Session:=TRemuxSession.Create(Settings, AProgress, AToken);
+  try
+    Session.Run(AParts[0].Source, ADestination, False, AParts, ATotal);
     Result:=Session.Outcome;
   finally
     Session.Free;

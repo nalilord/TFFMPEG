@@ -241,6 +241,24 @@ type
   end;
   TMediaStreams = Array of TMediaStreamInfo;
 
+  TMediaTimes = Array of TMediaTime;
+
+  TMediaChapter = record
+  private
+    FTitle: String;
+    FStartTime: TMediaTime;
+    FEndTime: TMediaTime;
+  public
+    // An unknown end means the start of the next chapter.
+    class function Create(const ATitle: String; const AStart: TMediaTime): TMediaChapter; overload; static;
+    class function Create(const ATitle: String; const AStart, AEnd: TMediaTime): TMediaChapter; overload; static;
+    property Title: String read FTitle write FTitle;
+    // Relative to the presentation start.
+    property StartTime: TMediaTime read FStartTime write FStartTime;
+    property EndTime: TMediaTime read FEndTime write FEndTime;
+  end;
+  TMediaChapters = Array of TMediaChapter;
+
   TMediaInfo = record
   private
     FFormatName: String;
@@ -251,6 +269,9 @@ type
     FSeekable: Boolean;
     FMetadata: TMediaMetadata;
     FStreams: TMediaStreams;
+    FChapters: TMediaChapters;
+    function GetChapters: TMediaChapters;
+    procedure SetChapters(const AValue: TMediaChapters);
     function GetMetadata: TMediaMetadata;
     procedure SetMetadata(const AValue: TMediaMetadata);
     function GetStreams: TMediaStreams;
@@ -267,6 +288,7 @@ type
     property Seekable: Boolean read FSeekable write FSeekable;
     property Metadata: TMediaMetadata read GetMetadata write SetMetadata;
     property Streams: TMediaStreams read GetStreams write SetStreams;
+    property Chapters: TMediaChapters read GetChapters write SetChapters;
   end;
 
 implementation
@@ -701,6 +723,29 @@ end;
 procedure TMediaInfo.SetMetadata(const AValue: TMediaMetadata);
 begin
   FMetadata:=Copy(AValue);
+end;
+
+class function TMediaChapter.Create(const ATitle: String; const AStart: TMediaTime): TMediaChapter;
+begin
+  Result:=Create(ATitle, AStart, TMediaTime.Unknown);
+end;
+
+class function TMediaChapter.Create(const ATitle: String; const AStart, AEnd: TMediaTime): TMediaChapter;
+begin
+  Result:=Default(TMediaChapter);
+  Result.FTitle:=ATitle;
+  Result.FStartTime:=AStart;
+  Result.FEndTime:=AEnd;
+end;
+
+function TMediaInfo.GetChapters: TMediaChapters;
+begin
+  Result:=Copy(FChapters);
+end;
+
+procedure TMediaInfo.SetChapters(const AValue: TMediaChapters);
+begin
+  FChapters:=Copy(AValue);
 end;
 
 function TMediaInfo.GetStreams: TMediaStreams;

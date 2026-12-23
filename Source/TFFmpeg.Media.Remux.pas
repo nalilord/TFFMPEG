@@ -31,9 +31,12 @@ type
     FMetadataPolicy: TMediaMetadataPolicy;
     FMetadata: TMediaMetadata;
     FCopyChapters: Boolean;
+    FChapters: TMediaChapters;
     FOverwrite: Boolean;
     FOptions: TMediaOptions;
     FProgressIntervalMilliseconds: Cardinal;
+    function GetChapters: TMediaChapters;
+    procedure SetChapters(const AValue: TMediaChapters);
     function GetStreamIndexes: TMediaStreamIndexes;
     procedure SetStreamIndexes(const AValue: TMediaStreamIndexes);
     function GetMetadata: TMediaMetadata;
@@ -66,6 +69,8 @@ type
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
     property Metadata: TMediaMetadata read GetMetadata write SetMetadata;
     property CopyChapters: Boolean read FCopyChapters write FCopyChapters;
+    // Written instead of the source's chapters unless empty; output times.
+    property Chapters: TMediaChapters read GetChapters write SetChapters;
     property Overwrite: Boolean read FOverwrite write FOverwrite;
     // Muxer options, for example movflags=+faststart.
     property Options: TMediaOptions read GetOptions write SetOptions;
@@ -133,6 +138,7 @@ implementation
 
 uses
   TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Remux;
 
@@ -163,6 +169,7 @@ procedure TMediaRemuxSettings.Validate;
 var
   I, J: Integer;
 begin
+  ValidateChapters(FChapters);
   FInput.Validate;
   if Pos(#0, FMuxerName) > 0 then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Remux', 'Muxer name must not contain NUL');
@@ -186,6 +193,16 @@ begin
   for I:=0 to Length(FOptions) - 1 do
     if FOptions[I].Scope <> mosMuxer then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Remux', 'Only muxer options apply; set demuxer options on Input');
+end;
+
+function TMediaRemuxSettings.GetChapters: TMediaChapters;
+begin
+  Result:=Copy(FChapters);
+end;
+
+procedure TMediaRemuxSettings.SetChapters(const AValue: TMediaChapters);
+begin
+  FChapters:=Copy(AValue);
 end;
 
 function TMediaRemuxSettings.GetStreamIndexes: TMediaStreamIndexes;
