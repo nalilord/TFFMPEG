@@ -10,11 +10,17 @@ uses
 
 const
   MEDIA_AUTO_THREADS = -1;
+  MEDIA_NO_BFRAMES = -1;
 
 type
   TMediaWriterState = (mwsConfiguring, mwsWriting, mwsFinished, mwsAborted, mwsFailed);
   TMediaWriterTiming = (mwtGenerate, mwtPreserve);
   TMediaFrameIndices = Array of Int64;
+  TMediaVideoCodec = (mvcH264, mvcHEVC, mvcAV1, mvcVP9, mvcVP8, mvcMPEG2, mvcMPEG4);
+  TMediaAudioCodec = (macAAC, macMP3, macOpus, macVorbis, macFLAC, macPCM, macAC3, macEAC3, macMP2);
+  // Automatic uses the software encoder. Hardware encoders are faster, need a
+  // matching GPU and driver, and report mecUnsupported without them.
+  TMediaEncoderBackend = (mebAutomatic, mebNVENC, mebQuickSync, mebAMF, mebMediaFoundation);
   // Constant quality gives each picture the bits it needs. Equal levels look
   // similar across codecs; newer codecs usually need fewer bits for them.
   // mvqBitRate targets BitRate instead.
@@ -31,6 +37,8 @@ type
     FBitRate: Int64;
     FQuality: TMediaVideoQuality;
     FThreads: Integer;
+    FKeyframeInterval: Integer;
+    FBFrames: Integer;
     FOptions: TMediaOptions;
     FIntraFrames: TMediaFrameIndices;
     FClosedGOP: Boolean;
@@ -39,6 +47,10 @@ type
     function GetIntraFrames: TMediaFrameIndices;
     procedure SetIntraFrames(const AValue: TMediaFrameIndices);
   public
+    // High constant quality where the encoder has quality levels, otherwise a
+    // bitrate derived from the picture size and rate.
+    class function Create(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate;
+      ABackend: TMediaEncoderBackend = mebAutomatic): TMediaVideoEncoding; static;
     class function H264(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
     // High constant quality with automatic threading: libx265, libsvtav1, libvpx-vp9.
     class function HEVC(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
@@ -57,6 +69,12 @@ type
     property Quality: TMediaVideoQuality read FQuality write FQuality;
     // Zero uses one encoder thread, MEDIA_AUTO_THREADS lets the encoder choose.
     property Threads: Integer read FThreads write FThreads;
+    // Longest distance between keyframes in frames; zero keeps the encoder
+    // default. Encoders may add keyframes at scene changes.
+    property KeyframeInterval: Integer read FKeyframeInterval write FKeyframeInterval;
+    // Longest run of B-frames; zero keeps the default, MEDIA_NO_BFRAMES disables
+    // them. Preserved timestamps never use B-frames.
+    property BFrames: Integer read FBFrames write FBFrames;
     property Options: TMediaOptions read GetOptions write SetOptions;
     // Sorted, distinct zero-based submission indices requesting intra pictures.
     // The encoder determines random-access semantics; inspect output when required.
@@ -78,6 +96,9 @@ type
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
   public
+    // Zero bitrate selects a common value for the codec and channel count.
+    class function Create(ACodec: TMediaAudioCodec; ASampleRate: Integer = 48000; AChannels: Integer = 2;
+      ABitRate: Int64 = 0): TMediaAudioEncoding; static;
     class function PCM(ASampleRate, AChannels: Integer): TMediaAudioEncoding; static;
     class function Opus(AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaAudioEncoding; static;
     class function AAC(ASampleRate: Integer = 48000; AChannels: Integer = 2; ABitRate: Int64 = 128000): TMediaAudioEncoding; static;
@@ -235,6 +256,44 @@ begin
   end;
 end;
 
+class function TMediaVideoEncoding.Create(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate;
+  ABackend: TMediaEncoderBackend): TMediaVideoEncoding;
+const
+  SOFTWARE: Array[TMediaVideoCodec] of String = ('libx264', 'libx265', 'libsvtav1', 'libvpx-vp9', 'libvpx', 'mpeg2video', 'mpeg4');
+  FAMILY: Array[TMediaVideoCodec] of String = ('h264', 'hevc', 'av1', 'vp9', 'vp8', 'mpeg2', 'mpeg4');
+  SUFFIX: Array[TMediaEncoderBackend] of String = ('', '_nvenc', '_qsv', '_amf', '_mf');
+var
+  Rate: Double;
+begin
+  if ABackend = mebAutomatic then
+    case ACodec of
+      mvcAV1: Exit(AV1(AWidth, AHeight, AFrameRate));
+      mvcVP9: Exit(VP9(AWidth, AHeight, AFrameRate));
+    end;
+  Result:=HEVC(AWidth, AHeight, AFrameRate);
+  Result.FEncoderName:=SOFTWARE[ACodec];
+  if ABackend <> mebAutomatic then
+    Result.FEncoderName:=FAMILY[ACodec] + SUFFIX[ABackend];
+  if (ABackend = mebAutomatic) AND (ACodec IN [mvcH264, mvcHEVC]) then
+    Exit;
+  // These old encoders thread by cutting pictures into slices, at a quality cost.
+  if ACodec IN [mvcMPEG2, mvcMPEG4] then
+    Result.FThreads:=0;
+  // Bits per pixel: the older codecs need roughly twice as many.
+  Result.FQuality:=mvqBitRate;
+  Rate:=25;
+  if AFrameRate.Known then
+    Rate:=AFrameRate.Value;
+  Rate:=Rate * AWidth * AHeight * 0.1;
+  if ACodec IN [mvcMPEG2, mvcMPEG4, mvcVP8] then
+    Rate:=Rate * 2;
+  if Rate < 200000 then
+    Rate:=200000;
+  if Rate > 200000000 then
+    Rate:=200000000;
+  Result.FBitRate:=Round(Rate);
+end;
+
 class function TMediaVideoEncoding.H264(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding;
 begin
   Result:=Default(TMediaVideoEncoding);
@@ -288,6 +347,20 @@ end;
 procedure TMediaVideoEncoding.SetIntraFrames(const AValue: TMediaFrameIndices);
 begin
   FIntraFrames:=Copy(AValue);
+end;
+
+class function TMediaAudioEncoding.Create(ACodec: TMediaAudioCodec; ASampleRate, AChannels: Integer; ABitRate: Int64): TMediaAudioEncoding;
+const
+  NAMES: Array[TMediaAudioCodec] of String = ('aac', 'libmp3lame', 'libopus', 'libvorbis', 'flac', 'pcm_s16le', 'ac3', 'eac3', 'mp2');
+  STEREO_RATES: Array[TMediaAudioCodec] of Integer = (128000, 192000, 128000, 128000, 0, 0, 192000, 192000, 192000);
+begin
+  Result:=PCM(ASampleRate, AChannels);
+  Result.FEncoderName:=NAMES[ACodec];
+  Result.FBitRate:=ABitRate;
+  if ABitRate = 0 then
+    Result.FBitRate:=STEREO_RATES[ACodec];
+  if (ABitRate = 0) AND (AChannels = 1) then
+    Result.FBitRate:=STEREO_RATES[ACodec] DIV 2;
 end;
 
 class function TMediaAudioEncoding.PCM(ASampleRate, AChannels: Integer): TMediaAudioEncoding;
@@ -412,8 +485,9 @@ begin
       ((FVideo.Quality = mvqBitRate) AND ((FVideo.BitRate < 1) OR (FVideo.BitRate > 1000000000))) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate of 1-1000000000 bits/s');
     if (FVideo.Quality < Low(TMediaVideoQuality)) OR (FVideo.Quality > High(TMediaVideoQuality)) OR
-      (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level and at most 64 threads');
+      (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) OR
+      (FVideo.KeyframeInterval < 0) OR (FVideo.BFrames < MEDIA_NO_BFRAMES) OR (FVideo.BFrames > 16) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level, at most 64 threads, a nonnegative keyframe interval and at most 16 B-frames');
     ValidateOptions(FVideo.Options, mosEncoder);
     for I:=0 to Length(FVideo.FIntraFrames) - 1 do
     begin

@@ -38,7 +38,7 @@ uses
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
   TFFmpeg.Media.Internal.Reader,
-  TFFmpeg.Media.Internal.Writer;
+  TFFmpeg.Media.Internal.Encoder;
 
 const
   // Larger backward steps are timeline discontinuities, not timestamp jitter.

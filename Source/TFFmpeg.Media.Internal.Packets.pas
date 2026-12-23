@@ -1,0 +1,828 @@
+unit TFFmpeg.Media.Internal.Packets;
+
+interface
+
+uses
+{$IFDEF FPC}
+  SysUtils,
+{$ELSE}
+  System.SysUtils,
+{$ENDIF}
+  libavcodec_codec_par,
+  libavcodec_packet,
+  libavutil_rational,
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Control,
+  TFFmpeg.Media.Packets;
+
+function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
+  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+// Copies the native parameters.
+function WrapTrackFormat(AParameters: PAVCodecParameters; const ATimeBase, AFrameRate: TAVRational): IMediaTrackFormat;
+// Caller frees the result with avcodec_parameters_free.
+function CopyParameters(const AFormat: IMediaTrackFormat): PAVCodecParameters;
+
+function CreatePacketCopy(const AFormat: IMediaTrackFormat; const ABytes: TBytes; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+  ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+// Shares the reference-counted payload; the caller keeps its own reference.
+function WrapPacket(APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStreamIndex: Integer): IMediaPacket;
+// Caller frees the result with av_packet_free.
+function ReferencePacket(const APacket: IMediaPacket): PAVPacket;
+
+function OpenPacketReader(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
+
+implementation
+
+uses
+  FFTypes,
+  libavcodec_codec_defs,
+  libavcodec_codec_desc,
+  libavcodec_codec_id,
+  libavformat,
+  libavutil,
+  libavutil_channel_layout,
+  libavutil_dict,
+  libavutil_error,
+  libavutil_mathematics,
+  libavutil_mem,
+  TFFmpeg.Input,
+  TFFmpeg.Utils,
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Internal.Encoder,
+  TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Reader;
+
+type
+  IMediaNativeFormat = interface
+    ['{7B1F0D52-3E6A-4B57-8E1C-9D2A5C7F0E55}']
+    function BorrowParameters: PAVCodecParameters;
+  end;
+
+  IMediaNativePacket = interface
+    ['{C2A94E63-0F7B-4D18-B5C6-1E8D3A6B2F66}']
+    function BorrowPacket: PAVPacket;
+  end;
+
+  TMediaTrackFormat = class(TInterfacedObject, IMediaTrackFormat, IMediaNativeFormat)
+  private
+    FParameters: PAVCodecParameters;
+    FTimeBase: TMediaRate;
+    FFrameRate: TMediaRate;
+  public
+    constructor Create(const ATimeBase, AFrameRate: TMediaRate);
+    destructor Destroy; override;
+    function GetKind: TMediaKind;
+    function GetCodecName: String;
+    function GetTimeBase: TMediaRate;
+    function GetWidth: Integer;
+    function GetHeight: Integer;
+    function GetFrameRate: TMediaRate;
+    function GetPixelAspect: TMediaRate;
+    function GetSampleRate: Integer;
+    function GetChannels: Integer;
+    function GetBitRate: Int64;
+    function CopyExtraData: TBytes;
+    function BorrowParameters: PAVCodecParameters;
+  end;
+
+  TMediaPacketData = class(TInterfacedObject, IMediaPacket, IMediaNativePacket)
+  private
+    FPacket: PAVPacket;
+    FFormat: IMediaTrackFormat;
+    FStreamIndex: Integer;
+    function TicksToTime(ATicks: Int64): TMediaTime;
+  public
+    // Takes ownership of the packet.
+    constructor Create(var APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStreamIndex: Integer);
+    destructor Destroy; override;
+    function GetFormat: IMediaTrackFormat;
+    function GetStreamIndex: Integer;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    function GetDecodeTicks: TMediaOptionalInt64;
+    function GetDurationTicks: Int64;
+    function GetKeyframe: Boolean;
+    function GetSize: Integer;
+    function PresentationTime: TMediaTime;
+    function DecodeTime: TMediaTime;
+    function Duration: TMediaTime;
+    function CopyBytes: TBytes;
+    function BorrowPacket: PAVPacket;
+  end;
+
+  TPacketReaderSession = class(TInterfacedObject, IMediaPacketReader)
+  private
+    FOperation: TMediaOperation;
+    FInput: TFFmpegInput;
+    FInfo: TMediaInfo;
+    FPacket: PAVPacket;
+    FFormats: Array of IMediaTrackFormat;
+    FStatus: TMediaReadStatus;
+    // Packets already read but not yet delivered.
+    FQueue: Array of IMediaPacket;
+    procedure Open(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings);
+    procedure CheckNative(ACode: Integer; const AOperation: String);
+    procedure SeekNative(APosition: Int64; AByteStart: Boolean);
+    function Read(out APacket: IMediaPacket): TMediaReadStatus;
+    procedure Append(const APacket: IMediaPacket);
+    procedure RestoreDecodeTimes;
+    function FindKeyframe(AStreamIndex: Integer; APosition, ATarget: Int64; AIndexed, AFromStart: Boolean): Boolean;
+  public
+    constructor Create(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken);
+    destructor Destroy; override;
+    function GetInfo: TMediaInfo;
+    function GetFormat(AStreamIndex: Integer): IMediaTrackFormat;
+    function ReadPacket(out APacket: IMediaPacket): TMediaReadStatus;
+    procedure Seek(const APosition: TMediaTime);
+    procedure Close;
+  end;
+
+function PublicRational(const AValue: TAVRational): TMediaRate;
+begin
+  Result:=TMediaRate.Unknown;
+  if (AValue.num > 0) AND (AValue.den > 0) then
+    Result:=TMediaRate.Create(AValue.num, AValue.den);
+end;
+
+procedure SetExtraData(AParameters: PAVCodecParameters; const ABytes: TBytes);
+begin
+  if Length(ABytes) = 0 then
+    Exit;
+  if Length(ABytes) > 1024 * 1024 then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'Codec headers exceed 1 MiB');
+  AParameters.extradata:=av_mallocz(Length(ABytes) + AV_INPUT_BUFFER_PADDING_SIZE);
+  if NOT Assigned(AParameters.extradata) then
+    raise EFFmpegMediaError.Create(mecEncode, 'Track format', 'Cannot allocate codec headers');
+  Move(ABytes[0], AParameters.extradata^, Length(ABytes));
+  AParameters.extradata_size:=Length(ABytes);
+end;
+
+constructor TMediaTrackFormat.Create(const ATimeBase, AFrameRate: TMediaRate);
+begin
+  inherited Create;
+  if NOT ATimeBase.Known OR (ATimeBase.Numerator < 1) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'A positive time base is required');
+  FTimeBase:=ATimeBase;
+  FFrameRate:=AFrameRate;
+  FParameters:=avcodec_parameters_alloc;
+  if NOT Assigned(FParameters) then
+    raise EFFmpegMediaError.Create(mecEncode, 'Track format', 'Cannot allocate codec parameters');
+end;
+
+destructor TMediaTrackFormat.Destroy;
+begin
+  avcodec_parameters_free(@FParameters);
+  inherited Destroy;
+end;
+
+function TMediaTrackFormat.BorrowParameters: PAVCodecParameters;
+begin
+  Result:=FParameters;
+end;
+
+function TMediaTrackFormat.GetKind: TMediaKind;
+begin
+  case FParameters.codec_type of
+    AVMEDIA_TYPE_VIDEO: Result:=mkVideo;
+    AVMEDIA_TYPE_AUDIO: Result:=mkAudio;
+    AVMEDIA_TYPE_SUBTITLE: Result:=mkSubtitle;
+    AVMEDIA_TYPE_ATTACHMENT: Result:=mkAttachment;
+    AVMEDIA_TYPE_DATA: Result:=mkData;
+    else Result:=mkUnknown;
+  end;
+end;
+
+function TMediaTrackFormat.GetCodecName: String;
+var
+  Descriptor: PAVCodecDescriptor;
+begin
+  Result:='';
+  Descriptor:=avcodec_descriptor_get(FParameters.codec_id);
+  if Assigned(Descriptor) then
+    Result:=UTF8PtrToString(Descriptor.name);
+end;
+
+function TMediaTrackFormat.GetTimeBase: TMediaRate;
+begin
+  Result:=FTimeBase;
+end;
+
+function TMediaTrackFormat.GetWidth: Integer;
+begin
+  Result:=FParameters.width;
+end;
+
+function TMediaTrackFormat.GetHeight: Integer;
+begin
+  Result:=FParameters.height;
+end;
+
+function TMediaTrackFormat.GetFrameRate: TMediaRate;
+begin
+  Result:=FFrameRate;
+end;
+
+function TMediaTrackFormat.GetPixelAspect: TMediaRate;
+begin
+  Result:=PublicRational(FParameters.sample_aspect_ratio);
+end;
+
+function TMediaTrackFormat.GetSampleRate: Integer;
+begin
+  Result:=FParameters.sample_rate;
+end;
+
+function TMediaTrackFormat.GetChannels: Integer;
+begin
+  Result:=FParameters.ch_layout.nb_channels;
+end;
+
+function TMediaTrackFormat.GetBitRate: Int64;
+begin
+  Result:=FParameters.bit_rate;
+end;
+
+function TMediaTrackFormat.CopyExtraData: TBytes;
+begin
+  Result:=nil;
+  if Assigned(FParameters.extradata) AND (FParameters.extradata_size > 0) then
+  begin
+    SetLength(Result, FParameters.extradata_size);
+    Move(FParameters.extradata^, Result[0], Length(Result));
+  end;
+end;
+
+function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
+  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+var
+  Format: TMediaTrackFormat;
+  Descriptor: PAVCodecDescriptor;
+  Name: UTF8String;
+begin
+  Format:=TMediaTrackFormat.Create(ATimeBase, AFrameRate);
+  Result:=Format;
+  if (ACodecName = '') OR (Pos(#0, ACodecName) > 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'A codec name is required');
+  Name:=StringToUTF8String(ACodecName);
+  Descriptor:=avcodec_descriptor_get_by_name(PAnsiChar(Name));
+  if NOT Assigned(Descriptor) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'Unknown codec name: ' + ACodecName);
+  Format.FParameters.codec_type:=Descriptor.type_;
+  Format.FParameters.codec_id:=Descriptor.id;
+  if ((AKind = mkVideo) <> (Result.Kind = mkVideo)) OR ((AKind = mkAudio) <> (Result.Kind = mkAudio)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'The codec belongs to a different media kind: ' + ACodecName);
+  if AKind = mkVideo then
+  begin
+    if (AWidth < 1) OR (AHeight < 1) OR (Int64(AWidth) * AHeight > MEDIA_MAX_PIXELS) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'Video requires dimensions within the pixel limit');
+    Format.FParameters.width:=AWidth;
+    Format.FParameters.height:=AHeight;
+    if AFrameRate.Known then
+    begin
+      Format.FParameters.framerate.num:=AFrameRate.Numerator;
+      Format.FParameters.framerate.den:=AFrameRate.Denominator;
+    end;
+  end;
+  if AKind = mkAudio then
+  begin
+    if (ASampleRate < 1) OR (ASampleRate > 768000) OR (AChannels < 1) OR (AChannels > MEDIA_MAX_CHANNELS) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'Audio requires a sample rate and 1 to 32 channels');
+    Format.FParameters.sample_rate:=ASampleRate;
+    av_channel_layout_default(@Format.FParameters.ch_layout, AChannels);
+  end;
+  SetExtraData(Format.FParameters, AExtraData);
+end;
+
+function WrapTrackFormat(AParameters: PAVCodecParameters; const ATimeBase, AFrameRate: TAVRational): IMediaTrackFormat;
+var
+  Format: TMediaTrackFormat;
+  Code: Integer;
+begin
+  Format:=TMediaTrackFormat.Create(PublicRational(ATimeBase), PublicRational(AFrameRate));
+  Result:=Format;
+  Code:=avcodec_parameters_copy(Format.FParameters, AParameters);
+  if Code < 0 then
+    raise EFFmpegMediaError.Create(mecEncode, 'Track format', FFmpegErrorText(Code), Code);
+end;
+
+function CopyParameters(const AFormat: IMediaTrackFormat): PAVCodecParameters;
+var
+  Native: IMediaNativeFormat;
+  Known: IMediaTrackFormat;
+  Code: Integer;
+begin
+  if NOT Assigned(AFormat) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'A track format is required');
+  Known:=AFormat;
+  if NOT Supports(Known, IMediaNativeFormat, Native) then
+  begin
+    // An application's own implementation: rebuild it from the public contract.
+    Known:=CreateTrackFormat(AFormat.Kind, AFormat.CodecName, AFormat.Width, AFormat.Height, AFormat.SampleRate, AFormat.Channels,
+      AFormat.FrameRate, AFormat.TimeBase, AFormat.CopyExtraData);
+    Native:=Known AS IMediaNativeFormat;
+  end;
+  Result:=avcodec_parameters_alloc;
+  if NOT Assigned(Result) then
+    raise EFFmpegMediaError.Create(mecEncode, 'Track format', 'Cannot allocate codec parameters');
+  Code:=avcodec_parameters_copy(Result, Native.BorrowParameters);
+  if Code < 0 then
+  begin
+    avcodec_parameters_free(@Result);
+    raise EFFmpegMediaError.Create(mecEncode, 'Track format', FFmpegErrorText(Code), Code);
+  end;
+end;
+
+constructor TMediaPacketData.Create(var APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStreamIndex: Integer);
+begin
+  inherited Create;
+  FPacket:=APacket;
+  APacket:=nil;
+  FFormat:=AFormat;
+  FStreamIndex:=AStreamIndex;
+end;
+
+destructor TMediaPacketData.Destroy;
+begin
+  av_packet_free(@FPacket);
+  inherited Destroy;
+end;
+
+function TMediaPacketData.BorrowPacket: PAVPacket;
+begin
+  Result:=FPacket;
+end;
+
+function TMediaPacketData.GetFormat: IMediaTrackFormat;
+begin
+  Result:=FFormat;
+end;
+
+function TMediaPacketData.GetStreamIndex: Integer;
+begin
+  Result:=FStreamIndex;
+end;
+
+function OptionalTicks(AValue: Int64): TMediaOptionalInt64;
+begin
+  Result:=TMediaOptionalInt64.Unknown;
+  if AValue <> AV_NOPTS_VALUE then
+    Result:=TMediaOptionalInt64.Create(AValue);
+end;
+
+function TMediaPacketData.GetPresentationTicks: TMediaOptionalInt64;
+begin
+  Result:=OptionalTicks(FPacket.pts);
+end;
+
+function TMediaPacketData.GetDecodeTicks: TMediaOptionalInt64;
+begin
+  Result:=OptionalTicks(FPacket.dts);
+end;
+
+function TMediaPacketData.GetDurationTicks: Int64;
+begin
+  Result:=FPacket.duration;
+end;
+
+function TMediaPacketData.GetKeyframe: Boolean;
+begin
+  Result:=(FPacket.flags AND AV_PKT_FLAG_KEY) <> 0;
+end;
+
+function TMediaPacketData.GetSize: Integer;
+begin
+  Result:=FPacket.size;
+end;
+
+function TMediaPacketData.TicksToTime(ATicks: Int64): TMediaTime;
+begin
+  Result:=TMediaTime.Unknown;
+  if ATicks <> AV_NOPTS_VALUE then
+    Result:=TMediaTime.FromTicks(ATicks, FFormat.TimeBase);
+end;
+
+function TMediaPacketData.PresentationTime: TMediaTime;
+begin
+  Result:=TicksToTime(FPacket.pts);
+end;
+
+function TMediaPacketData.DecodeTime: TMediaTime;
+begin
+  Result:=TicksToTime(FPacket.dts);
+end;
+
+function TMediaPacketData.Duration: TMediaTime;
+begin
+  Result:=TMediaTime.Unknown;
+  if FPacket.duration > 0 then
+    Result:=TicksToTime(FPacket.duration);
+end;
+
+function TMediaPacketData.CopyBytes: TBytes;
+begin
+  Result:=nil;
+  if FPacket.size > 0 then
+  begin
+    SetLength(Result, FPacket.size);
+    Move(FPacket.data^, Result[0], FPacket.size);
+  end;
+end;
+
+function CreatePacketCopy(const AFormat: IMediaTrackFormat; const ABytes: TBytes; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+  ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+var
+  Packet: PAVPacket;
+begin
+  if NOT Assigned(AFormat) OR (Length(ABytes) = 0) OR (Length(ABytes) > MEDIA_MAX_PACKET_BYTES) OR (ADurationTicks < 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Create packet', 'A format, 1 byte to 64 MiB and a nonnegative duration are required');
+  Packet:=av_packet_alloc;
+  try
+    if NOT Assigned(Packet) OR (av_new_packet(Packet, Length(ABytes)) < 0) then
+      raise EFFmpegMediaError.Create(mecEncode, 'Create packet', 'Cannot allocate packet');
+    Move(ABytes[0], Packet.data^, Length(ABytes));
+    Packet.pts:=AV_NOPTS_VALUE;
+    Packet.dts:=AV_NOPTS_VALUE;
+    if APresentationTicks.Known then
+      Packet.pts:=APresentationTicks.Value;
+    if ADecodeTicks.Known then
+      Packet.dts:=ADecodeTicks.Value;
+    Packet.duration:=ADurationTicks;
+    if AKeyframe then
+      Packet.flags:=Packet.flags OR AV_PKT_FLAG_KEY;
+    Result:=TMediaPacketData.Create(Packet, AFormat, -1);
+  finally
+    av_packet_free(@Packet);
+  end;
+end;
+
+function WrapPacket(APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStreamIndex: Integer): IMediaPacket;
+var
+  Packet: PAVPacket;
+begin
+  Packet:=av_packet_clone(APacket);
+  if NOT Assigned(Packet) then
+    raise EFFmpegMediaError.Create(mecEncode, 'Retain packet', 'Cannot retain packet');
+  Result:=TMediaPacketData.Create(Packet, AFormat, AStreamIndex);
+end;
+
+function ReferencePacket(const APacket: IMediaPacket): PAVPacket;
+var
+  Native: IMediaNativePacket;
+  Known: IMediaPacket;
+begin
+  if NOT Assigned(APacket) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Reference packet', 'A packet is required');
+  Known:=APacket;
+  if NOT Supports(Known, IMediaNativePacket, Native) then
+  begin
+    Known:=CreatePacketCopy(APacket.Format, APacket.CopyBytes, APacket.PresentationTicks, APacket.DecodeTicks, APacket.DurationTicks, APacket.Keyframe);
+    Native:=Known AS IMediaNativePacket;
+  end;
+  Result:=av_packet_clone(Native.BorrowPacket);
+  if NOT Assigned(Result) then
+    raise EFFmpegMediaError.Create(mecEncode, 'Reference packet', 'Cannot retain packet');
+end;
+
+constructor TPacketReaderSession.Create(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken);
+begin
+  inherited Create;
+  FStatus:=mrsSample;
+  ASettings.Validate;
+  if AUseURL then
+    ValidateHTTPURL(ASource)
+  else
+  if (ASource = '') OR (Pos(#0, ASource) > 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open packets', 'A literal local filename without NUL is required');
+  FOperation:=TMediaOperation.Create(AToken, ASettings.TimeoutMilliseconds);
+  Open(ASource, AUseURL, ASettings);
+end;
+
+destructor TPacketReaderSession.Destroy;
+begin
+  Close;
+  inherited Destroy;
+end;
+
+procedure TPacketReaderSession.Close;
+begin
+  FQueue:=nil;
+  av_packet_free(@FPacket);
+  FreeAndNil(FInput);
+  // The input's native callbacks borrow the operation until input close completes.
+  FreeAndNil(FOperation);
+end;
+
+procedure TPacketReaderSession.CheckNative(ACode: Integer; const AOperation: String);
+begin
+  FOperation.Check(AOperation);
+  if ACode < 0 then
+    raise EFFmpegMediaError.Create(mecInputOutput, AOperation, FFmpegErrorText(ACode), ACode);
+end;
+
+procedure TPacketReaderSession.Open(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings);
+var
+  Options: PAVDictionary;
+  Entry: PAVDictionaryEntry;
+  Code: Integer;
+begin
+  FOperation.Check('Open packets');
+  FInput:=TFFmpegInput.Create;
+  Options:=InputOptions(ASettings);
+  try
+    if AUseURL then
+      Code:=FInput.ProbeURL(ASource, Options, FOperation.Interrupt)
+    else
+      Code:=FInput.ProbeFile(ASource, Options, FOperation.Interrupt);
+    CheckNative(Code, 'Open packets');
+    Entry:=av_dict_iterate(Options, nil);
+    if Assigned(Entry) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open packets', 'Unconsumed demuxer option: ' + UTF8PtrToString(Entry.key));
+  finally
+    av_dict_free(@Options);
+  end;
+  if Int64(FInput.FormatContext.nb_streams) > ASettings.MaxStreams then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Open packets', 'Stream limit exceeded');
+  FInfo:=Snapshot(FInput.FormatContext);
+  FPacket:=av_packet_alloc;
+  if NOT Assigned(FPacket) then
+    raise EFFmpegMediaError.Create(mecInputOutput, 'Open packets', 'Cannot allocate packet');
+end;
+
+function TPacketReaderSession.GetInfo: TMediaInfo;
+begin
+  Result:=FInfo;
+end;
+
+function TPacketReaderSession.GetFormat(AStreamIndex: Integer): IMediaTrackFormat;
+var
+  Stream: PAVStream;
+begin
+  if NOT Assigned(FInput) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Track format', 'Packet reader is closed');
+  if (AStreamIndex < 0) OR (Int64(AStreamIndex) >= FInput.FormatContext.nb_streams) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'No stream has this index');
+  // MPEG streams can gain streams while reading, so formats are built on demand.
+  if AStreamIndex >= Length(FFormats) then
+    SetLength(FFormats, AStreamIndex + 1);
+  if NOT Assigned(FFormats[AStreamIndex]) then
+  begin
+    Stream:=PPtrIdx(FInput.FormatContext.streams, AStreamIndex);
+    FFormats[AStreamIndex]:=WrapTrackFormat(Stream.codecpar, Stream.time_base, Stream.avg_frame_rate);
+  end;
+  Result:=FFormats[AStreamIndex];
+end;
+
+function TPacketReaderSession.Read(out APacket: IMediaPacket): TMediaReadStatus;
+var
+  Code: Integer;
+begin
+  Result:=mrsSample;
+  while True do
+  begin
+    FOperation.Check('Read packet');
+    Code:=FInput.ReadPacket(FPacket);
+    FOperation.Check('Read packet');
+    if Code = AVERROR_EOF then
+      Exit(mrsEndOfInput);
+    if Code <> AVERROR_EAGAIN then
+      Break;
+    Sleep(1);
+  end;
+  CheckNative(Code, 'Read packet');
+  try
+    if (FPacket.size < 0) OR (FPacket.size > MEDIA_MAX_PACKET_BYTES) then
+      raise EFFmpegMediaError.Create(mecInputOutput, 'Read packet', 'Packet exceeds 64 MiB');
+    APacket:=WrapPacket(FPacket, GetFormat(FPacket.stream_index), FPacket.stream_index);
+  finally
+    av_packet_unref(FPacket);
+  end;
+end;
+
+procedure TPacketReaderSession.Append(const APacket: IMediaPacket);
+begin
+  SetLength(FQueue, Length(FQueue) + 1);
+  FQueue[High(FQueue)]:=APacket;
+end;
+
+// Matroska stores no decode times, and FFmpeg cannot derive those of the first
+// reordered pictures. Looks ahead to the first known one and counts back.
+procedure TPacketReaderSession.RestoreDecodeTimes;
+const
+  MAX_LOOKAHEAD = 512;
+var
+  Head, Native: PAVPacket;
+  Packet: IMediaPacket;
+  Stream: PAVStream;
+  Indexes: Array of Integer;
+  Times: Array of Int64;
+  Step, Next, Swap: Int64;
+  I, J: Integer;
+  Ended: Boolean;
+begin
+  Head:=(FQueue[0] AS IMediaNativePacket).BorrowPacket;
+  if (Head.dts <> AV_NOPTS_VALUE) OR (Head.pts = AV_NOPTS_VALUE) then
+    Exit;
+  Stream:=PPtrIdx(FInput.FormatContext.streams, Head.stream_index);
+  if (Stream.codecpar.codec_type <> AVMEDIA_TYPE_VIDEO) OR (Stream.codecpar.video_delay = 0) then
+  begin
+    Head.dts:=Head.pts;
+    Exit;
+  end;
+  Next:=AV_NOPTS_VALUE;
+  I:=0;
+  Ended:=False;
+  while NOT Ended AND (Next = AV_NOPTS_VALUE) do
+  begin
+    if I = Length(FQueue) then
+    begin
+      Ended:=(I >= MAX_LOOKAHEAD) OR (Read(Packet) <> mrsSample);
+      if Ended then
+        Break;
+      Append(Packet);
+    end;
+    Native:=(FQueue[I] AS IMediaNativePacket).BorrowPacket;
+    if Native.stream_index = Head.stream_index then
+      if Native.dts <> AV_NOPTS_VALUE then
+        Next:=Native.dts
+      else
+      if Native.pts <> AV_NOPTS_VALUE then
+      begin
+        SetLength(Indexes, Length(Indexes) + 1);
+        Indexes[High(Indexes)]:=I;
+      end;
+    Inc(I);
+  end;
+  Step:=Head.duration;
+  if (Step <= 0) AND (Stream.avg_frame_rate.num > 0) AND (Stream.avg_frame_rate.den > 0) then
+    Step:=av_rescale_q(1, av_inv_q(Stream.avg_frame_rate), Stream.time_base);
+  if Step <= 0 then
+    Step:=1;
+  if Next <> AV_NOPTS_VALUE then
+  begin
+    for I:=High(Indexes) downto 0 do
+    begin
+      Native:=(FQueue[Indexes[I]] AS IMediaNativePacket).BorrowPacket;
+      Dec(Next, Step);
+      if Next > Native.pts then
+        Next:=Native.pts;
+      Native.dts:=Next;
+    end;
+    Exit;
+  end;
+  // No decode time at all: display order, shifted by the reorder depth.
+  SetLength(Times, Length(Indexes));
+  for I:=0 to High(Indexes) do
+    Times[I]:=(FQueue[Indexes[I]] AS IMediaNativePacket).BorrowPacket.pts;
+  for I:=1 to High(Times) do
+    for J:=I downto 1 do
+      if Times[J] < Times[J - 1] then
+      begin
+        Swap:=Times[J];
+        Times[J]:=Times[J - 1];
+        Times[J - 1]:=Swap;
+      end;
+  for I:=0 to High(Indexes) do
+    (FQueue[Indexes[I]] AS IMediaNativePacket).BorrowPacket.dts:=Times[I] - Int64(Stream.codecpar.video_delay) * Step;
+end;
+
+function TPacketReaderSession.ReadPacket(out APacket: IMediaPacket): TMediaReadStatus;
+var
+  Packet: IMediaPacket;
+  I: Integer;
+begin
+  APacket:=nil;
+  if NOT Assigned(FInput) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Read packet', 'Packet reader is closed');
+  if FStatus IN [mrsCancelled, mrsTimedOut] then
+    Exit(FStatus);
+  FOperation.RestartTimeout;
+  try
+    if Length(FQueue) = 0 then
+    begin
+      FStatus:=Read(Packet);
+      if FStatus = mrsSample then
+        Append(Packet);
+    end;
+    if Length(FQueue) > 0 then
+    begin
+      RestoreDecodeTimes;
+      APacket:=FQueue[0];
+      for I:=1 to High(FQueue) do
+        FQueue[I - 1]:=FQueue[I];
+      SetLength(FQueue, Length(FQueue) - 1);
+      FStatus:=mrsSample;
+    end;
+  except
+    on EMediaCancelled do
+      FStatus:=mrsCancelled;
+    on EMediaTimedOut do
+      FStatus:=mrsTimedOut;
+  end;
+  Result:=FStatus;
+end;
+
+// Timestamp seeks in formats without an index can miss the first packets.
+procedure TPacketReaderSession.SeekNative(APosition: Int64; AByteStart: Boolean);
+begin
+  if AByteStart then
+    CheckNative(avformat_seek_file(FInput.FormatContext, -1, 0, 0, 0, AVSEEK_FLAG_BYTE), 'Seek packets')
+  else
+    CheckNative(avformat_seek_file(FInput.FormatContext, -1, Low(Int64), APosition, APosition, 0), 'Seek packets');
+end;
+
+// Formats without an index, such as MPEG-TS, seek by time only and land between
+// keyframes. Reads ahead to find the last keyframe at or before the target. Until
+// the first codec header after such a seek, FFmpeg flags every picture as a
+// keyframe; in that leading run only the last one, followed by an ordinary
+// picture, is genuine.
+function TPacketReaderSession.FindKeyframe(AStreamIndex: Integer; APosition, ATarget: Int64; AIndexed, AFromStart: Boolean): Boolean;
+var
+  Packet: IMediaPacket;
+  Found, Time: Int64;
+  Pass: Integer;
+  Trusted: Boolean;
+begin
+  Result:=False;
+  Found:=Low(Int64);
+  Trusted:=AFromStart;
+  for Pass:=0 to 1 do
+  begin
+    SeekNative(APosition, AFromStart AND NOT AIndexed);
+    while Read(Packet) = mrsSample do
+      if (Packet.StreamIndex = AStreamIndex) AND Packet.PresentationTicks.Known then
+      begin
+        Time:=Packet.PresentationTime.Microseconds;
+        if Packet.Keyframe AND ((AIndexed AND (Time <= ATarget)) OR ((Pass = 1) AND (Time = Found))) then
+        begin
+          Append(Packet);
+          Exit(True);
+        end;
+        if NOT Packet.Keyframe then
+          Trusted:=True
+        else
+        if Time <= ATarget then
+          Found:=Time
+        else
+        if NOT Trusted then
+          Found:=Low(Int64);
+        if Packet.DecodeTicks.Known AND (Packet.DecodeTime.Microseconds > ATarget) then
+          Break;
+      end;
+    if NOT Trusted OR (Found = Low(Int64)) then
+      Exit;
+  end;
+end;
+
+procedure TPacketReaderSession.Seek(const APosition: TMediaTime);
+var
+  Target, Origin, Back: Int64;
+  Video: Integer;
+  Name: String;
+  Indexed: Boolean;
+begin
+  if NOT Assigned(FInput) OR (FStatus IN [mrsCancelled, mrsTimedOut]) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Seek packets', 'Packet reader is closed or interrupted');
+  if NOT FInfo.Seekable then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Seek packets', 'Input is not seekable');
+  if NOT APosition.Valid OR (APosition.Microseconds < 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Seek packets', 'A known nonnegative position is required');
+  Target:=APosition.Microseconds;
+  Origin:=0;
+  if FInfo.StartTime.Valid then
+    Origin:=FInfo.StartTime.Microseconds;
+  Inc(Target, Origin);
+  FOperation.RestartTimeout;
+  FQueue:=nil;
+  FStatus:=mrsSample;
+  Video:=TMediaProbe.SelectStream(FInfo, mkVideo);
+  if Video >= 0 then
+  begin
+    Name:=UTF8PtrToString(FInput.FormatContext.iformat.name);
+    Indexed:=(Pos('mov,', Name) = 1) OR (Pos('matroska', Name) = 1) OR (Name = 'avi') OR (Name = 'flv');
+    Back:=0;
+    if NOT Indexed then
+      Back:=1000000;
+    while Target - Back > Origin do
+    begin
+      if FindKeyframe(Video, Target - Back, Target, Indexed, False) then
+        Exit;
+      Back:=Back * 4 + 1000000;
+    end;
+    if FindKeyframe(Video, Origin, Target, Indexed, True) then
+      Exit;
+    // No picture that early, as when sound starts first: deliver everything.
+    SeekNative(Origin, NOT Indexed);
+    Exit;
+  end;
+  SeekNative(Target, False);
+end;
+
+function OpenPacketReader(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
+begin
+  Result:=TPacketReaderSession.Create(ASource, AUseURL, ASettings, AToken);
+end;
+
+end.

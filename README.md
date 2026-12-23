@@ -27,6 +27,8 @@ No VCL or FMX dependency is required.
 | **Extract and transform images** | Screenshots, BMP/PNG/JPEG, fit/fill/stretch, alpha compositing, pixel aspect and supported orientation transforms |
 | **Create media** | Raw audio/video encoding, still-image sequences, H.264 MP4, PCM WAV and Ogg/Opus |
 | **Remux and trim losslessly** | Change containers, cut ranges at keyframes, extract, drop or reorder tracks; keeps chapters, tags, cover art and attachments |
+| **Encode and multiplex yourself** | [Encoders](Source/TFFmpeg.Media.Encoder.pas) chosen by codec, encoded [packets](Source/TFFmpeg.Media.Packets.pas) from any source, and a [multiplexer](Source/TFFmpeg.Media.Multiplexer.pas) for files, streams and network output |
+| **Broadcast transport streams** | Several services with names, PIDs and languages; DVB or ATSC signalling, constant rate, PCR and table intervals |
 | **Convert files** | Opus, MP3 and FLAC audio; H.264, HEVC, AV1 and VP9 video presets with quality levels; exact ranges |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
@@ -223,6 +225,53 @@ Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
 `ConvertURL` for explicit HTTP/HTTPS input.
 
+### Encode and multiplex your own media
+
+Choose a codec, feed the encoder pictures or sound from any source and connect it
+to a multiplexer track:
+
+```pascal
+Video:=TMediaEncoder.CreateVideo(mvcH264, 1920, 1080, TMediaRate.Create(25, 1));
+Audio:=TMediaEncoder.CreateAudio(macAAC);
+Mux:=TMediaMultiplexer.CreateFile('movie.mp4', mcfMP4);
+Mux.AddTrack(Video);
+Mux.AddTrack(Audio);
+
+for I:=0 to PictureCount - 1 do
+begin
+  Video.SubmitVideo(Picture(I));     // IMediaVideoFrame, 40 ms each
+  Audio.SubmitAudio(Sound(I));       // IMediaAudioBuffer
+end;
+
+Video.Finish;
+Audio.Finish;
+Mux.Finish;                          // publishes the file
+```
+
+Submit tracks roughly in parallel. `TMediaMultiplexer.CreateStream` writes to
+application code and `CreateURL` to the network, unpaced. To copy existing media,
+add a track with a format from `TMediaPacketReader` and submit its packets. Without
+a sink, an encoder keeps its packets for `Receive`.
+
+An MPEG-TS output can carry several services. Zero keeps the default of a value:
+
+```pascal
+Broadcast:=TMediaBroadcastSettings.DVB(77, 1234, 'My Network');
+Broadcast.MuxRate:=8000000;                 // constant, filled with null packets
+Broadcast.SendAheadMilliseconds:=700;       // receiver buffering
+Broadcast.FirstPMTPID:=512;
+Settings:=TMediaMultiplexerSettings.Create(mcfMPEGTS);
+Settings.Broadcast:=Broadcast;
+Mux:=TMediaMultiplexer.CreateFile('services.ts', Settings);
+
+Service:=Mux.AddProgram(101, 'First Channel', 'My Provider');
+Service.AddTrack(Video, 256);
+Service.AddTrack(Audio, 257, 'eng');
+```
+
+FFmpeg writes the tables. It assigns PMT PIDs in program order, uses one service type
+for all services, and offers no EIT or custom descriptors.
+
 ### Read streams and select frames
 
 Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.
@@ -281,6 +330,7 @@ Every high-level example is a complete console program using public units.
 | [WriteSamples](Examples/WriteSamples.dpr) | Generate and write raw PCM audio |
 | [ImagesToMP4](Examples/ImagesToMP4.dpr) | Turn still images into H.264 video with rational timing |
 | [RemuxMedia](Examples/RemuxMedia.dpr) | Remux, trim or extract audio without re-encoding, printing events |
+| [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |
 | [ConvertVideo](Examples/ConvertVideo.dpr) | Convert AV tracks with preserved timing or explicit CFR |
 | [ListDevices](Examples/ListDevices.dpr) | Enumerate cameras, microphones and their modes |

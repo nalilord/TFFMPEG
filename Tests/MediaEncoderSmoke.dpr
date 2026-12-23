@@ -1,0 +1,393 @@
+program MediaEncoderSmoke;
+
+{$APPTYPE CONSOLE}
+
+uses
+{$IFDEF FPC}
+  SysUtils,
+  Classes,
+{$ELSE}
+  System.SysUtils,
+  System.Classes,
+{$ENDIF}
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Capabilities,
+  TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Writer,
+  TFFmpeg.Media.Packets,
+  TFFmpeg.Media.Encoder,
+  MediaTestSupport;
+
+type
+  TCollector = class(TInterfacedObject, IMediaPacketSink)
+  private
+    FCount: Integer;
+    FEnded: Boolean;
+  public
+    procedure SubmitPacket(const APacket: IMediaPacket);
+    procedure EndPackets;
+    property Ended: Boolean read FEnded;
+    property Count: Integer read FCount;
+  end;
+
+procedure TCollector.SubmitPacket(const APacket: IMediaPacket);
+begin
+  Inc(FCount);
+end;
+
+procedure TCollector.EndPackets;
+begin
+  FEnded:=True;
+end;
+
+procedure Check(ACondition: Boolean; const AMessage: String);
+begin
+  if NOT ACondition then
+    raise Exception.Create(AMessage);
+end;
+
+function Fixture(const AName: String): String;
+begin
+  Result:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + AName);
+end;
+
+function Picture(AWidth, AHeight, AIndex: Integer): IMediaVideoFrame;
+var
+  Bytes: TBytes;
+  I: Integer;
+begin
+  SetLength(Bytes, AWidth * AHeight * 4);
+  for I:=0 to AWidth * AHeight - 1 do
+  begin
+    Bytes[I * 4]:=(AIndex * 8) AND $FF;
+    Bytes[I * 4 + 1]:=(255 - AIndex * 8) AND $FF;
+    Bytes[I * 4 + 2]:=128;
+    Bytes[I * 4 + 3]:=255;
+  end;
+  Result:=TMediaFrames.CopyVideo(Bytes, AWidth, AHeight, AWidth * 4, mpfBGRA32, TMediaTime.Unknown);
+end;
+
+function Tone(ASamples, ARate, AChannels: Integer): IMediaAudioBuffer;
+var
+  Bytes: TBytes;
+  Value: SmallInt;
+  I, J: Integer;
+  Layout: TMediaChannelLayout;
+begin
+  SetLength(Bytes, ASamples * AChannels * 2);
+  for I:=0 to ASamples - 1 do
+  begin
+    Value:=Round(8000 * Sin(I * 2 * Pi * 440 / ARate));
+    for J:=0 to AChannels - 1 do
+      Move(Value, Bytes[(I * AChannels + J) * 2], 2);
+  end;
+  Layout:=TMediaChannelLayout.Stereo;
+  if AChannels = 1 then
+    Layout:=TMediaChannelLayout.Mono;
+  Result:=TMediaFrames.CopyAudio(Bytes, ASamples, ARate, msfS16, Layout, TMediaTime.Unknown);
+end;
+
+// Every picture yields one packet with its own time; decode times advance.
+function EncodePictures(const AEncoder: IMediaEncoder; AWidth, AHeight, ACount: Integer; AStream: TStream): Integer;
+var
+  Packet: IMediaPacket;
+  Seen: Array of Boolean;
+  Bytes: TBytes;
+  I: Integer;
+  LastDecode: Int64;
+
+  procedure Collect;
+  begin
+    while AEncoder.Receive(Packet) do
+    begin
+      if Packet.Size = 0 then
+        Continue;
+      Check(Packet.PresentationTicks.Known AND Packet.DecodeTicks.Known, AEncoder.EncoderName + ': packet times');
+      if Result = 0 then
+        Check(Packet.Keyframe, AEncoder.EncoderName + ': first packet is a keyframe')
+      else
+        Check(Packet.DecodeTicks.Value > LastDecode, AEncoder.EncoderName + ': decode order');
+      LastDecode:=Packet.DecodeTicks.Value;
+      I:=Integer(Packet.PresentationTicks.Value);
+      Check((I >= 0) AND (I < ACount), AEncoder.EncoderName + ': presentation time ' + IntToStr(I));
+      Check(NOT Seen[I], AEncoder.EncoderName + ': duplicate time ' + IntToStr(I));
+      Seen[I]:=True;
+      Bytes:=Packet.CopyBytes;
+      if Assigned(AStream) then
+        AStream.WriteBuffer(Bytes[0], Length(Bytes));
+      Inc(Result);
+    end;
+  end;
+
+var
+  Index: Integer;
+begin
+  Result:=0;
+  LastDecode:=0;
+  SetLength(Seen, ACount);
+  for Index:=0 to ACount - 1 do
+  begin
+    AEncoder.SubmitVideo(Picture(AWidth, AHeight, Index));
+    Collect;
+  end;
+  AEncoder.Finish;
+  Collect;
+end;
+
+procedure TestVideoCodecs;
+const
+  NAMES: Array[TMediaVideoCodec] of String = ('h264', 'hevc', 'av1', 'vp9', 'vp8', 'mpeg2video', 'mpeg4');
+var
+  Codec: TMediaVideoCodec;
+  Settings: TMediaVideoEncoding;
+  Encoder: IMediaEncoder;
+  Count: Integer;
+begin
+  for Codec:=Low(TMediaVideoCodec) to High(TMediaVideoCodec) do
+  begin
+    Settings:=TMediaVideoEncoding.Create(Codec, 128, 96, TMediaRate.Create(25, 1));
+    if NOT TMediaCapabilities.HasEncoder(Settings.EncoderName) then
+    begin
+      WriteLn('SKIPPED: ', Settings.EncoderName, ' (not in this runtime)');
+      Continue;
+    end;
+    Encoder:=TMediaEncoder.CreateVideo(Codec, 128, 96, TMediaRate.Create(25, 1));
+    Check((Encoder.Format.CodecName = NAMES[Codec]) AND (Encoder.Format.Kind = mkVideo) AND (Encoder.Format.Width = 128) AND
+      (Encoder.Format.Height = 96) AND (Encoder.Format.FrameRate.Compare(TMediaRate.Create(25, 1)) = 0), NAMES[Codec] + ': track format');
+    Count:=EncodePictures(Encoder, 128, 96, 30, nil);
+    Check(Count = 30, NAMES[Codec] + ': packets ' + IntToStr(Count));
+  end;
+end;
+
+procedure TestAudioCodecs;
+const
+  NAMES: Array[TMediaAudioCodec] of String = ('aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le', 'ac3', 'eac3', 'mp2');
+var
+  Codec: TMediaAudioCodec;
+  Settings: TMediaAudioEncoding;
+  Encoder: IMediaEncoder;
+  Packet: IMediaPacket;
+  Ticks: Int64;
+  Channels, I: Integer;
+begin
+  for Codec:=Low(TMediaAudioCodec) to High(TMediaAudioCodec) do
+  begin
+    Settings:=TMediaAudioEncoding.Create(Codec);
+    if NOT TMediaCapabilities.HasEncoder(Settings.EncoderName) then
+    begin
+      WriteLn('SKIPPED: ', Settings.EncoderName, ' (not in this runtime)');
+      Continue;
+    end;
+    for Channels:=1 to 2 do
+    begin
+      Encoder:=TMediaEncoder.CreateAudio(Codec, 48000, Channels);
+      Check((Encoder.Format.CodecName = NAMES[Codec]) AND (Encoder.Format.SampleRate = 48000) AND (Encoder.Format.Channels = Channels),
+        NAMES[Codec] + ': track format');
+      // Input at another rate and channel count is converted.
+      for I:=1 to 10 do
+        Encoder.SubmitAudio(Tone(4410, 44100, 2));
+      Encoder.Finish;
+      Ticks:=0;
+      while Encoder.Receive(Packet) do
+        Inc(Ticks, Packet.DurationTicks);
+      // Codecs add priming or fill up their last block.
+      Check((Packet = nil) AND (Ticks >= 47900) AND (Ticks <= 48000 + 4096), NAMES[Codec] + ': encoded samples ' + IntToStr(Ticks));
+    end;
+  end;
+end;
+
+// Packets written one after another form a playable raw stream.
+procedure TestRawStream(ADirectory: TMediaTestDirectory);
+var
+  Settings: TMediaVideoEncoding;
+  Stream: TFileStream;
+  Reader: IMediaReader;
+  Sample: IMediaSample;
+  Count: Integer;
+begin
+  Settings:=TMediaVideoEncoding.Create(mvcMPEG2, 128, 96, TMediaRate.Create(25, 1));
+  if TMediaCapabilities.HasEncoder('libx264') then
+    Settings:=TMediaVideoEncoding.Create(mvcH264, 128, 96, TMediaRate.Create(25, 1));
+  Settings.KeyframeInterval:=10;
+  Settings.BFrames:=2;
+  Stream:=TFileStream.Create(ADirectory.FileName('raw.video'), fmCreate);
+  try
+    EncodePictures(TMediaEncoder.CreateVideo(Settings, mwtGenerate, mchInPackets), 128, 96, 30, Stream);
+  finally
+    Stream.Free;
+  end;
+  Reader:=TMediaReader.OpenFile(ADirectory.FileName('raw.video'), TMediaReaderSettings.Default);
+  Count:=0;
+  while Reader.ReadSample(Sample) = mrsSample do
+  begin
+    Check(Abs(Integer(Sample.CopyBytes[0]) - Count * 8) <= 8, 'Raw stream picture ' + IntToStr(Count));
+    Inc(Count);
+  end;
+  Reader.Close;
+  Check(Count = 30, 'Raw stream decodes completely: ' + IntToStr(Count));
+end;
+
+procedure TestStructure;
+var
+  Settings: TMediaVideoEncoding;
+  Options: TMediaOptions;
+  Encoder: IMediaEncoder;
+  Packet: IMediaPacket;
+  Reordered: Boolean;
+  BFrames, I, Index: Integer;
+  Last: Int64;
+begin
+  for BFrames:=0 to 1 do
+  begin
+    Settings:=TMediaVideoEncoding.Create(mvcMPEG2, 128, 96, TMediaRate.Create(25, 1));
+    Settings.KeyframeInterval:=5;
+    // Scene detection would add keyframes, because every pixel changes here.
+    SetLength(Options, 1);
+    Options[0]:=TMediaOption.Create(mosEncoder, 'sc_threshold', '1000000000');
+    Settings.Options:=Options;
+    Settings.BFrames:=MEDIA_NO_BFRAMES;
+    if BFrames = 1 then
+      Settings.BFrames:=2;
+    Encoder:=TMediaEncoder.CreateVideo(Settings);
+    for I:=0 to 19 do
+      Encoder.SubmitVideo(Picture(128, 96, I));
+    Encoder.Finish;
+    Reordered:=False;
+    Last:=0;
+    Index:=0;
+    while Encoder.Receive(Packet) do
+    begin
+      Reordered:=Reordered OR (Packet.PresentationTicks.Value < Last);
+      Last:=Packet.PresentationTicks.Value;
+      if BFrames = 0 then
+        Check(Packet.Keyframe = (Index MOD 5 = 0), 'Keyframe interval at ' + IntToStr(Index));
+      Inc(Index);
+    end;
+    Check(Reordered = (BFrames = 1), 'B-frame setting');
+  end;
+end;
+
+procedure TestReader(const ASource: String);
+var
+  Reader: IMediaPacketReader;
+  Packet: IMediaPacket;
+  Copy: IMediaPacket;
+  First, Second: TBytes;
+  Video, Audio, Keyframes, Step: Integer;
+  Origin: Double;
+  LastDecode: Int64;
+begin
+  LastDecode:=0;
+  Reader:=TMediaPacketReader.OpenFile(Fixture(ASource));
+  Video:=0;
+  Audio:=0;
+  Keyframes:=0;
+  while Reader.ReadPacket(Packet) = mrsSample do
+  begin
+    Check(Packet.Format = Reader.Formats[Packet.StreamIndex], 'Packets share their track format');
+    if Packet.Format.Kind = mkAudio then
+      Inc(Audio);
+    if Packet.Format.Kind = mkVideo then
+    begin
+      Check(Packet.DecodeTicks.Known AND ((Video = 0) OR (Packet.DecodeTicks.Value > LastDecode)) AND
+        (Packet.DecodeTicks.Value <= Packet.PresentationTicks.Value), ASource + ': decode time of picture ' + IntToStr(Video));
+      LastDecode:=Packet.DecodeTicks.Value;
+      Inc(Video);
+      Inc(Keyframes, Ord(Packet.Keyframe));
+      Copy:=TMediaPackets.Create(Packet.Format, Packet.CopyBytes, Packet.PresentationTicks, Packet.DecodeTicks, Packet.DurationTicks,
+        Packet.Keyframe);
+      First:=Packet.CopyBytes;
+      Second:=Copy.CopyBytes;
+      Check((Length(First) = Length(Second)) AND CompareMem(@First[0], @Second[0], Length(First)) AND
+        (Copy.PresentationTime.Compare(Packet.PresentationTime) = 0) AND (Copy.Keyframe = Packet.Keyframe), 'Custom packet copy');
+    end;
+  end;
+  Check((Video = 100) AND (Audio > 100) AND (Keyframes >= 2) AND (Keyframes < 100), ASource + ': packets');
+  // Keyframes are one second apart.
+  Origin:=Reader.Info.StartTime.Seconds;
+  for Step:=0 to 7 do
+  begin
+    Reader.Seek(TMediaTime.FromSeconds(Step * 0.5 + 0.2));
+    repeat
+      Check(Reader.ReadPacket(Packet) = mrsSample, ASource + ': packet after seek');
+    until Packet.Format.Kind = mkVideo;
+    Check(Packet.Keyframe AND (Abs(Packet.PresentationTime.Seconds - Origin - Step DIV 2) < 0.1), ASource + ': seek to keyframe ' +
+      IntToStr(Step) + ' landed at ' + IntToStr(Packet.PresentationTime.Microseconds));
+  end;
+  Reader.Close;
+end;
+
+procedure TestContract;
+var
+  Encoder: IMediaEncoder;
+  Collector: TCollector;
+  Sink: IMediaPacketSink;
+  Packet: IMediaPacket;
+  Format: IMediaTrackFormat;
+  Stage, Failures: Integer;
+begin
+  Collector:=TCollector.Create;
+  Sink:=Collector;
+  Encoder:=TMediaEncoder.CreateVideo(mvcMPEG2, 128, 96, TMediaRate.Create(25, 1));
+  Encoder.Sink:=Sink;
+  Encoder.SubmitVideo(Picture(128, 96, 0));
+  Encoder.SubmitVideo(Picture(128, 96, 1));
+  Failures:=0;
+  for Stage:=0 to 7 do
+    try
+      case Stage of
+        // A rejected picture leaves the encoder usable.
+        0: Encoder.SubmitVideo(Picture(64, 96, 2));
+        1: Encoder.SubmitAudio(Tone(10, 48000, 1));
+        2: Encoder.SubmitVideoAt(Picture(128, 96, 2), TMediaTime.FromSeconds(1), TMediaTime.FromSeconds(1));
+        3: Encoder.Sink:=nil;
+        4: TMediaEncoder.CreateVideo(TMediaVideoEncoding.Create(mvcVP8, 128, 96, TMediaRate.Create(25, 1), mebNVENC));
+        5: TMediaEncoder.CreateAudio(macAAC).Finish;
+        6: TMediaTrackFormats.Audio('h264', 48000, 2, TMediaRate.Create(1, 48000));
+        7: TMediaTrackFormats.Video('no_such_codec', 16, 16, TMediaRate.Unknown, TMediaRate.Create(1, 90000));
+      end;
+    except
+      on E: EFFmpegMediaError do
+        Inc(Failures);
+    end;
+  Check(Failures = 8, 'Invalid use is rejected: ' + IntToStr(Failures));
+  Encoder.SubmitVideo(Picture(128, 96, 2));
+  Encoder.Finish;
+  Check((Collector.Count = 3) AND Collector.Ended AND NOT Encoder.Receive(Packet), 'A sink receives every packet instead of the queue');
+  Format:=TMediaTrackFormats.Other('dvb_subtitle', TMediaRate.Create(1, 90000));
+  Check((Format.Kind = mkSubtitle) AND (Format.CodecName = 'dvb_subtitle'), 'Subtitle track format');
+end;
+
+procedure Run;
+var
+  Directory: TMediaTestDirectory;
+begin
+  Directory:=TMediaTestDirectory.Create;
+  try
+    TestVideoCodecs;
+    TestAudioCodecs;
+    TestRawStream(Directory);
+    TestStructure;
+    TestReader('remux.mp4');
+    TestReader('remux.mkv');
+    TestReader('remux-open.ts');
+    TestContract;
+  finally
+    Directory.Free;
+  end;
+  WriteLn('PASS: standalone encoders, packets, track formats and packet reader');
+end;
+
+begin
+  try
+    Run;
+  except
+    on E: Exception do
+    begin
+      WriteLn(E.ClassName, ': ', E.Message);
+      Halt(1);
+    end;
+  end;
+end.

@@ -1,0 +1,171 @@
+unit TFFmpeg.Media.Packets;
+
+interface
+
+uses
+{$IFDEF FPC}
+  SysUtils,
+{$ELSE}
+  System.SysUtils,
+{$ENDIF}
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Control,
+  TFFmpeg.Media.Reader;
+
+type
+  // Immutable description of one encoded track: everything a decoder or
+  // multiplexer must know besides the packets themselves.
+  IMediaTrackFormat = interface
+    ['{5B0C2A6E-7C1D-4C0B-9B0E-3F6B0E0C6A11}']
+    function GetKind: TMediaKind;
+    function GetCodecName: String;
+    function GetTimeBase: TMediaRate;
+    function GetWidth: Integer;
+    function GetHeight: Integer;
+    function GetFrameRate: TMediaRate;
+    function GetPixelAspect: TMediaRate;
+    function GetSampleRate: Integer;
+    function GetChannels: Integer;
+    function GetBitRate: Int64;
+    // Codec headers, such as H.264 parameter sets. May be empty.
+    function CopyExtraData: TBytes;
+    property Kind: TMediaKind read GetKind;
+    property CodecName: String read GetCodecName;
+    // Unit of all tick values in this track's packets, in seconds.
+    property TimeBase: TMediaRate read GetTimeBase;
+    property Width: Integer read GetWidth;
+    property Height: Integer read GetHeight;
+    property FrameRate: TMediaRate read GetFrameRate;
+    property PixelAspect: TMediaRate read GetPixelAspect;
+    property SampleRate: Integer read GetSampleRate;
+    property Channels: Integer read GetChannels;
+    property BitRate: Int64 read GetBitRate;
+  end;
+
+  // Immutable encoded data. Ticks are exact; the time functions round them to
+  // microseconds. Decode order differs from presentation order with B-frames.
+  IMediaPacket = interface
+    ['{E0C5C1B4-63B7-4E0A-8C3B-0A0F7B9C5D22}']
+    function GetFormat: IMediaTrackFormat;
+    function GetStreamIndex: Integer;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    function GetDecodeTicks: TMediaOptionalInt64;
+    function GetDurationTicks: Int64;
+    function GetKeyframe: Boolean;
+    function GetSize: Integer;
+    function PresentationTime: TMediaTime;
+    function DecodeTime: TMediaTime;
+    function Duration: TMediaTime;
+    function CopyBytes: TBytes;
+    property Format: IMediaTrackFormat read GetFormat;
+    // Source stream for packets from a reader, otherwise -1.
+    property StreamIndex: Integer read GetStreamIndex;
+    property PresentationTicks: TMediaOptionalInt64 read GetPresentationTicks;
+    property DecodeTicks: TMediaOptionalInt64 read GetDecodeTicks;
+    // Zero when unknown.
+    property DurationTicks: Int64 read GetDurationTicks;
+    property Keyframe: Boolean read GetKeyframe;
+    // An encoder may end with an empty packet that only updates codec headers.
+    property Size: Integer read GetSize;
+  end;
+
+  // Receives packets in decode order, for example from an encoder.
+  IMediaPacketSink = interface
+    ['{1D6F3E0A-2B0D-4B6C-A4B6-5C1B7E3D9F33}']
+    procedure SubmitPacket(const APacket: IMediaPacket);
+    // The encoder has finished and delivered everything.
+    procedure EndPackets;
+  end;
+
+  // Describes tracks encoded elsewhere. Codec names are FFmpeg codec names,
+  // such as h264, hevc, aac or dvb_subtitle, not encoder names.
+  TMediaTrackFormats = class sealed
+  public
+    class function Video(const ACodecName: String; AWidth, AHeight: Integer; const AFrameRate, ATimeBase: TMediaRate;
+      const AExtraData: TBytes = nil): IMediaTrackFormat; static;
+    class function Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
+      const AExtraData: TBytes = nil): IMediaTrackFormat; static;
+    // Subtitles and data.
+    class function Other(const ACodecName: String; const ATimeBase: TMediaRate;
+      const AExtraData: TBytes = nil): IMediaTrackFormat; static;
+  end;
+
+  TMediaPackets = class sealed
+  public
+    // Copies the bytes. Times are ticks of the format's time base.
+    class function Create(const AFormat: IMediaTrackFormat; const ABytes: TBytes; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+      ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket; static;
+  end;
+
+  // Reads encoded packets of every stream in file order, without decoding.
+  // Thread-confined. Times are those of the source; decode times it does not
+  // store, as in Matroska, are derived.
+  IMediaPacketReader = interface
+    ['{8E5B7F1C-94A2-4B0F-8D7E-6A2C4F0E1B44}']
+    function GetInfo: TMediaInfo;
+    function GetFormat(AStreamIndex: Integer): IMediaTrackFormat;
+    function ReadPacket(out APacket: IMediaPacket): TMediaReadStatus;
+    // Continues at the last video keyframe at or before a time counted from the
+    // start, or at that time in sources without video.
+    procedure Seek(const APosition: TMediaTime);
+    procedure Close;
+    property Info: TMediaInfo read GetInfo;
+    property Formats[AStreamIndex: Integer]: IMediaTrackFormat read GetFormat;
+  end;
+
+  TMediaPacketReader = class sealed
+  public
+    class function OpenFile(const AFilename: String; const AToken: IMediaCancellationToken = nil): IMediaPacketReader; overload; static;
+    class function OpenFile(const AFilename: String; const ASettings: TMediaInputSettings;
+      const AToken: IMediaCancellationToken = nil): IMediaPacketReader; overload; static;
+    class function OpenURL(const AURL: String; const ASettings: TMediaInputSettings;
+      const AToken: IMediaCancellationToken = nil): IMediaPacketReader; static;
+  end;
+
+implementation
+
+uses
+  TFFmpeg.Media.Internal.Packets;
+
+class function TMediaTrackFormats.Video(const ACodecName: String; AWidth, AHeight: Integer; const AFrameRate, ATimeBase: TMediaRate;
+  const AExtraData: TBytes): IMediaTrackFormat;
+begin
+  Result:=CreateTrackFormat(mkVideo, ACodecName, AWidth, AHeight, 0, 0, AFrameRate, ATimeBase, AExtraData);
+end;
+
+class function TMediaTrackFormats.Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
+  const AExtraData: TBytes): IMediaTrackFormat;
+begin
+  Result:=CreateTrackFormat(mkAudio, ACodecName, 0, 0, ASampleRate, AChannels, TMediaRate.Unknown, ATimeBase, AExtraData);
+end;
+
+class function TMediaTrackFormats.Other(const ACodecName: String; const ATimeBase: TMediaRate;
+  const AExtraData: TBytes): IMediaTrackFormat;
+begin
+  Result:=CreateTrackFormat(mkUnknown, ACodecName, 0, 0, 0, 0, TMediaRate.Unknown, ATimeBase, AExtraData);
+end;
+
+class function TMediaPackets.Create(const AFormat: IMediaTrackFormat; const ABytes: TBytes;
+  const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+begin
+  Result:=CreatePacketCopy(AFormat, ABytes, APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe);
+end;
+
+class function TMediaPacketReader.OpenFile(const AFilename: String; const AToken: IMediaCancellationToken): IMediaPacketReader;
+begin
+  Result:=OpenFile(AFilename, TMediaInputSettings.Default, AToken);
+end;
+
+class function TMediaPacketReader.OpenFile(const AFilename: String; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
+begin
+  Result:=OpenPacketReader(AFilename, False, ASettings, AToken);
+end;
+
+class function TMediaPacketReader.OpenURL(const AURL: String; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
+begin
+  Result:=OpenPacketReader(AURL, True, ASettings, AToken);
+end;
+
+end.

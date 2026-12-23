@@ -5,15 +5,19 @@ interface
 uses
 {$IFDEF FPC}
   SysUtils,
+  Classes,
 {$ELSE}
   System.SysUtils,
+  System.Classes,
 {$ENDIF}
   libavcodec,
+  libavcodec_codec_par,
   libavcodec_packet,
   libavformat,
   libavformat_avio,
   libavutil_dict,
-  libavutil_rational;
+  libavutil_rational,
+  TFFmpeg.Media.Streams;
 
 type
   // Thread-confined file muxer. Owns format/IO and a reusable packet reference.
@@ -28,14 +32,28 @@ type
     FHeaderWritten: Boolean;
     FFinished: Boolean;
     FFailed: Boolean;
+    FStream: IMediaOutputStream;
+    FNetwork: Boolean;
+    FCustomIO: PAVIOContext;
+    FStreamError: String;
     function GetRequiresGlobalHeader: Boolean;
+    procedure KeepTag(AStream: PAVStream; ASource: PAVCodecParameters);
+    function AllocateNamed(const AMuxerName, AURL: String): Integer;
+    function OpenIO(const AInterrupt: TAVIOInterruptCB): Integer;
+    function CloseIO: Integer;
   public
     destructor Destroy; override;
     function Allocate(const AMuxerName, AFilename: String): Integer;
+    // Writes to application code instead of a file. Retained until Close.
+    function AllocateStream(const AMuxerName: String; const AStream: IMediaOutputStream): Integer;
+    // Permits network protocols; the caller validates the address.
+    function AllocateURL(const AMuxerName, AURL: String): Integer;
     function AddStream(ACodecContext: PAVCodecContext; out AStreamIndex: Integer): Integer;
     // Copies codec parameters without an encoder. WritePacket then expects
     // timestamps in ATimeBase, usually ASource.time_base. Borrows the source.
     function AddCopyStream(ASource: PAVStream; const ATimeBase: TAVRational; out AStreamIndex: Integer): Integer;
+    // Copies the parameters; the codec tag is kept only where the container knows it.
+    function AddTrack(AParameters: PAVCodecParameters; const ATimeBase, AFrameRate: TAVRational; out AStreamIndex: Integer): Integer;
     // AOptions remains caller-owned; native code consumes recognized entries.
     // Interrupt state is borrowed until Close or successful Finish closes IO.
     function WriteHeader(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
@@ -49,13 +67,15 @@ type
     property HeaderWritten: Boolean read FHeaderWritten;
     property Finished: Boolean read FFinished;
     property Failed: Boolean read FFailed;
+    // Text of an exception raised by the application's output stream.
+    property StreamError: String read FStreamError;
   end;
 
 implementation
 
 uses
-  libavcodec_codec_par,
   libavutil_error,
+  libavutil_mem,
   TFFmpeg.Utils;
 
 destructor TFFmpegOutput.Destroy;
@@ -68,11 +88,14 @@ procedure TFFmpegOutput.Close;
 begin
   if Assigned(FFormatContext) then
   begin
-    avio_closep(@FFormatContext.pb);
+    CloseIO;
     avformat_free_context(FFormatContext);
     FFormatContext:=nil;
   end;
   av_packet_free(@FPacket);
+  FStream:=nil;
+  FNetwork:=False;
+  FStreamError:='';
   FEncoderTimeBases:=nil;
   FFilename:='';
   FHeaderWritten:=False;
@@ -87,16 +110,81 @@ begin
     Result:=(FFormatContext.oformat.flags AND AVFMT_GLOBALHEADER) <> 0;
 end;
 
+function WriteStreamIO(AOpaque: Pointer; const ABuffer: PByte; ASize: Integer): Integer; cdecl;
+var
+  Output: TFFmpegOutput;
+begin
+  Result:=AVERROR_EIO;
+  // Application code must not raise through native frames.
+  try
+    Output:=TFFmpegOutput(AOpaque);
+    if (ASize > 0) AND Assigned(ABuffer) then
+      Output.FStream.Write(ABuffer^, ASize);
+    Result:=ASize;
+  except
+    on E: Exception do
+      TFFmpegOutput(AOpaque).FStreamError:=E.Message;
+  end;
+end;
+
+function SeekStreamIO(AOpaque: Pointer; AOffset: Int64; AWhence: Integer): Int64; cdecl;
+var
+  Output: TFFmpegOutput;
+begin
+  Result:=AVERROR_EINVAL;
+  try
+    Output:=TFFmpegOutput(AOpaque);
+    case AWhence AND NOT AVSEEK_FORCE of
+      AVSEEK_SIZE: Result:=Output.FStream.Size;
+      0: Result:=Output.FStream.Seek(AOffset, soBeginning);
+      1: Result:=Output.FStream.Seek(AOffset, soCurrent);
+      2: Result:=Output.FStream.Seek(AOffset, soEnd);
+    end;
+  except
+    on E: Exception do
+      TFFmpegOutput(AOpaque).FStreamError:=E.Message;
+  end;
+end;
+
 function TFFmpegOutput.Allocate(const AMuxerName, AFilename: String): Integer;
+begin
+  Close;
+  Result:=AVERROR_EINVAL;
+  if (AFilename = '') OR (Pos(#0, AFilename) > 0) then
+    Exit;
+  Result:=AllocateNamed(AMuxerName, ExpandFileName(AFilename));
+end;
+
+function TFFmpegOutput.AllocateStream(const AMuxerName: String; const AStream: IMediaOutputStream): Integer;
+begin
+  Close;
+  Result:=AVERROR_EINVAL;
+  if NOT Assigned(AStream) then
+    Exit;
+  Result:=AllocateNamed(AMuxerName, 'stream');
+  if Result >= 0 then
+    FStream:=AStream;
+end;
+
+function TFFmpegOutput.AllocateURL(const AMuxerName, AURL: String): Integer;
+begin
+  Close;
+  Result:=AVERROR_EINVAL;
+  if (AURL = '') OR (Pos(#0, AURL) > 0) then
+    Exit;
+  Result:=AllocateNamed(AMuxerName, AURL);
+  FNetwork:=Result >= 0;
+end;
+
+function TFFmpegOutput.AllocateNamed(const AMuxerName, AURL: String): Integer;
 var
   Name: UTF8String;
 begin
   Result:=AVERROR_EINVAL;
-  Close;
-  if (AMuxerName = '') OR (AFilename = '') OR (Pos(#0, AMuxerName) > 0) OR (Pos(#0, AFilename) > 0) then
+  if (AMuxerName = '') OR (Pos(#0, AMuxerName) > 0) then
     Exit;
   Name:=StringToUTF8String(AMuxerName);
-  FFilename:=StringToUTF8String(ExpandFileName(AFilename));
+  FFilename:=StringToUTF8String(AURL);
   Result:=avformat_alloc_output_context2(@FFormatContext, nil, PAnsiChar(Name), PAnsiChar(FFilename));
   if (Result >= 0) AND NOT Assigned(FFormatContext) then
     Result:=AVERROR_ENOMEM;
@@ -144,10 +232,53 @@ begin
   Result:=0;
 end;
 
+procedure TFFmpegOutput.KeepTag(AStream: PAVStream; ASource: PAVCodecParameters);
+var
+  Tag, OtherTag: Cardinal;
+begin
+  // Keep the sample-entry tag only where the target container knows it. This
+  // distinguishes hvc1 from hev1 in MP4; foreign tags would be rejected.
+  Tag:=ASource.codec_tag.tag;
+  AStream.codecpar.codec_tag.tag:=0;
+  OtherTag:=0;
+  if NOT Assigned(FFormatContext.oformat.codec_tag) OR
+    (av_codec_get_id(FFormatContext.oformat.codec_tag, Tag) = ASource.codec_id) OR
+    (av_codec_get_tag2(FFormatContext.oformat.codec_tag, ASource.codec_id, @OtherTag) = 0) then
+    AStream.codecpar.codec_tag.tag:=Tag;
+end;
+
+function TFFmpegOutput.AddTrack(AParameters: PAVCodecParameters; const ATimeBase, AFrameRate: TAVRational;
+  out AStreamIndex: Integer): Integer;
+var
+  Stream: PAVStream;
+begin
+  Result:=AVERROR_EINVAL;
+  AStreamIndex:=-1;
+  if NOT Assigned(FFormatContext) OR NOT Assigned(AParameters) OR FHeaderWritten OR FFinished OR FFailed OR
+    (ATimeBase.num <= 0) OR (ATimeBase.den <= 0) OR (FFormatContext.nb_streams >= 256) then
+    Exit;
+  Stream:=avformat_new_stream(FFormatContext, nil);
+  if NOT Assigned(Stream) then
+    Exit(AVERROR_ENOMEM);
+  Result:=avcodec_parameters_copy(Stream.codecpar, AParameters);
+  if Result < 0 then
+  begin
+    FFailed:=True;
+    Exit;
+  end;
+  KeepTag(Stream, AParameters);
+  Stream.time_base:=ATimeBase;
+  Stream.avg_frame_rate:=AFrameRate;
+  Stream.sample_aspect_ratio:=AParameters.sample_aspect_ratio;
+  SetLength(FEncoderTimeBases, FFormatContext.nb_streams);
+  FEncoderTimeBases[Stream.index]:=ATimeBase;
+  AStreamIndex:=Stream.index;
+  Result:=0;
+end;
+
 function TFFmpegOutput.AddCopyStream(ASource: PAVStream; const ATimeBase: TAVRational; out AStreamIndex: Integer): Integer;
 var
   Stream: PAVStream;
-  Tag, OtherTag: Cardinal;
 begin
   Result:=AVERROR_EINVAL;
   AStreamIndex:=-1;
@@ -163,15 +294,7 @@ begin
     FFailed:=True;
     Exit;
   end;
-  // Keep the sample-entry tag only where the target container knows it. This
-  // distinguishes hvc1 from hev1 in MP4; foreign tags would be rejected.
-  Tag:=ASource.codecpar.codec_tag.tag;
-  Stream.codecpar.codec_tag.tag:=0;
-  OtherTag:=0;
-  if NOT Assigned(FFormatContext.oformat.codec_tag) OR
-    (av_codec_get_id(FFormatContext.oformat.codec_tag, Tag) = ASource.codecpar.codec_id) OR
-    (av_codec_get_tag2(FFormatContext.oformat.codec_tag, ASource.codecpar.codec_id, @OtherTag) = 0) then
-    Stream.codecpar.codec_tag.tag:=Tag;
+  KeepTag(Stream, ASource.codecpar);
   Stream.time_base:=ATimeBase;
   Stream.avg_frame_rate:=ASource.avg_frame_rate;
   Stream.r_frame_rate:=ASource.r_frame_rate;
@@ -183,28 +306,73 @@ begin
   Result:=0;
 end;
 
-function TFFmpegOutput.WriteHeader(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
+function TFFmpegOutput.OpenIO(const AInterrupt: TAVIOInterruptCB): Integer;
+const
+  BUFFER_BYTES = 65536;
 var
-  IOOptions: PAVDictionary;
+  Options: PAVDictionary;
+  Protocols: AnsiString;
+  Buffer: PByte;
+begin
+  FFormatContext.interrupt_callback:=AInterrupt;
+  if Assigned(FStream) then
+  begin
+    Buffer:=av_malloc(BUFFER_BYTES);
+    if NOT Assigned(Buffer) then
+      Exit(AVERROR_ENOMEM);
+    if FStream.Seekable then
+      FCustomIO:=avio_alloc_context(Buffer, BUFFER_BYTES, 1, Self, nil, WriteStreamIO, SeekStreamIO)
+    else
+      FCustomIO:=avio_alloc_context(Buffer, BUFFER_BYTES, 1, Self, nil, WriteStreamIO, nil);
+    if NOT Assigned(FCustomIO) then
+    begin
+      av_free(Buffer);
+      Exit(AVERROR_ENOMEM);
+    end;
+    FFormatContext.pb:=FCustomIO;
+    FFormatContext.flags:=FFormatContext.flags OR AVFMT_FLAG_CUSTOM_IO;
+    Exit(0);
+  end;
+  Options:=nil;
+  try
+    Protocols:='file';
+    if FNetwork then
+      Protocols:='udp,rtp,tcp,srt,rtmp,rtmps,http,https,tls,crypto';
+    Result:=av_dict_set(@Options, 'protocol_whitelist', PAnsiChar(Protocols), 0);
+    if Result >= 0 then
+      Result:=avio_open2(@FFormatContext.pb, PAnsiChar(FFilename), AVIO_FLAG_WRITE, @FFormatContext.interrupt_callback, @Options);
+  finally
+    av_dict_free(@Options);
+  end;
+end;
+
+function TFFmpegOutput.CloseIO: Integer;
+begin
+  Result:=0;
+  if Assigned(FCustomIO) then
+  begin
+    avio_flush(FCustomIO);
+    Result:=FCustomIO.error;
+    av_freep(@FCustomIO.buffer);
+    avio_context_free(@FCustomIO);
+    FFormatContext.pb:=nil;
+  end else
+  if Assigned(FFormatContext) AND Assigned(FFormatContext.pb) then
+    Result:=avio_closep(@FFormatContext.pb);
+end;
+
+function TFFmpegOutput.WriteHeader(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
 begin
   Result:=AVERROR_EINVAL;
   if NOT Assigned(FFormatContext) OR FHeaderWritten OR FFinished OR FFailed OR (FFormatContext.nb_streams = 0) then
     Exit;
-  FFormatContext.interrupt_callback:=AInterrupt;
-  IOOptions:=nil;
-  try
-    Result:=av_dict_set(@IOOptions, 'protocol_whitelist', 'file', 0);
-    if Result >= 0 then
-      Result:=avio_open2(@FFormatContext.pb, PAnsiChar(FFilename), AVIO_FLAG_WRITE, @FFormatContext.interrupt_callback, @IOOptions);
-    if Result >= 0 then
-      Result:=avformat_write_header(FFormatContext, @AOptions);
-    if (Result >= 0) AND Assigned(FFormatContext.pb) AND (FFormatContext.pb.error < 0) then
-      Result:=FFormatContext.pb.error;
-    FHeaderWritten:=Result >= 0;
-    FFailed:=Result < 0;
-  finally
-    av_dict_free(@IOOptions);
-  end;
+  Result:=OpenIO(AInterrupt);
+  if Result >= 0 then
+    Result:=avformat_write_header(FFormatContext, @AOptions);
+  if (Result >= 0) AND Assigned(FFormatContext.pb) AND (FFormatContext.pb.error < 0) then
+    Result:=FFormatContext.pb.error;
+  FHeaderWritten:=Result >= 0;
+  FFailed:=Result < 0;
 end;
 
 function TFFmpegOutput.WritePacket(APacket: PAVPacket; AStreamIndex: Integer): Integer;
@@ -252,7 +420,7 @@ begin
   IOCode:=0;
   if Assigned(FFormatContext.pb) then
     IOCode:=FFormatContext.pb.error;
-  CloseCode:=avio_closep(@FFormatContext.pb);
+  CloseCode:=CloseIO;
   if (Result >= 0) AND (IOCode < 0) then
     Result:=IOCode;
   if (Result >= 0) AND (CloseCode < 0) then

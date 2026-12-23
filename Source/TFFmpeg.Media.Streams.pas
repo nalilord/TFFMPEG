@@ -25,6 +25,24 @@ type
     property Size: Int64 read GetSize;
   end;
 
+  // Destination for multiplexed data. MP4 and most file formats return to earlier
+  // positions; MPEG-TS and other live formats do not need seeking.
+  IMediaOutputStream = interface
+    ['{F4D0B6A7-52C9-4E3B-8B0F-7A1C6D9E2F88}']
+    procedure Write(const ABuffer; ACount: Integer);
+    function Seek(AOffset: Int64; AOrigin: TSeekOrigin): Int64;
+    function GetSize: Int64;
+    function GetSeekable: Boolean;
+    property Size: Int64 read GetSize;
+    property Seekable: Boolean read GetSeekable;
+  end;
+
+  TMediaOutputStreams = class sealed
+  public
+    // The caller keeps ownership and must keep the stream alive until output ends.
+    class function Borrow(AStream: TStream; ASeekable: Boolean = True): IMediaOutputStream; static;
+  end;
+
   TMediaInputStreams = class sealed
   public
     // Transfers stream ownership to the returned interface. No bytes are copied.
@@ -48,6 +66,18 @@ type
     function GetSize: Int64;
   end;
 
+  TBorrowedOutputStream = class(TInterfacedObject, IMediaOutputStream)
+  private
+    FStream: TStream;
+    FSeekable: Boolean;
+  public
+    constructor Create(AStream: TStream; ASeekable: Boolean);
+    procedure Write(const ABuffer; ACount: Integer);
+    function Seek(AOffset: Int64; AOrigin: TSeekOrigin): Int64;
+    function GetSize: Int64;
+    function GetSeekable: Boolean;
+  end;
+
   TInputWindow = class(TInterfacedObject, IMediaInputStream)
   private
     FInput: IMediaInputStream;
@@ -60,6 +90,40 @@ type
     function Seek(AOffset: Int64; AOrigin: TSeekOrigin): Int64;
     function GetSize: Int64;
   end;
+
+constructor TBorrowedOutputStream.Create(AStream: TStream; ASeekable: Boolean);
+begin
+  inherited Create;
+  if NOT Assigned(AStream) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Output stream', 'A writable stream is required');
+  FStream:=AStream;
+  FSeekable:=ASeekable;
+end;
+
+procedure TBorrowedOutputStream.Write(const ABuffer; ACount: Integer);
+begin
+  FStream.WriteBuffer(ABuffer, ACount);
+end;
+
+function TBorrowedOutputStream.Seek(AOffset: Int64; AOrigin: TSeekOrigin): Int64;
+begin
+  Result:=FStream.Seek(AOffset, AOrigin);
+end;
+
+function TBorrowedOutputStream.GetSize: Int64;
+begin
+  Result:=FStream.Size;
+end;
+
+function TBorrowedOutputStream.GetSeekable: Boolean;
+begin
+  Result:=FSeekable;
+end;
+
+class function TMediaOutputStreams.Borrow(AStream: TStream; ASeekable: Boolean): IMediaOutputStream;
+begin
+  Result:=TBorrowedOutputStream.Create(AStream, ASeekable);
+end;
 
 constructor TInputWindow.Create(const AInput: IMediaInputStream; AOffset: Int64);
 begin
