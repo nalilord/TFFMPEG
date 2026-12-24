@@ -18,6 +18,8 @@ uses
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Devices,
   TFFmpeg.Media.Recording,
+  TFFmpeg.Media.Tracks,
+  TFFmpeg.Media.Subtitles,
   TFFmpeg.Media.Capabilities;
 
 var
@@ -36,6 +38,8 @@ begin
   Settings.Validate;
   WriterSettings:=TMediaWriterSettings.PCMWave(48000, 1);
   WriterSettings.Validate;
+  TMediaTrackSelection.Languages(['en', 'deu']).Validate;
+  TMediaSubtitleSaveSettings.Default.Validate;
   RecordingSettings:=TMediaRecordingSettings.H264MP4(16, 16, TMediaRate.Create(30, 1));
   CaptureSettings:=RecordingSettings.Capture;
   CaptureSettings.VideoDeviceID:='dshow:video:contract-only';

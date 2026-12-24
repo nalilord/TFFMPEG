@@ -270,6 +270,41 @@ encoder. `Custom` accepts any FFmpeg filter description; never build one from
 untrusted text. Filters depend on the FFmpeg build, so check
 `TMediaCapabilities.HasFilter`; text needs `drawtext`.
 
+### Keep several sound tracks and subtitles
+
+A conversion keeps one video and one sound track unless you select more:
+
+```pascal
+uses
+  TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Tracks,
+  TFFmpeg.Media.Subtitles;
+
+Settings:=TMediaAVConvertSettings.H264AACMP4;
+Settings.AudioTracks:=TMediaTrackSelection.Languages(['de', 'en']);  // or All, or Streams([2, 1])
+Settings.SubtitleTracks:=TMediaTrackSelection.All;
+Settings.SubtitleFiles:=[TMediaSubtitleFile.Create('film.fr.srt', 'fra', 'French')];
+Converted:=TMediaConvert.MediaFile('film.mkv', 'film.mp4', Settings);
+// Converted.Tracks tells what happened to each track.
+
+Settings.BurnIn:=TMediaBurnIn.Track;         // or FromFile('film.srt'): draws into the picture
+TMediaSubtitles.SaveFile('film.mkv', 'film.srt');
+```
+
+The main sound track is `AudioStreamIndex`, or else the default one of the
+selection; a `Streams` list starts with it. Further sound tracks are copied if the
+container takes them and range, speed and filters leave them unchanged. Otherwise,
+or with `CopyAudioTracks:=False`, `Output.Audio` converts them. Tracks keep their
+language, title and flags. FFmpeg does not read track titles back from MP4.
+
+Text subtitles become `mov_text` in MP4 and WebVTT in WebM, and follow the range and
+speed. Subtitles stored as pictures, from DVD, Blu-ray or DVB, can only be copied.
+`All` and `Languages` leave out what the container cannot hold, with a warning
+message; a stream listed by number fails instead. MP4 cannot overlap texts, so
+simultaneous ones are joined. Subtitle files may use an old code page: text that is
+not valid UTF-8 is read as Windows-1252, or as `CodePage` says. Burning in needs
+FFmpeg's `subtitles` filter.
+
 ### Join files, edit chapters and draw previews
 
 ```pascal
@@ -423,6 +458,7 @@ Every high-level example is a complete console program using public units.
 | [RemuxMedia](Examples/RemuxMedia.dpr) | Remux, trim or extract audio without re-encoding, printing events |
 | [FilterVideo](Examples/FilterVideo.dpr) | Deinterlace, change speed, add text, a logo, fades and loudness |
 | [JoinFiles](Examples/JoinFiles.dpr) | Join files, copying if their formats match |
+| [ConvertTracks](Examples/ConvertTracks.dpr) | Keep all sound and subtitle tracks, add or burn in a subtitle file |
 | [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |
 | [ConvertVideo](Examples/ConvertVideo.dpr) | Convert AV tracks with preserved timing or explicit CFR |

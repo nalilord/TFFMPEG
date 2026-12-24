@@ -3,9 +3,29 @@ unit TFFmpeg.Media.Internal.Writer;
 interface
 
 uses
+  libavcodec,
+  libavcodec_codec_par,
+  libavcodec_packet,
+  libavformat,
+  libavutil_rational,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Writer;
+
+type
+  // Further tracks of an open writer. Add them before it starts; it must have
+  // started before the first packet. All pointers are borrowed.
+  IMediaTrackOutput = interface
+    ['{5A0C7E61-6B0D-4E0E-9A55-7C1D3E2B8F04}']
+    function GetFormat: PAVOutputFormat;
+    function GetStream(AIndex: Integer): PAVStream;
+    // Index of the writer's own video or audio track, -1 without one.
+    function MainTrack(AKind: TMediaKind): Integer;
+    function AddTrack(AParameters: PAVCodecParameters; const ATimeBase: TAVRational): Integer;
+    function AddEncoder(AContext: PAVCodecContext): Integer;
+    // Timestamps in the time base given above.
+    procedure WriteTrack(APacket: PAVPacket; AIndex: Integer);
+  end;
 
 function OpenMediaOutput(const AFilename: String; const ASettings: TMediaWriterSettings;
   const AToken: IMediaCancellationToken): IMediaWriter;
@@ -19,15 +39,11 @@ uses
   System.SysUtils,
 {$ENDIF}
   FFTypes,
-  libavcodec,
   libavcodec_codec,
   libavcodec_codec_id,
-  libavcodec_packet,
-  libavformat,
   libavutil,
   libavutil_dict,
   libavutil_error,
-  libavutil_rational,
   TFFmpeg.Output,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
@@ -38,7 +54,7 @@ uses
   TFFmpeg.Media.Internal.Native;
 
 type
-  TMediaWriterSession = class(TInterfacedObject, IMediaWriter)
+  TMediaWriterSession = class(TInterfacedObject, IMediaWriter, IMediaTrackOutput)
   private
     FSettings: TMediaWriterSettings;
     FState: TMediaWriterState;
@@ -67,6 +83,12 @@ type
     function GetAudioEncoderName: String;
     function GetVideoCodecName: String;
     function GetAudioCodecName: String;
+    function GetFormat: PAVOutputFormat;
+    function GetStream(AIndex: Integer): PAVStream;
+    function MainTrack(AKind: TMediaKind): Integer;
+    function AddTrack(AParameters: PAVCodecParameters; const ATimeBase: TAVRational): Integer;
+    function AddEncoder(AContext: PAVCodecContext): Integer;
+    procedure WriteTrack(APacket: PAVPacket; AIndex: Integer);
     procedure Start;
     procedure SubmitVideo(const AFrame: IMediaVideoFrame);
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
@@ -338,6 +360,50 @@ end;
 function TMediaWriterSession.GetAudioCodecName: String;
 begin
   Result:=FCodecNames[1];
+end;
+
+function TMediaWriterSession.GetFormat: PAVOutputFormat;
+begin
+  RequireActive('Add track');
+  Result:=FOutput.FormatContext.oformat;
+end;
+
+function TMediaWriterSession.GetStream(AIndex: Integer): PAVStream;
+begin
+  RequireActive('Add track');
+  Result:=PPtrIdx(FOutput.FormatContext.streams, AIndex);
+end;
+
+function TMediaWriterSession.MainTrack(AKind: TMediaKind): Integer;
+begin
+  Result:=-1;
+  if (AKind = mkVideo) AND Assigned(FEncoders[0]) then
+    Result:=FStreamIndexes[0];
+  if (AKind = mkAudio) AND Assigned(FEncoders[1]) then
+    Result:=FStreamIndexes[1];
+end;
+
+function TMediaWriterSession.AddTrack(AParameters: PAVCodecParameters; const ATimeBase: TAVRational): Integer;
+var
+  NoRate: TAVRational;
+begin
+  RequireActive('Add track');
+  NoRate.num:=0;
+  NoRate.den:=1;
+  CheckNative(FOutput.AddTrack(AParameters, ATimeBase, NoRate, Result), mecUnsupported, 'Add track');
+end;
+
+function TMediaWriterSession.AddEncoder(AContext: PAVCodecContext): Integer;
+begin
+  RequireActive('Add track');
+  CheckNative(FOutput.AddStream(AContext, Result), mecUnsupported, 'Add track');
+end;
+
+procedure TMediaWriterSession.WriteTrack(APacket: PAVPacket; AIndex: Integer);
+begin
+  RequireActive('Write track');
+  FOperation.RestartTimeout;
+  CheckNative(FOutput.WritePacket(APacket, AIndex), mecInputOutput, 'Write packet');
 end;
 
 function OpenMediaOutput(const AFilename: String; const ASettings: TMediaWriterSettings;

@@ -8,6 +8,7 @@ uses
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Filters,
+  TFFmpeg.Media.Tracks,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Images;
 
@@ -68,6 +69,11 @@ type
     FVideoTiming: TMediaVideoTimingPolicy;
     FMetadataPolicy: TMediaMetadataPolicy;
     FCopyChapters: Boolean;
+    FAudioTracks: TMediaTrackSelection;
+    FCopyAudioTracks: Boolean;
+    FSubtitleTracks: TMediaTrackSelection;
+    FSubtitleFiles: TMediaSubtitleFiles;
+    FBurnIn: TMediaBurnIn;
     FProgressIntervalMilliseconds: Cardinal;
   public
     // Without arguments, the displayed size and frame rate follow the source and
@@ -108,6 +114,20 @@ type
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
     // Chapters in Output replace them; ranges and speed are taken into account.
     property CopyChapters: Boolean read FCopyChapters write FCopyChapters;
+    // Further sound tracks beside the main one, which AudioStreamIndex or else
+    // this selection chooses. They keep their language, title and flags. None
+    // keeps the main track only.
+    property AudioTracks: TMediaTrackSelection read FAudioTracks write FAudioTracks;
+    // Further sound tracks are copied if the container takes them and nothing
+    // else changes them; otherwise, or if False, Output.Audio converts them.
+    property CopyAudioTracks: Boolean read FCopyAudioTracks write FCopyAudioTracks;
+    // Text subtitles are converted to the format of the container and follow the
+    // range and speed. Subtitles stored as pictures can only be copied.
+    property SubtitleTracks: TMediaTrackSelection read FSubtitleTracks write FSubtitleTracks;
+    // Added as tracks. Their times count from the source's presentation start.
+    property SubtitleFiles: TMediaSubtitleFiles read FSubtitleFiles write FSubtitleFiles;
+    // Drawn after VideoFilters, before scaling.
+    property BurnIn: TMediaBurnIn read FBurnIn write FBurnIn;
     property ProgressIntervalMilliseconds: Cardinal read FProgressIntervalMilliseconds write FProgressIntervalMilliseconds;
   end;
 
@@ -122,6 +142,7 @@ type
     FVideoEncoderName: String;
     FDuplicatedFrames: Int64;
     FDroppedFrames: Int64;
+    FTracks: TMediaConvertedTracks;
   public
     property AudioSamples: Int64 read FAudioSamples;
     property AudioSampleRate: Integer read FAudioSampleRate;
@@ -132,6 +153,8 @@ type
     property VideoEncoderName: String read FVideoEncoderName;
     property DuplicatedFrames: Int64 read FDuplicatedFrames;
     property DroppedFrames: Int64 read FDroppedFrames;
+    // Every track of a video conversion, also those left out.
+    property Tracks: TMediaConvertedTracks read FTracks;
   end;
 
   TMediaConvert = class sealed
@@ -144,7 +167,8 @@ type
       AEvents: TMediaEvents = nil): TMediaConversionResult; static;
     // From the reader's current position. Input and Deinterlace were chosen when
     // the reader was opened and are ignored here. Open it with mpfNative to keep
-    // the source's pictures. The caller closes the reader.
+    // the source's pictures. The caller closes the reader. Tracks other than the
+    // reader's cannot be selected; subtitle files can be added.
     class function FromReader(const AReader: IMediaReader; const ADestination: String; const ASettings: TMediaAVConvertSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaConversionResult; static;
@@ -174,7 +198,8 @@ uses
   TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Ranges,
   TFFmpeg.Media.Internal.Images,
-  TFFmpeg.Media.Internal.Reader;
+  TFFmpeg.Media.Internal.Reader,
+  TFFmpeg.Media.Internal.Tracks;
 
 procedure ValidateRange(const AStart, ADuration: TMediaTime; const AOperation: String);
 begin
@@ -238,6 +263,7 @@ begin
   Result.FImage:=TMediaImageSettings.Default;
   Result.FProgressIntervalMilliseconds:=100;
   Result.FCopyChapters:=True;
+  Result.FCopyAudioTracks:=True;
 end;
 
 class function TMediaAVConvertSettings.H264AACMP4(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaAVConvertSettings;
@@ -318,6 +344,7 @@ procedure TMediaAVConvertSettings.Validate;
 var
   Output: TMediaWriterSettings;
   Video: TMediaVideoEncoding;
+  I: Integer;
 begin
   FInput.Validate;
   // Stand in for values that only the opened source can supply. The writer
@@ -335,6 +362,15 @@ begin
   ValidateRange(FStart, FDuration, 'AV conversion');
   ValidateSpeed(FSpeed, 'AV conversion');
   FImage.Validate;
+  FAudioTracks.Validate;
+  FSubtitleTracks.Validate;
+  FBurnIn.Validate;
+  for I:=0 to Length(FSubtitleFiles) - 1 do
+    FSubtitleFiles[I].Validate;
+  if (FAudioTracks.Choice <> mtcNone) AND (NOT FOutput.Audio.Enabled OR (FAudioStreamIndex = -2)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'AV conversion', 'Sound tracks require the audio output enabled');
+  if FBurnIn.Enabled AND (NOT FOutput.Video.Enabled OR (FVideoStreamIndex = -2)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'AV conversion', 'Burning in subtitles requires the video output enabled');
   if (FVideoStreamIndex < -2) OR (FAudioStreamIndex < -2) OR
     ((NOT FOutput.Video.Enabled OR (FVideoStreamIndex = -2)) AND (NOT FOutput.Audio.Enabled OR (FAudioStreamIndex = -2))) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'AV conversion', 'Select at least one enabled audio/video stream');
@@ -606,6 +642,8 @@ var
   SourceWidth, SourceHeight: Integer;
   TargetFormat: TAVPixelFormat;
   TargetColor: TMediaNativeColor;
+  Extras: TMediaExtraTracks;
+  VideoFilters: TMediaVideoFilters;
 
   procedure Report(AStage: TMediaProgressStage; AForce: Boolean);
   begin
@@ -755,6 +793,31 @@ var
     Pending:=nil;
   end;
 
+  function ExtraPlan: TMediaExtraPlan;
+  var
+    I: Integer;
+  begin
+    Result:=Default(TMediaExtraPlan);
+    if NOT Assigned(AReader) then
+      Result.Source:=ASource;
+    Result.UseURL:=AUseURL;
+    Result.Input:=ASettings.Input;
+    Result.AudioTracks:=ASettings.AudioTracks;
+    Result.CopyAudio:=ASettings.CopyAudioTracks;
+    Result.SubtitleTracks:=ASettings.SubtitleTracks;
+    Result.SubtitleFiles:=ASettings.SubtitleFiles;
+    Result.BurnIn:=ASettings.BurnIn;
+    Result.AudioFilters:=ASettings.AudioFilters;
+    Result.Start:=ASettings.Start;
+    Result.Duration:=ASettings.Duration;
+    Result.Speed:=EffectiveSpeed(ASettings.Speed);
+    Result.TimeoutMilliseconds:=ASettings.Input.TimeoutMilliseconds;
+    for I:=0 to Length(Result.SubtitleFiles) - 1 do
+      RequireDifferentFiles(Result.SubtitleFiles[I].Filename, ADestination);
+    if Result.BurnIn.SubtitleFile.Filename <> '' then
+      RequireDifferentFiles(Result.BurnIn.SubtitleFile.Filename, ADestination);
+  end;
+
 begin
   Result:=Default(TMediaConversionResult);
   ASettings.Validate;
@@ -780,14 +843,16 @@ begin
     ReaderSettings.Channels:=ASettings.Output.Audio.Channels;
   end else
     ReaderSettings.AudioStreamIndex:=-2;
-  if Assigned(AReader) then
-    Reader:=AReader
-  else
-  if AUseURL then
-    Reader:=TMediaReader.OpenURL(ASource, ReaderSettings, AToken)
-  else
-    Reader:=TMediaReader.OpenFile(ASource, ReaderSettings, AToken);
+  Extras:=TMediaExtraTracks.Create(ExtraPlan, AToken);
   try
+    ReaderSettings.AudioStreamIndex:=Extras.ChooseMainAudio(ReaderSettings.AudioStreamIndex);
+    if Assigned(AReader) then
+      Reader:=AReader
+    else
+    if AUseURL then
+      Reader:=TMediaReader.OpenURL(ASource, ReaderSettings, AToken)
+    else
+      Reader:=TMediaReader.OpenFile(ASource, ReaderSettings, AToken);
     SelectedVideo:=TMediaProbe.SelectStream(Reader.Info, mkVideo, ReaderSettings.VideoStreamIndex);
     SelectedAudio:=TMediaProbe.SelectStream(Reader.Info, mkAudio, ReaderSettings.AudioStreamIndex);
     if ((ReaderSettings.VideoStreamIndex = -1) AND (SelectedVideo < 0) AND HasRequestedKind(Reader.Info, mkVideo)) OR
@@ -804,10 +869,17 @@ begin
     RangeOrigin:=ASettings.Start;
     Limit:=ASettings.Duration;
     Source:=Reader;
-    if (Length(ASettings.VideoFilters) > 0) OR (Length(ASettings.AudioFilters) > 0) OR (EffectiveSpeed(ASettings.Speed) <> 1) then
+    VideoFilters:=ASettings.VideoFilters;
+    if ASettings.BurnIn.Enabled AND (SelectedVideo >= 0) then
+    begin
+      VideoFilters:=Copy(VideoFilters);
+      SetLength(VideoFilters, Length(VideoFilters) + 1);
+      VideoFilters[High(VideoFilters)]:=Extras.BurnFilter(Reader.PresentationOrigin);
+    end;
+    if (Length(VideoFilters) > 0) OR (Length(ASettings.AudioFilters) > 0) OR (EffectiveSpeed(ASettings.Speed) <> 1) then
     begin
       Stage:=Default(TMediaFilterStage);
-      Stage.Video:=ASettings.VideoFilters;
+      Stage.Video:=VideoFilters;
       Stage.Audio:=ASettings.AudioFilters;
       Stage.Speed:=EffectiveSpeed(ASettings.Speed);
       Stage.VideoIndex:=SelectedVideo;
@@ -865,6 +937,8 @@ begin
           ' at ' + IntToStr(VideoEncoding.Width) + 'x' + IntToStr(VideoEncoding.Height));
       if AudioEncoding.Enabled then
         PostMediaMessage(mmlInfo, 'Encoding audio stream ' + IntToStr(SelectedAudio) + ' with ' + Result.FAudioEncoderName);
+      Extras.Open(Writer, Reader.Info, SelectedVideo, SelectedAudio, Reader.PresentationOrigin, TotalDuration, ASettings.Output.Audio,
+        ASettings.MetadataPolicy = mmpCopyContainerText);
       Report(mpsProcessing, True);
       while NOT VideoDone OR NOT ((SelectedAudio < 0) OR Range.Done) do
       begin
@@ -920,6 +994,7 @@ begin
         end else
           raise EFFmpegMediaError.Create(mecUnsupported, 'AV conversion', 'Only selected audio/video samples are supported');
         Sample:=nil;
+        Extras.Advance(ProcessedTime);
       end;
       if Assigned(Pending) then
       begin
@@ -932,7 +1007,9 @@ begin
         ((VideoEncoding.Enabled AND (Result.FVideoFrames = 0)) OR (AudioEncoding.Enabled AND (Result.FAudioSamples = 0))) then
         raise EFFmpegMediaError.Create(mecPositionUnavailable, 'AV conversion', 'A selected stream has no media in the range; disable it or change the range');
       Report(mpsFinalizing, True);
+      Extras.Finish;
       Writer.Finish;
+      Result.FTracks:=Extras.Tracks;
       Result.FDuration:=ProcessedTime;
       Result.FElapsedMilliseconds:=MediaClock - Started;
       Report(mpsCompleted, True);
@@ -940,7 +1017,9 @@ begin
       Writer.Abort;
     end;
   finally
-    if NOT Assigned(AReader) then
+    // Its encoders and packets precede the writer that they refer to.
+    Extras.Free;
+    if NOT Assigned(AReader) AND Assigned(Reader) then
       Reader.Close;
   end;
 end;

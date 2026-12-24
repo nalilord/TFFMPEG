@@ -125,3 +125,13 @@ and microphone recordings are not fixtures.
 When adding a fixture, record its recipe, generator version, expected properties
 and hash here. For lossy encoders, record signal/timing tolerances separately from
 the encoded-byte hash; byte identity alone does not establish codec correctness.
+
+Run `python3 Tests/Fixtures/generate-tracks.py` for the track fixtures, pinned by
+`tracks-hashes.json`. All tones, texts and pictures are original synthetic content.
+
+- `film.mkv`: six seconds of black 320x240 H.264 at 25 fps. Sound: 440 Hz AAC (eng,
+  default), 880 Hz AC-3 (ger, comment), 1320 Hz PCM (fre) from 1 s to 5 s.
+  Subtitles: SRT (ger, default, forced), ASS with two overlapping lines (eng) and
+  Blu-ray pictures (eng) from 1 s to 2 s. The attached "font" is not a real one.
+- `film-late.mkv`: the video, the first two sound tracks and the SRT subtitles with
+  every timestamp ten seconds later.

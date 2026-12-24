@@ -16,6 +16,7 @@ uses
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Tracks,
   MediaTestSupport;
 
 type
@@ -218,6 +219,10 @@ begin
       Inc(Count, (Sample AS IMediaAudioBuffer).SampleCount);
     Reader.Close;
     Check(Count = 4800, 'URL converted output decoded sample count');
+    // Further tracks are read over a second connection.
+    Settings.AudioTracks:=TMediaTrackSelection.All;
+    Converted:=TMediaConvert.MediaURL(AHTTP + '/media', Directory.FileName('tracks.mka'), Settings);
+    Check((Converted.AudioSamples = 4800) AND (Length(Converted.Tracks) = 1), 'URL conversion with track selection');
     Filename:=Directory.FileName('stalled.mka');
     try
       TMediaConvert.MediaURL(AHTTP + '/stall', Filename, Settings);
