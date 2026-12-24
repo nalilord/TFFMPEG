@@ -334,13 +334,34 @@ begin
 end;
 ```
 
-Joining uses the default video and audio stream of every file. By default it
+Joining uses the default video and audio stream of every file, and further tracks if
+you select them. By default it
 copies when codec, size, pixel and sound format and encoder settings match, and
 otherwise converts everything to the format of the first file; `Joined.Reason`
 tells why. `Mode` forces either way. `TMediaJoin.Parts` joins ranges: an exact
 start needs conversion, while copying begins at the keyframe before it. Each file
 becomes a chapter; `Chapters` can keep the sources' own ones instead. A file without
 sound becomes a silent part.
+
+`Convert.AudioTracks` and `Convert.SubtitleTracks` select tracks as in a conversion,
+also when copying:
+
+```pascal
+Join:=TMediaJoinSettings.Default;
+Convert:=TMediaAVConvertSettings.H264AACMP4;
+Convert.AudioTracks:=TMediaTrackSelection.All;
+Convert.SubtitleTracks:=TMediaTrackSelection.Languages(['de', 'en']);
+Join.Convert:=Convert;
+Joined:=TMediaJoin.Files(['part1.mkv', 'part2.mkv'], 'all.mkv', Join);
+```
+
+Tracks with the same language and purpose, such as commentary or forced subtitles,
+continue each other, in whatever order the files have them. A `Streams` list means
+the same numbers in every file. Sound that a file lacks becomes silence, which needs
+conversion; missing subtitles stay empty. When copying, a sound track that is shorter
+than its file leaves a gap, which players skip but `TMediaReader` refuses to read
+across; `mjmConvert` fills it. `SubtitleFiles` and `BurnIn.FromFile` count from the
+beginning of the joined file. `Joined.Tracks` lists what was kept or left out.
 
 `TMediaInfo.Chapters` reads chapters. Conversions keep them, cut to the converted
 range and adjusted to its speed, unless `CopyChapters` is off or

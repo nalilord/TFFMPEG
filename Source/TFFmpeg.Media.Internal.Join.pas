@@ -17,6 +17,7 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  FFTypes,
   libavcodec_codec,
   libavcodec_codec_id,
   libavcodec_codec_par,
@@ -33,6 +34,7 @@ uses
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Remux,
+  TFFmpeg.Media.Tracks,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Convert,
   TFFmpeg.Media.Internal.Chapters,
@@ -42,29 +44,23 @@ uses
   TFFmpeg.Media.Internal.Ranges,
   TFFmpeg.Media.Internal.Reader,
   TFFmpeg.Media.Internal.Frames,
-  TFFmpeg.Media.Internal.Remux;
+  TFFmpeg.Media.Internal.JoinTracks,
+  TFFmpeg.Media.Internal.Remux,
+  TFFmpeg.Media.Internal.Subtitles,
+  TFFmpeg.Media.Internal.Tracks,
+  TFFmpeg.Media.Internal.Writer;
 
 const
   // As when copying: a little more sound than pictures does not delay the next part.
   TOLERANCE = 50000;
 
 type
-  TJoinSource = record
-    Part: TMediaJoinPart;
-    Info: TMediaInfo;
-    // -1 without such a stream.
-    Video: Integer;
-    Audio: Integer;
-    // Where the part really begins in its source.
-    Begins: TMediaTime;
-    // Expected length in the output.
-    Length: TMediaTime;
-  end;
-  TJoinSources = Array of TJoinSource;
-
-  // Delivers all parts as one source with stream 0 for video, 1 for audio.
-  TJoinedReader = class(TInterfacedObject, IMediaReader)
+  // Delivers all parts as one source with stream 0 for video, 1 for audio, and
+  // opens the further tracks beside it.
+  TJoinedReader = class(TInterfacedObject, IMediaReader, IMediaExtraSource)
   private
+    FSlots: TJoinSlots;
+    FClock: TJoinClock;
     FSources: TJoinSources;
     FSettings: TMediaReaderSettings;
     FToken: IMediaCancellationToken;
@@ -95,14 +91,25 @@ type
     procedure TakeAudio(const ABuffer: IMediaAudioBuffer);
     function AudioTime: Int64;
     procedure UpdateVideoInfo;
+    function ReadNext(out ASample: IMediaSample): TMediaReadStatus;
   public
-    constructor Create(const ASources: TJoinSources; const ASettings: TMediaReaderSettings; const ATotal: TMediaTime; ARate, AChannels: Integer;
+    // Borrows the slots.
+    constructor Create(const ASources: TJoinSources; ASlots: TJoinSlots; const ASettings: TMediaReaderSettings; const ATotal: TMediaTime; ARate, AChannels: Integer;
       const AToken: IMediaCancellationToken);
+    destructor Destroy; override;
     function GetInfo: TMediaInfo;
     function GetPresentationOrigin: TMediaTime;
     function ReadSample(out ASample: IMediaSample): TMediaReadStatus;
     procedure Seek(const APosition: TMediaTime);
     procedure Close;
+    function ExtraSoundCount: Integer;
+    function ExtraSubtitleCount: Integer;
+    function ExtraSound(AIndex: Integer): TMediaExtraInfo;
+    function ExtraSubtitle(AIndex: Integer): TMediaExtraInfo;
+    function OpenExtraSound(AIndex, ARate, AChannels: Integer): IMediaReader;
+    function OpenExtraSubtitle(AIndex: Integer; const AWriter: IMediaWriter; ASpeed: Double; AOperation: TMediaOperation;
+      out AOutput: Integer; out ACopied: Boolean): TMediaExtraFeed;
+    procedure AddExtraFonts(const AOutput: IMediaTrackOutput; AOperation: TMediaOperation);
     property Positions: TMediaTimes read FPositions;
   end;
 
@@ -124,7 +131,7 @@ begin
       Exit(Streams[I]);
 end;
 
-constructor TJoinedReader.Create(const ASources: TJoinSources; const ASettings: TMediaReaderSettings; const ATotal: TMediaTime;
+constructor TJoinedReader.Create(const ASources: TJoinSources; ASlots: TJoinSlots; const ASettings: TMediaReaderSettings; const ATotal: TMediaTime;
   ARate, AChannels: Integer; const AToken: IMediaCancellationToken);
 var
   Streams: TMediaStreams;
@@ -132,6 +139,8 @@ var
 begin
   inherited Create;
   FSources:=ASources;
+  FSlots:=ASlots;
+  FClock:=TJoinClock.Create(Length(ASources));
   FSettings:=ASettings;
   FSettings.SampleRate:=ARate;
   FSettings.Channels:=AChannels;
@@ -161,6 +170,7 @@ begin
         Streams[Count]:=FindStream(ASources[I].Info, ASources[I].Audio);
     Streams[Count].Index:=1;
     Streams[Count].SampleRate:=ARate;
+    Streams[Count].Language:=ASlots.OfKind(mkAudio, 0).Language;
     Inc(Count);
   end;
   for I:=0 to Count - 1 do
@@ -169,6 +179,110 @@ begin
     Streams[I].Duration:=ATotal;
   end;
   FInfo.Streams:=Streams;
+end;
+
+destructor TJoinedReader.Destroy;
+begin
+  FClock.Free;
+  inherited Destroy;
+end;
+
+// Sound beside the main track; none if the output has no sound at all.
+function TJoinedReader.ExtraSoundCount: Integer;
+begin
+  Result:=0;
+  if FHasAudio then
+    Result:=FSlots.CountOf(mkAudio) - 1;
+end;
+
+function TJoinedReader.ExtraSubtitleCount: Integer;
+begin
+  Result:=FSlots.CountOf(mkSubtitle);
+end;
+
+function SlotInfo(ASlot: TJoinSlot): TMediaExtraInfo;
+begin
+  Result:=Default(TMediaExtraInfo);
+  Result.Stream:=ASlot.Stream;
+  Result.Language:=ASlot.Language;
+  Result.Disposition:=ASlot.Disposition;
+end;
+
+function TJoinedReader.ExtraSound(AIndex: Integer): TMediaExtraInfo;
+begin
+  Result:=SlotInfo(FSlots.OfKind(mkAudio, AIndex + 1));
+end;
+
+function TJoinedReader.ExtraSubtitle(AIndex: Integer): TMediaExtraInfo;
+begin
+  Result:=SlotInfo(FSlots.OfKind(mkSubtitle, AIndex));
+end;
+
+function TJoinedReader.OpenExtraSound(AIndex, ARate, AChannels: Integer): IMediaReader;
+var
+  Settings: TMediaReaderSettings;
+begin
+  Settings:=FSettings;
+  Settings.SampleRate:=ARate;
+  Settings.Channels:=AChannels;
+  Result:=OpenJoinedSound(FSources, FSlots.OfKind(mkAudio, AIndex + 1), FClock, Settings, FToken);
+end;
+
+function TJoinedReader.OpenExtraSubtitle(AIndex: Integer; const AWriter: IMediaWriter; ASpeed: Double; AOperation: TMediaOperation;
+  out AOutput: Integer; out ACopied: Boolean): TMediaExtraFeed;
+var
+  Slot: TJoinSlot;
+begin
+  Slot:=FSlots.OfKind(mkSubtitle, AIndex);
+  ACopied:=Slot.Difference = '';
+  Result:=OpenJoinedSubtitles(FSources, Slot, FClock, FSettings.Input, AWriter, ASpeed, AOperation, AOutput);
+end;
+
+function FontName(AStream: PAVStream): String;
+var
+  Entry: PAVDictionaryEntry;
+begin
+  Result:='';
+  if (AStream.codecpar.codec_id <> AV_CODEC_ID_TTF) AND (AStream.codecpar.codec_id <> AV_CODEC_ID_OTF) then
+    Exit;
+  Entry:=av_dict_get(AStream.metadata, 'filename', nil, 0);
+  if Assigned(Entry) then
+    Result:=UTF8PtrToString(Entry.value);
+end;
+
+procedure TJoinedReader.AddExtraFonts(const AOutput: IMediaTrackOutput; AOperation: TMediaOperation);
+var
+  Input: TFFmpegInput;
+  Stream: PAVStream;
+  Time: TAVRational;
+  Known, Name: String;
+  I, J, Code: Integer;
+begin
+  if String(AOutput.GetFormat.name) <> 'matroska' then
+    Exit;
+  Time.num:=1;
+  Time.den:=1000;
+  Known:=#10;
+  for I:=0 to Length(FSources) - 1 do
+  begin
+    Input:=OpenSubtitleSource(FSources[I].Part.Filename, False, FSettings.Input, AOperation);
+    try
+      for J:=0 to Integer(Input.FormatContext.nb_streams) - 1 do
+      begin
+        Stream:=PPtrIdx(Input.FormatContext.streams, J);
+        Name:=FontName(Stream);
+        // Parts of one production usually carry the same fonts.
+        if (Name = '') OR (Pos(#10 + Name + #10, Known) > 0) then
+          Continue;
+        Known:=Known + Name + #10;
+        Code:=av_dict_copy(@AOutput.GetStream(AOutput.AddTrack(Stream.codecpar, Time)).metadata, Stream.metadata, 0);
+        if Code < 0 then
+          raise EFFmpegMediaError.Create(mecEncode, 'Copy fonts', FFmpegErrorText(Code), Code);
+      end;
+    finally
+      Input.Free;
+    end;
+  end;
 end;
 
 function TJoinedReader.GetInfo: TMediaInfo;
@@ -231,6 +345,9 @@ begin
   FAudioDone:=Settings.AudioStreamIndex < 0;
   FVideoEnd:=FBase;
   FPositions[FPart]:=TMediaTime.FromMicroseconds(FBase);
+  FClock.Starts[FPart]:=FBase;
+  FClock.Origins[FPart]:=FReader.PresentationOrigin.Microseconds;
+  FClock.Begun:=FPart + 1;
   PostMediaMessage(mmlInfo, 'Joining ' + NameOf(FSources[FPart].Part.Filename) + ' at ' + FloatToStr(FBase / 1000000) + ' s');
 end;
 
@@ -359,10 +476,32 @@ begin
   end;
   if FBase <= Before then
     raise EFFmpegMediaError.Create(mecPositionUnavailable, 'Join', 'The selected range is empty: ' + FSources[FPart].Part.Filename);
+  FClock.Ends[FPart]:=FBase;
+  FClock.Ended:=FPart + 1;
   Inc(FPart);
 end;
 
 function TJoinedReader.ReadSample(out ASample: IMediaSample): TMediaReadStatus;
+var
+  Buffer: IMediaAudioBuffer;
+  Reached: Int64;
+begin
+  Result:=ReadNext(ASample);
+  if Result <> mrsSample then
+    Exit;
+  Reached:=ASample.Timestamp.Microseconds;
+  if ASample.Kind = mkAudio then
+  begin
+    Buffer:=ASample AS IMediaAudioBuffer;
+    Inc(Reached, Int64(Buffer.SampleCount) * 1000000 DIV Buffer.SampleRate);
+  end else
+  if ASample.Duration.Valid then
+    Inc(Reached, ASample.Duration.Microseconds);
+  if Reached > FClock.Progress then
+    FClock.Progress:=Reached;
+end;
+
+function TJoinedReader.ReadNext(out ASample: IMediaSample): TMediaReadStatus;
 var
   Sample: IMediaSample;
   Bytes: TBytes;
@@ -443,34 +582,6 @@ begin
     raise EMediaCancelled.Create('Join');
 end;
 
-// Why the streams cannot follow each other in one track; empty if they can.
-function Difference(AFirst, ASecond: PAVStream): String;
-var
-  One, Two: PAVCodecParameters;
-begin
-  Result:='';
-  One:=AFirst.codecpar;
-  Two:=ASecond.codecpar;
-  if One.codec_id <> Two.codec_id then
-    Exit('the codecs differ');
-  if One.codec_type = AVMEDIA_TYPE_VIDEO then
-  begin
-    if (One.width <> Two.width) OR (One.height <> Two.height) then
-      Exit('the picture sizes differ');
-    if One.format <> Two.format then
-      Exit('the pixel formats differ');
-    if (av_cmp_q(One.sample_aspect_ratio, Two.sample_aspect_ratio) <> 0) OR (One.color_space <> Two.color_space) OR
-      (One.color_range <> Two.color_range) OR (One.color_trc <> Two.color_trc) OR (One.color_primaries <> Two.color_primaries) then
-      Exit('the pixel shapes or colors differ');
-  end else
-  if (One.sample_rate <> Two.sample_rate) OR (One.ch_layout.nb_channels <> Two.ch_layout.nb_channels) then
-    Exit('the sound formats differ');
-  // MPEG-2 repeats its headers in the stream, so they may change there.
-  if (One.codec_id <> AV_CODEC_ID_MPEG2VIDEO) AND ((One.extradata_size <> Two.extradata_size) OR ((One.extradata_size > 0) AND
-    NOT CompareMem(One.extradata, Two.extradata, One.extradata_size))) then
-    Exit('the encoder settings differ');
-end;
-
 function SameDisplay(const AFirst, ASecond: TMediaStreamInfo): Boolean;
 var
   I: Integer;
@@ -523,10 +634,11 @@ begin
 end;
 
 // The length of a part by the rules that also place the next one.
-function ExpectedLength(const ASource: TJoinSource): TMediaTime;
+function ExpectedLength(const ASource: TJoinSource; ASlots: TJoinSlots; APart: Integer; ACopying: Boolean): TMediaTime;
 var
   Origin: Int64;
-  Video, Audio, Finish: TMediaTime;
+  Video, Audio, Other, Finish: TMediaTime;
+  I: Integer;
 
   function StreamEnd(AIndex: Integer): TMediaTime;
   var
@@ -552,6 +664,14 @@ begin
     Origin:=ASource.Info.StartTime.Microseconds;
   Video:=StreamEnd(ASource.Video);
   Audio:=StreamEnd(ASource.Audio);
+  // Converting cuts further sound to the main tracks, copying cannot.
+  if ACopying then
+    for I:=1 to ASlots.CountOf(mkAudio) - 1 do
+    begin
+      Other:=StreamEnd(ASlots.OfKind(mkAudio, I).Indexes[APart]);
+      if Audio.Valid AND Other.Valid AND (Other.Compare(Audio) > 0) then
+        Audio:=Other;
+    end;
   Finish:=ASource.Info.Duration;
   if (ASource.Video >= 0) AND Video.Valid then
   begin
@@ -625,7 +745,7 @@ begin
     Result:=Copy(Result, 1, Pos(',', Result) - 1);
 end;
 
-function CopyTo(const ASources: TJoinSources; const ADestination, AMuxer: String; const ASettings: TMediaJoinSettings;
+function CopyTo(const ASources: TJoinSources; ASlots: TJoinSlots; const AFonts: TMediaTrackIndexes; const ADestination, AMuxer: String; const ASettings: TMediaJoinSettings;
   const AChapters: TMediaChapters; const ATotal: TMediaTime; AProgress: TMediaProgressCallback;
   const AToken: IMediaCancellationToken): TMediaJoinResult;
 var
@@ -633,7 +753,47 @@ var
   Parts: TRemuxParts;
   Positions: TMediaTimes;
   Indexes: TMediaStreamIndexes;
-  I, Count: Integer;
+  Copied: TMediaRemuxResult;
+  Tracks: TMediaConvertedTracks;
+  I: Integer;
+
+  procedure AddIndex(AValue: Integer);
+  begin
+    SetLength(Indexes, Length(Indexes) + 1);
+    Indexes[High(Indexes)]:=AValue;
+  end;
+
+  procedure AddKind(AKind: TMediaKind);
+  var
+    J: Integer;
+  begin
+    for J:=0 to ASlots.CountOf(AKind) - 1 do
+      AddIndex(ASlots.OfKind(AKind, J).Indexes[I]);
+  end;
+
+  procedure AddFonts;
+  var
+    J: Integer;
+  begin
+    for J:=0 to Length(AFonts) - 1 do
+      if I = 0 then
+        AddIndex(AFonts[J])
+      else
+        AddIndex(-1);
+  end;
+
+  function LanguageOf(AOutput: Integer): String;
+  begin
+    if ASources[0].Video >= 0 then
+      Dec(AOutput);
+    Result:='';
+    if (AOutput >= 0) AND (AOutput < ASlots.CountOf(mkAudio)) then
+      Result:=ASlots.OfKind(mkAudio, AOutput).Language;
+    Dec(AOutput, ASlots.CountOf(mkAudio));
+    if (AOutput >= 0) AND (AOutput < ASlots.CountOf(mkSubtitle)) then
+      Result:=ASlots.OfKind(mkSubtitle, AOutput).Language;
+  end;
+
 begin
   Settings:=TMediaRemuxSettings.Default;
   Settings.Input:=ASettings.Convert.Input;
@@ -650,22 +810,28 @@ begin
     Parts[I].Source:=ASources[I].Part.Filename;
     Parts[I].Start:=ASources[I].Part.Start;
     Parts[I].Duration:=ASources[I].Part.Duration;
-    Count:=0;
-    SetLength(Indexes, 2);
+    Indexes:=nil;
     if ASources[I].Video >= 0 then
-    begin
-      Indexes[Count]:=ASources[I].Video;
-      Inc(Count);
-    end;
-    if ASources[I].Audio >= 0 then
-    begin
-      Indexes[Count]:=ASources[I].Audio;
-      Inc(Count);
-    end;
-    Parts[I].StreamIndexes:=Copy(Indexes, 0, Count);
+      AddIndex(ASources[I].Video);
+    AddKind(mkAudio);
+    AddKind(mkSubtitle);
+    AddFonts;
+    Parts[I].StreamIndexes:=Indexes;
   end;
   Result:=Default(TMediaJoinResult);
-  Result.Duration:=RemuxParts(Parts, ADestination, Settings, ATotal, AProgress, AToken).Duration;
+  Copied:=RemuxParts(Parts, ADestination, Settings, ATotal, AProgress, AToken);
+  Result.Duration:=Copied.Duration;
+  SetLength(Tracks, Length(Copied.Streams));
+  for I:=0 to Length(Tracks) - 1 do
+  begin
+    Tracks[I].Kind:=Copied.Streams[I].Kind;
+    Tracks[I].Action:=mtaCopied;
+    Tracks[I].SourceIndex:=-1;
+    Tracks[I].OutputIndex:=Copied.Streams[I].OutputIndex;
+    Tracks[I].CodecName:=Copied.Streams[I].CodecName;
+    Tracks[I].Language:=LanguageOf(I);
+  end;
+  Result.Tracks:=Tracks;
   Result.Copied:=True;
   SetLength(Positions, Length(Parts));
   for I:=0 to Length(Parts) - 1 do
@@ -720,7 +886,7 @@ begin
   end;
 end;
 
-function ConvertTo(const ASources: TJoinSources; const ADestination, AMuxer: String; const ASettings: TMediaJoinSettings;
+function ConvertTo(const ASources: TJoinSources; ASlots: TJoinSlots; const ADestination, AMuxer: String; const ASettings: TMediaJoinSettings;
   const AChapters: TMediaChapters; const ATotal: TMediaTime; AProgress: TMediaProgressCallback;
   const AToken: IMediaCancellationToken): TMediaJoinResult;
 var
@@ -731,9 +897,14 @@ var
   Input: TMediaReaderSettings;
   Joined: TJoinedReader;
   Reader: IMediaReader;
+  Converted: TMediaConversionResult;
+  Tracks: TMediaConvertedTracks;
   Rate, Channels, I: Integer;
 begin
   Settings:=ASettings.Convert;
+  // The joined reader brings the selected tracks along.
+  Settings.AudioTracks:=TMediaTrackSelection.None;
+  Settings.SubtitleTracks:=TMediaTrackSelection.None;
   Output:=Settings.Output;
   Output.MuxerName:=AMuxer;
   Output.Overwrite:=ASettings.Overwrite;
@@ -768,11 +939,16 @@ begin
   Input.Input:=Settings.Input;
   Input.Deinterlace:=Settings.Deinterlace;
   Input.PixelFormat:=mpfNative;
-  Joined:=TJoinedReader.Create(ASources, Input, ATotal, Rate, Channels, AToken);
+  Joined:=TJoinedReader.Create(ASources, ASlots, Input, ATotal, Rate, Channels, AToken);
   Reader:=Joined;
   try
     Result:=Default(TMediaJoinResult);
-    Result.Duration:=TMediaConvert.FromReader(Reader, ADestination, Settings, AProgress, AToken).Duration;
+    Converted:=TMediaConvert.FromReader(Reader, ADestination, Settings, AProgress, AToken);
+    Result.Duration:=Converted.Duration;
+    Tracks:=Copy(Converted.Tracks);
+    for I:=0 to Length(Tracks) - 1 do
+      Tracks[I].SourceIndex:=-1;
+    Result.Tracks:=Tracks;
     Result.Positions:=Joined.Positions;
   finally
     Reader.Close;
@@ -783,56 +959,152 @@ function JoinParts(const AParts: Array of TMediaJoinPart; const ADestination: St
   AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken): TMediaJoinResult;
 var
   Sources: TJoinSources;
+  Slots: TJoinSlots;
   Inputs: Array of TFFmpegInput;
   Operation: TMediaOperation;
   Chapters: TMediaChapters;
+  Fonts, AllFonts: TMediaTrackIndexes;
+  Tracks: TMediaConvertedTracks;
   Total: TMediaTime;
   Muxer, Reason: String;
   Started: UInt64;
-  I: Integer;
+  Copying: Boolean;
+  I, J: Integer;
 
-  procedure Refuse(const AText: String);
+  function OutputFormat: PAVOutputFormat;
   begin
-    if (Reason = '') AND (AText <> '') then
-      Reason:=AText + ': ' + NameOf(Sources[I].Part.Filename);
+    Result:=av_guess_format(PAnsiChar(StringToUTF8String(Muxer)), nil, nil);
   end;
 
-  function Fits(AStream: Integer): Boolean;
+  procedure Refuse(const AText: String; APart: Integer);
   begin
-    Result:=(AStream < 0) OR MuxerHoldsCodec(av_guess_format(PAnsiChar(StringToUTF8String(Muxer)), nil, nil),
-      PPtrIdx(Inputs[I].FormatContext.streams, AStream).codecpar.codec_id);
+    if (Reason = '') AND (AText <> '') then
+      Reason:=AText + ': ' + NameOf(Sources[APart].Part.Filename);
+  end;
+
+  // Settings that copying would silently ignore.
+  procedure RefuseSettings;
+  var
+    Convert: TMediaAVConvertSettings;
+  begin
+    Convert:=ASettings.Convert;
+    if (Length(Convert.SubtitleFiles) > 0) OR Convert.BurnIn.Enabled then
+      Reason:='subtitle files need conversion'
+    else
+    if (ASettings.Mode = mjmAutomatic) AND ((Length(Convert.VideoFilters) > 0) OR (Length(Convert.AudioFilters) > 0) OR
+      ((Convert.Speed <> 0) AND (Convert.Speed <> 1)) OR (Convert.Deinterlace <> mdiOff)) then
+      Reason:='filters and speed need conversion';
+  end;
+
+  procedure ScanPart(APart: Integer);
+  var
+    Input: TFFmpegInput;
+    Part: TMediaJoinPart;
+    Main: PAVStream;
+    J: Integer;
+  begin
+    CheckInterrupted(AToken);
+    Part:=AParts[APart];
+    RequireDifferentFiles(Part.Filename, ADestination);
+    if (Part.Start.Valid AND (Part.Start.Microseconds < 0)) OR (Part.Duration.Valid AND (Part.Duration.Microseconds <= 0)) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Join', 'A nonnegative start and positive duration are required');
+    Sources[APart].Part:=Part;
+    // Keep the first file open for comparison, the others one at a time.
+    FreeAndNil(Inputs[Ord(APart > 0)]);
+    Input:=OpenSource(Part.Filename, ASettings.Convert.Input, Operation);
+    Inputs[Ord(APart > 0)]:=Input;
+    Sources[APart].Info:=Snapshot(Input.FormatContext);
+    Sources[APart].Video:=-1;
+    if (APart = 0) OR (Sources[0].Video >= 0) then
+      Sources[APart].Video:=TMediaProbe.SelectStream(Sources[APart].Info, mkVideo);
+    if (Sources[APart].Video < 0) AND (Sources[0].Video >= 0) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'No usable video in ' + Part.Filename);
+    Slots.Add(Input, Sources[APart].Info, APart);
+    if APart = 0 then
+      for J:=0 to Integer(Input.FormatContext.nb_streams) - 1 do
+        if FontName(PPtrIdx(Input.FormatContext.streams, J)) <> '' then
+        begin
+          SetLength(AllFonts, Length(AllFonts) + 1);
+          AllFonts[High(AllFonts)]:=J;
+        end;
+    if (ASettings.Mode = mjmAutomatic) AND Part.Start.Valid AND (Part.Start.Microseconds > 0) AND (Sources[0].Video >= 0) then
+      Refuse('an exact start needs conversion', APart);
+    if Sources[APart].Video < 0 then
+      Exit;
+    Main:=PPtrIdx(Input.FormatContext.streams, Sources[APart].Video);
+    if APart = 0 then
+    begin
+      if NOT MuxerHoldsCodec(OutputFormat, Main.codecpar.codec_id) then
+        Refuse('the ' + Muxer + ' container does not support the codecs', 0);
+      Exit;
+    end;
+    if NOT SameDisplay(FindStream(Sources[0].Info, Sources[0].Video), FindStream(Sources[APart].Info, Sources[APart].Video)) then
+      Refuse('the orientations differ', APart);
+    Refuse(CodecDifference(PPtrIdx(Inputs[0].FormatContext.streams, Sources[0].Video).codecpar, Main.codecpar), APart);
+  end;
+
+  procedure CompareSlots;
+  var
+    Slot: TJoinSlot;
+    I, K: Integer;
+  begin
+    for I:=0 to Slots.Count - 1 do
+    begin
+      Slot:=Slots[I];
+      if Slot.Kind = mkAudio then
+      begin
+        // Subtitles may be missing, silence would have to be encoded.
+        for K:=0 to Length(Slot.Indexes) - 1 do
+          if Slot.Indexes[K] < 0 then
+            if I = 0 then
+              Refuse('only some files have sound', K)
+            else
+              Refuse('not every file has every sound track', K);
+        if NOT MuxerHoldsCodec(OutputFormat, Slot.Parameters.codec_id) then
+          Refuse('the ' + Muxer + ' container does not support the codecs', 0);
+      end;
+      Refuse(Slot.Difference, Slot.DifferentPart);
+      if (Slot.Kind = mkSubtitle) AND ((Slot.Target = AV_CODEC_ID_ASS) OR (Slot.Target = AV_CODEC_ID_SSA)) AND (Muxer = 'matroska') then
+        Fonts:=AllFonts;
+    end;
   end;
 
 begin
   ASettings.Validate;
   if Length(AParts) = 0 then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Join', 'At least one file is required');
+  if ASettings.Convert.BurnIn.Enabled AND (ASettings.Convert.BurnIn.SubtitleFile.Filename = '') then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'Joining can only burn in a subtitle file, not a track');
   Started:=MediaClock;
   Muxer:=ContainerName(ADestination);
   Reason:='';
+  RefuseSettings;
+  Fonts:=nil;
+  AllFonts:=nil;
   Total:=TMediaTime.FromMicroseconds(0);
   SetLength(Sources, Length(AParts));
   SetLength(Inputs, 2);
-  Operation:=TMediaOperation.Create(AToken, ASettings.Convert.Input.TimeoutMilliseconds);
+  Operation:=nil;
+  Slots:=TJoinSlots.Create(OutputFormat, ASettings.Convert.AudioTracks, ASettings.Convert.SubtitleTracks, Length(AParts));
   try
+    Operation:=TMediaOperation.Create(AToken, ASettings.Convert.Input.TimeoutMilliseconds);
+    for I:=0 to High(AParts) do
+      ScanPart(I);
+    for I:=0 to High(Inputs) do
+      FreeAndNil(Inputs[I]);
+    Slots.WarnMissing;
+    CompareSlots;
+    if (ASettings.Mode = mjmCopy) AND (Reason <> '') then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'Cannot copy, ' + Reason);
+    Copying:=(ASettings.Mode <> mjmConvert) AND (Reason = '');
     for I:=0 to High(AParts) do
     begin
-      CheckInterrupted(AToken);
-      RequireDifferentFiles(AParts[I].Filename, ADestination);
-      if (AParts[I].Start.Valid AND (AParts[I].Start.Microseconds < 0)) OR (AParts[I].Duration.Valid AND (AParts[I].Duration.Microseconds <= 0)) then
-        raise EFFmpegMediaError.Create(mecInvalidSettings, 'Join', 'A nonnegative start and positive duration are required');
-      Sources[I].Part:=AParts[I];
-      // Keep the first file open for comparison, the others one at a time.
-      FreeAndNil(Inputs[Ord(I > 0)]);
-      Inputs[Ord(I > 0)]:=OpenSource(AParts[I].Filename, ASettings.Convert.Input, Operation);
-      Sources[I].Info:=Snapshot(Inputs[Ord(I > 0)].FormatContext);
-      Sources[I].Video:=-1;
-      if (I = 0) OR (Sources[0].Video >= 0) then
-        Sources[I].Video:=TMediaProbe.SelectStream(Sources[I].Info, mkVideo);
-      Sources[I].Audio:=TMediaProbe.SelectStream(Sources[I].Info, mkAudio);
-      if (Sources[I].Video < 0) AND ((Sources[0].Video >= 0) OR (Sources[I].Audio < 0)) then
-        raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'No usable video or sound in ' + AParts[I].Filename);
-      Sources[I].Length:=ExpectedLength(Sources[I]);
+      Sources[I].Audio:=-1;
+      if Slots.CountOf(mkAudio) > 0 then
+        Sources[I].Audio:=Slots.OfKind(mkAudio, 0).Indexes[I];
+      if (Sources[I].Video < 0) AND (Sources[I].Audio < 0) then
+        raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'No usable sound for the main track in ' + AParts[I].Filename);
+      Sources[I].Length:=ExpectedLength(Sources[I], Slots, I, Copying);
       Sources[I].Begins:=AParts[I].Start;
       // Copying begins at the keyframe before the start, so the part gets longer.
       if (ASettings.Mode = mjmCopy) AND (Sources[I].Video >= 0) AND AParts[I].Start.Valid AND (AParts[I].Start.Microseconds > 0) then
@@ -846,41 +1118,29 @@ begin
           Total:=Total.Add(Sources[I].Length)
         else
           Total:=TMediaTime.Unknown;
-      if (ASettings.Mode = mjmAutomatic) AND AParts[I].Start.Valid AND (AParts[I].Start.Microseconds > 0) AND (Sources[0].Video >= 0) then
-        Refuse('an exact start needs conversion');
-      if (Sources[I].Audio >= 0) <> (Sources[0].Audio >= 0) then
-        Refuse('only some files have sound')
-      else
-      if I > 0 then
-      begin
-        if Sources[I].Video >= 0 then
-        begin
-          if NOT SameDisplay(FindStream(Sources[0].Info, Sources[0].Video), FindStream(Sources[I].Info, Sources[I].Video)) then
-            Refuse('the orientations differ');
-          Refuse(Difference(PPtrIdx(Inputs[0].FormatContext.streams, Sources[0].Video), PPtrIdx(Inputs[1].FormatContext.streams, Sources[I].Video)));
-        end;
-        if Sources[I].Audio >= 0 then
-          Refuse(Difference(PPtrIdx(Inputs[0].FormatContext.streams, Sources[0].Audio), PPtrIdx(Inputs[1].FormatContext.streams, Sources[I].Audio)));
-      end else
-      if NOT Fits(Sources[0].Video) OR NOT Fits(Sources[0].Audio) then
-        Refuse('the ' + Muxer + ' container does not support the codecs');
     end;
+    Chapters:=PlanChapters(Sources, ASettings.Chapters);
+    if Copying then
+      Result:=CopyTo(Sources, Slots, Fonts, ADestination, Muxer, ASettings, Chapters, Total, AProgress, AToken)
+    else
+    begin
+      if Reason <> '' then
+        PostMediaMessage(mmlInfo, 'Converting: ' + Reason);
+      Result:=ConvertTo(Sources, Slots, ADestination, Muxer, ASettings, Chapters, Total, AProgress, AToken);
+      Result.Reason:=Reason;
+    end;
+    Tracks:=Copy(Result.Tracks);
+    for J:=0 to Length(Slots.Skipped) - 1 do
+    begin
+      SetLength(Tracks, Length(Tracks) + 1);
+      Tracks[High(Tracks)]:=Slots.Skipped[J];
+    end;
+    Result.Tracks:=Tracks;
   finally
     for I:=0 to High(Inputs) do
       Inputs[I].Free;
+    Slots.Free;
     Operation.Free;
-  end;
-  Chapters:=PlanChapters(Sources, ASettings.Chapters);
-  if (ASettings.Mode = mjmCopy) AND (Reason <> '') then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'Cannot copy, ' + Reason);
-  if (ASettings.Mode <> mjmConvert) AND (Reason = '') then
-    Result:=CopyTo(Sources, ADestination, Muxer, ASettings, Chapters, Total, AProgress, AToken)
-  else
-  begin
-    if Reason <> '' then
-      PostMediaMessage(mmlInfo, 'Converting: ' + Reason);
-    Result:=ConvertTo(Sources, ADestination, Muxer, ASettings, Chapters, Total, AProgress, AToken);
-    Result.Reason:=Reason;
   end;
   Result.ElapsedMilliseconds:=MediaClock - Started;
 end;

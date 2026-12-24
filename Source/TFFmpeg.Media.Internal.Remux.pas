@@ -8,7 +8,8 @@ uses
   TFFmpeg.Media.Remux;
 
 type
-  // One source of a joined file. StreamIndexes lists its stream for every track.
+  // One source of a joined file. StreamIndexes lists its stream for every track,
+  // -1 where it has none. Video and sound come first and must be complete.
   TRemuxPart = record
     Source: String;
     Start: TMediaTime;
@@ -37,8 +38,10 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  libavcodec,
   libavcodec_codec_par,
   libavcodec_codec_defs,
+  libavcodec_codec_id,
   libavcodec_packet,
   libavformat,
   libavutil,
@@ -134,6 +137,10 @@ type
     // Only looks for the cut.
     FPlanning: Boolean;
     FTotal: TMediaTime;
+    // Descriptions of all tracks, standing in where a source lacks one.
+    FBlank: PAVFormatContext;
+    procedure DescribeTracks(const AParts: TRemuxParts);
+    procedure AddMissingTracks(const AIndexes: TMediaStreamIndexes);
     procedure CheckNative(ACode: Integer; ACategory: TMediaErrorCategory; const AOperation: String);
     procedure OpenInput(const ASource: String; AUseURL: Boolean);
     procedure SelectStreams(AFormat: PAVOutputFormat);
@@ -213,6 +220,7 @@ begin
   FOutput.Free;
   FFile.Free;
   FInput.Free;
+  avformat_free_context(FBlank);
   FOperation.Free;
   inherited Destroy;
 end;
@@ -1062,6 +1070,68 @@ begin
   Result:=TMediaTime.FromMicroseconds(FCut - FOrigin);
 end;
 
+procedure TRemuxSession.DescribeTracks(const AParts: TRemuxParts);
+var
+  Source, Copied: PAVStream;
+  I, Part, Opened: Integer;
+begin
+  FBlank:=avformat_alloc_context();
+  if NOT Assigned(FBlank) then
+    raise EFFmpegMediaError.Create(mecInputOutput, 'Join', 'Cannot allocate track descriptions');
+  Opened:=-1;
+  for I:=0 to Length(AParts[0].StreamIndexes) - 1 do
+  begin
+    Part:=0;
+    while AParts[Part].StreamIndexes[I] < 0 do
+      Inc(Part);
+    if Part <> Opened then
+    begin
+      av_packet_free(@FPacket);
+      FreeAndNil(FInput);
+      OpenInput(AParts[Part].Source, False);
+      Opened:=Part;
+    end;
+    if AParts[Part].StreamIndexes[I] >= Integer(FInput.FormatContext.nb_streams) then
+      raise EFFmpegMediaError.Create(mecInputOutput, 'Join', 'Source changed while joining: ' + AParts[Part].Source);
+    Source:=PPtrIdx(FInput.FormatContext.streams, AParts[Part].StreamIndexes[I]);
+    Copied:=avformat_new_stream(FBlank, nil);
+    if NOT Assigned(Copied) then
+      raise EFFmpegMediaError.Create(mecInputOutput, 'Join', 'Cannot allocate track descriptions');
+    CheckNative(avcodec_parameters_copy(Copied.codecpar, Source.codecpar), mecInputOutput, 'Describe tracks');
+    CheckNative(av_dict_copy(@Copied.metadata, Source.metadata, 0), mecInputOutput, 'Describe tracks');
+    Copied.time_base:=Source.time_base;
+    Copied.disposition:=Source.disposition;
+  end;
+  av_packet_free(@FPacket);
+  FreeAndNil(FInput);
+end;
+
+// Tracks that begin with a later source. SelectStreams has added the others.
+procedure TRemuxSession.AddMissingTracks(const AIndexes: TMediaStreamIndexes);
+var
+  I, J: Integer;
+begin
+  for I:=0 to Length(AIndexes) - 1 do
+    if AIndexes[I] < 0 then
+    begin
+      SetLength(FTracks, Length(FTracks) + 1);
+      for J:=High(FTracks) downto I + 1 do
+        FTracks[J]:=FTracks[J - 1];
+      for J:=0 to Length(FMap) - 1 do
+        if FMap[J] >= I then
+          Inc(FMap[J]);
+      FTracks[I]:=Default(TRemuxTrack);
+      FTracks[I].Source:=PPtrIdx(FBlank.streams, I);
+      FTracks[I].Info.SourceIndex:=-1;
+      FTracks[I].Info.OutputIndex:=-1;
+      FTracks[I].Info.Kind:=mkSubtitle;
+      FTracks[I].Info.CodecName:=UTF8PtrToString(avcodec_get_name(FTracks[I].Source.codecpar.codec_id));
+      FTracks[I].FirstPTS:=AV_NOPTS_VALUE;
+      FTracks[I].LastDTS:=AV_NOPTS_VALUE;
+      FTracks[I].LastDisplay:=Low(Int64);
+    end;
+end;
+
 procedure TRemuxSession.NextSource(const APart: TRemuxPart);
 var
   VideoEnd, AudioEnd, Output: Int64;
@@ -1077,7 +1147,7 @@ begin
     if FTracks[I].Info.Kind = mkVideo then
       VideoEnd:=FTracks[I].OutputEnd
     else
-    if FTracks[I].OutputEnd > AudioEnd then
+    if (FTracks[I].Info.Kind = mkAudio) AND (FTracks[I].OutputEnd > AudioEnd) then
       AudioEnd:=FTracks[I].OutputEnd;
   end;
   FBase:=VideoEnd;
@@ -1101,9 +1171,14 @@ begin
   begin
     if APart.StreamIndexes[I] >= Length(FMap) then
       raise EFFmpegMediaError.Create(mecInputOutput, 'Join', 'Source changed while joining: ' + APart.Source);
-    FMap[APart.StreamIndexes[I]]:=I;
-    FTracks[I].Source:=PPtrIdx(FInput.FormatContext.streams, APart.StreamIndexes[I]);
-    FTracks[I].Source.discard:=AVDISCARD_DEFAULT;
+    if APart.StreamIndexes[I] < 0 then
+      FTracks[I].Source:=PPtrIdx(FBlank.streams, I)
+    else
+    begin
+      FMap[APart.StreamIndexes[I]]:=I;
+      FTracks[I].Source:=PPtrIdx(FInput.FormatContext.streams, APart.StreamIndexes[I]);
+      FTracks[I].Source.discard:=AVDISCARD_DEFAULT;
+    end;
     FTracks[I].Started:=False;
     FTracks[I].Timed:=False;
     FTracks[I].Done:=False;
@@ -1157,8 +1232,12 @@ begin
   if Pos(',', FResult.MuxerName) > 0 then
     FResult.MuxerName:=Copy(FResult.MuxerName, 1, Pos(',', FResult.MuxerName) - 1);
 
+  if Length(AParts) > 0 then
+    DescribeTracks(AParts);
   OpenInput(ASource, AUseURL);
   SelectStreams(OutputFormat);
+  if Length(AParts) > 0 then
+    AddMissingTracks(AParts[0].StreamIndexes);
   ResolveRange;
   if FUseCut then
     FindCut;
@@ -1239,9 +1318,18 @@ function RemuxParts(var AParts: TRemuxParts; const ADestination: String; const A
 var
   Session: TRemuxSession;
   Settings: TMediaRemuxSettings;
+  Present: TMediaStreamIndexes;
+  I: Integer;
 begin
   Settings:=ASettings;
-  Settings.StreamIndexes:=AParts[0].StreamIndexes;
+  Present:=nil;
+  for I:=0 to Length(AParts[0].StreamIndexes) - 1 do
+    if AParts[0].StreamIndexes[I] >= 0 then
+    begin
+      SetLength(Present, Length(Present) + 1);
+      Present[High(Present)]:=AParts[0].StreamIndexes[I];
+    end;
+  Settings.StreamIndexes:=Present;
   Settings.Start:=AParts[0].Start;
   Settings.Duration:=AParts[0].Duration;
   Settings.Validate;

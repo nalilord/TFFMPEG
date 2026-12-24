@@ -6,6 +6,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Events,
+  TFFmpeg.Media.Tracks,
   TFFmpeg.Media.Convert;
 
 type
@@ -51,6 +52,13 @@ type
     // set here. The container always follows the destination extension; if it cannot
     // hold a codec, its usual one is used, such as FLAC in a .flac file. Input,
     // Output.Metadata, MetadataPolicy and the progress interval also apply when copying.
+    //
+    // AudioTracks and SubtitleTracks select tracks in every file, also when copying.
+    // Tracks with the same language and purpose, such as commentary or forced,
+    // continue each other; a Streams list means the same numbers in every file.
+    // Sound that a file lacks becomes silence, which needs conversion, and missing
+    // subtitles stay empty. SubtitleFiles and BurnIn.FromFile count from the
+    // beginning of the joined file and need conversion.
     property Convert: TMediaAVConvertSettings read FConvert write FConvert;
   end;
 
@@ -60,6 +68,7 @@ type
     FReason: String;
     FDuration: TMediaTime;
     FPositions: TMediaTimes;
+    FTracks: TMediaConvertedTracks;
     FElapsedMilliseconds: UInt64;
   public
     property Copied: Boolean read FCopied write FCopied;
@@ -68,11 +77,15 @@ type
     property Duration: TMediaTime read FDuration write FDuration;
     // Where every part begins in the output.
     property Positions: TMediaTimes read FPositions write FPositions;
+    // Tracks of the output and those left out. SourceIndex is always -1, since
+    // every file may number them differently.
+    property Tracks: TMediaConvertedTracks read FTracks write FTracks;
     property ElapsedMilliseconds: UInt64 read FElapsedMilliseconds write FElapsedMilliseconds;
   end;
 
-  // Joins the default video and audio stream of every file. If the first file has
-  // no video, only the sound is joined. Files without sound become silent parts.
+  // Joins the default video and audio stream of every file, and further tracks if
+  // selected. If the first file has no video, only the sound is joined. Files
+  // without sound become silent parts.
   TMediaJoin = class sealed
   public
     class function Files(const ASources: Array of String; const ADestination: String): TMediaJoinResult; overload; static;

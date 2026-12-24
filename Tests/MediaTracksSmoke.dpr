@@ -19,6 +19,8 @@ uses
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Remux,
+  TFFmpeg.Media.Join,
   TFFmpeg.Media.Tracks,
   TFFmpeg.Media.Subtitles,
   MediaTestSupport;
@@ -497,6 +499,271 @@ begin
   Check(Failed, 'Burning in pictures is refused');
 end;
 
+// The pitch around a time, zero for silence.
+function ToneAt(const AFilename: String; AStream: Integer; ATime: Double): Integer;
+var
+  Settings: TMediaReaderSettings;
+  Reader: IMediaReader;
+  Sample: IMediaSample;
+  Buffer: IMediaAudioBuffer;
+  Bytes: TBytes;
+  Value, Last: SmallInt;
+  Position: Double;
+  I, Crossings, Peak: Integer;
+begin
+  Settings:=TMediaReaderSettings.Default;
+  Settings.VideoStreamIndex:=-2;
+  Settings.AudioStreamIndex:=AStream;
+  Settings.SampleRate:=48000;
+  Settings.Channels:=1;
+  Reader:=TMediaReader.OpenFile(AFilename, Settings);
+  // Copied sound may have gaps, which the reader does not cross.
+  if ATime > 1 then
+    Reader.Seek(Milliseconds(Round(ATime * 1000) - 500));
+  Position:=0;
+  Crossings:=0;
+  Peak:=0;
+  Last:=0;
+  while (Position < ATime + 0.1) AND (Reader.ReadSample(Sample) = mrsSample) do
+  begin
+    Buffer:=Sample AS IMediaAudioBuffer;
+    Bytes:=Buffer.CopyBytes;
+    for I:=0 to Buffer.SampleCount - 1 do
+    begin
+      Value:=SmallInt(Bytes[I * 2] OR (Word(Bytes[I * 2 + 1]) SHL 8));
+      Position:=Buffer.Timestamp.Seconds + Reader.PresentationOrigin.Seconds + I / 48000;
+      if (Position >= ATime - 0.1) AND (Position < ATime + 0.1) then
+      begin
+        if Abs(Value) > Peak then
+          Peak:=Abs(Value);
+        if (Last < 0) AND (Value >= 0) then
+          Inc(Crossings);
+      end;
+      Last:=Value;
+    end;
+  end;
+  Result:=Crossings * 5;
+  if Peak < 500 then
+    Result:=0;
+end;
+
+// The reader refuses gaps, so this also proves that there are none.
+procedure CheckContinuous(const AFilename: String; AStream: Integer; ASeconds: Double);
+var
+  Settings: TMediaReaderSettings;
+  Reader: IMediaReader;
+  Sample: IMediaSample;
+  Count: Int64;
+begin
+  Settings:=TMediaReaderSettings.Default;
+  Settings.VideoStreamIndex:=-2;
+  Settings.AudioStreamIndex:=AStream;
+  Settings.SampleRate:=48000;
+  Reader:=TMediaReader.OpenFile(AFilename, Settings);
+  Count:=0;
+  while Reader.ReadSample(Sample) = mrsSample do
+    Inc(Count, (Sample AS IMediaAudioBuffer).SampleCount);
+  Check(Abs(Count / 48000 - ASeconds) < 0.06, ExtractFileName(AFilename) + ' track ' + IntToStr(AStream) + ' lasts ' + FloatToStr(Count / 48000));
+end;
+
+procedure CheckTones(const AFilename: String; AStream: Integer; const ATimes: Array of Double; const ATones: Array of Integer);
+var
+  I, Tone: Integer;
+begin
+  for I:=0 to High(ATimes) do
+  begin
+    Tone:=ToneAt(AFilename, AStream, ATimes[I]);
+    Check(Abs(Tone - ATones[I]) <= 10, ExtractFileName(AFilename) + ' track ' + IntToStr(AStream) + ' has ' + IntToStr(Tone) + ' Hz instead of ' +
+      IntToStr(ATones[I]) + ' at ' + FloatToStr(ATimes[I]));
+  end;
+end;
+
+procedure TestJoin(ADirectory: TMediaTestDirectory);
+var
+  Settings: TMediaJoinSettings;
+  Convert: TMediaAVConvertSettings;
+  Remux: TMediaRemuxSettings;
+  Joined: TMediaJoinResult;
+  Parts: TMediaJoinParts;
+  Name, Text, Plain: String;
+  Failed: Boolean;
+begin
+  // The French sound is missing in the middle, so everything is converted.
+  Settings:=TMediaJoinSettings.Default;
+  // MP4 lists chapters as another track.
+  Settings.Chapters:=mjcNone;
+  Convert:=Preset;
+  Convert.AudioTracks:=TMediaTrackSelection.All;
+  Convert.SubtitleTracks:=TMediaTrackSelection.Languages(['de']);
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('joined.mp4');
+  Joined:=TMediaJoin.Files([Fixture('film.mkv'), Fixture('film-late.mkv'), Fixture('film.mkv')], Name, Settings);
+  Check(NOT Joined.Copied AND (Pos('sound track', Joined.Reason) > 0), 'Missing sound needs conversion: ' + Joined.Reason);
+  CheckTracks(Name, 'mpeg4: aac:eng aac:ger aac:fre mov_text:ger');
+  Check(Length(Joined.Tracks) = 5, 'Joined tracks are reported');
+  CheckContinuous(Name, 1, 18);
+  CheckContinuous(Name, 2, 18);
+  CheckContinuous(Name, 3, 18);
+  CheckTones(Name, 1, [0.5, 5.8, 6.2, 12.5, 17.5], [440, 440, 440, 440, 440]);
+  CheckTones(Name, 2, [0.5, 5.8, 6.2, 12.5, 17.5], [880, 880, 880, 880, 880]);
+  CheckTones(Name, 3, [0.5, 1.5, 4.5, 5.5, 9, 12.5, 13.5, 16.5, 17.5], [0, 1320, 1320, 0, 0, 0, 1320, 1320, 0]);
+  Text:=Subtitles(ADirectory, Name);
+  CheckHas(Text, '00:00:02,000 --> 00:00:04,000'#10'Zw', 'First part');
+  CheckHas(Text, '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Second part');
+  CheckHas(Text, '00:00:17,000 --> 00:00:17,600'#10'Ende', 'Third part');
+
+  // Ranges and speed; the filter reads ahead of the main sound.
+  Convert.Speed:=2;
+  Convert.AudioFilters:=[TMediaAudioFilter.Loudness(-23)];
+  Settings.Convert:=Convert;
+  Parts:=[TMediaJoinPart.Create(Fixture('film.mkv'), Milliseconds(3000), Milliseconds(2000)),
+    TMediaJoinPart.Create(Fixture('film-late.mkv'), Milliseconds(1000), Milliseconds(2000)),
+    TMediaJoinPart.Create(Fixture('film.mkv'), Milliseconds(0), Milliseconds(2000))];
+  Name:=ADirectory.FileName('ranges.mp4');
+  Joined:=TMediaJoin.Parts(Parts, Name, Settings);
+  Check(Abs(Joined.Duration.Seconds - 3) < 0.06, 'Joined ranges: ' + FloatToStr(Joined.Duration.Seconds));
+  CheckContinuous(Name, 2, 3);
+  CheckContinuous(Name, 3, 3);
+  CheckTones(Name, 2, [0.2, 1.5, 2.8], [880, 880, 880]);
+  CheckTones(Name, 3, [0.5, 1.5, 2.2, 2.8], [1320, 0, 0, 1320]);
+  Text:=Subtitles(ADirectory, Name);
+  CheckHas(Text, '00:00:00,000 --> 00:00:00,500'#10'Zw', 'Cut at the start');
+  CheckHas(Text, '00:00:01,000 --> 00:00:01,250'#10'Guten Tag', 'Cut in the middle');
+  CheckHas(Text, '00:00:01,500 --> 00:00:02,000'#10'Zw', 'Cut at the end of a part');
+  CheckHas(Text, '00:00:02,250 --> 00:00:02,750'#10'Guten Tag', 'Last part');
+
+  // Everything alike is copied, with all kinds of tracks.
+  Settings:=TMediaJoinSettings.Default;
+  Convert:=Preset;
+  Convert.AudioTracks:=TMediaTrackSelection.All;
+  Convert.SubtitleTracks:=TMediaTrackSelection.All;
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('copied.mkv');
+  Joined:=TMediaJoin.Files([Fixture('film.mkv'), Fixture('film.mkv')], Name, Settings);
+  Check(Joined.Copied, 'Equal tracks are copied: ' + Joined.Reason);
+  CheckTracks(Name, 'h264: aac:eng ac3:ger pcm_s16le:fre subrip:ger ass:eng hdmv_pgs_subtitle:eng ttf:');
+  CheckTones(Name, 2, [0.5, 5.8, 6.2, 11.5], [880, 880, 880, 880]);
+  CheckTones(Name, 3, [0.5, 1.5, 5.5, 6.5, 7.5, 11.5], [0, 1320, 0, 0, 1320, 0]);
+  CheckHas(Subtitles(ADirectory, Name, 4), '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Copied');
+  CheckHas(Subtitles(ADirectory, Name, 5), '00:00:07,000 --> 00:00:09,000', 'Copied');
+
+  // Missing subtitles do not prevent copying, wherever they are missing.
+  Remux:=TMediaRemuxSettings.Default;
+  Remux.StreamIndexes:=[0, 1];
+  Plain:=ADirectory.FileName('plain.mkv');
+  TMediaRemux.CopyFile(Fixture('film.mkv'), Plain, Remux);
+  Convert:=Preset;
+  Convert.SubtitleTracks:=TMediaTrackSelection.Languages(['ger']);
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('missing.mkv');
+  Joined:=TMediaJoin.Files([Plain, Fixture('film.mkv'), Plain, Fixture('film-late.mkv')], Name, Settings);
+  Check(Joined.Copied, 'Files without subtitles are copied: ' + Joined.Reason);
+  CheckTracks(Name, 'h264: aac:eng subrip:ger');
+  Text:=Subtitles(ADirectory, Name);
+  Check(Pos('00:00:00', Text) = 0, 'No text in the first part');
+  CheckHas(Text, '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Second part');
+  CheckHas(Text, '00:00:18,500 --> 00:00:19,500'#10'Guten Tag', 'Fourth part');
+
+  // SRT and MP4 text meet in the format of the container.
+  TMediaConvert.MediaFile(Fixture('film.mkv'), ADirectory.FileName('text.mp4'), Convert);
+  Settings.Mode:=mjmConvert;
+  Name:=ADirectory.FileName('mixed.mkv');
+  TMediaJoin.Files([ADirectory.FileName('text.mp4'), Fixture('film.mkv')], Name, Settings);
+  CheckTracks(Name, 'mpeg4: aac:eng subrip:ger');
+  Text:=Subtitles(ADirectory, Name);
+  CheckHas(Text, '00:00:00,500 --> 00:00:01,500'#10'Guten Tag', 'Mixed');
+  CheckHas(Text, '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Mixed');
+
+  // An added file counts from the beginning of the whole.
+  TMediaSubtitles.SaveFile(ADirectory.FileName('missing.mkv'), ADirectory.FileName('whole.srt'));
+  Convert:=Preset;
+  Convert.SubtitleFiles:=[TMediaSubtitleFile.Create(ADirectory.FileName('whole.srt'), 'deu')];
+  Settings.Mode:=mjmAutomatic;
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('added.mkv');
+  Joined:=TMediaJoin.Files([Plain, Plain], Name, Settings);
+  Check(NOT Joined.Copied, 'Adding subtitles needs conversion');
+  CheckHas(Subtitles(ADirectory, Name), '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Added');
+  Convert:=Preset;
+  Convert.BurnIn:=TMediaBurnIn.Track;
+  Settings.Convert:=Convert;
+  Failed:=False;
+  try
+    TMediaJoin.Files([Plain, Plain], ADirectory.FileName('refused.mkv'), Settings);
+  except
+    on E: EFFmpegMediaError do
+      Failed:=E.Category = mecUnsupported;
+  end;
+  Check(Failed, 'Burning in a track is refused');
+end;
+
+procedure TestJoinMatching(ADirectory: TMediaTestDirectory);
+var
+  Settings: TMediaJoinSettings;
+  Convert: TMediaAVConvertSettings;
+  Remux: TMediaRemuxSettings;
+  Joined: TMediaJoinResult;
+  Swapped, Name: String;
+  Failed: Boolean;
+begin
+  // The same tracks in another order.
+  Remux:=TMediaRemuxSettings.Default;
+  Remux.StreamIndexes:=[0, 2, 4, 1];
+  Swapped:=ADirectory.FileName('swapped.mkv');
+  TMediaRemux.CopyFile(Fixture('film.mkv'), Swapped, Remux);
+  CheckTracks(Swapped, 'h264: ac3:ger subrip:ger aac:eng');
+  Settings:=TMediaJoinSettings.Default;
+  Settings.Chapters:=mjcNone;
+  Convert:=Preset;
+  Convert.AudioTracks:=TMediaTrackSelection.Languages(['de', 'en']);
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('order.mkv');
+  Joined:=TMediaJoin.Files([Fixture('film.mkv'), Swapped], Name, Settings);
+  Check(Joined.Copied, 'Another order is copied: ' + Joined.Reason);
+  CheckTracks(Name, 'h264: aac:eng ac3:ger');
+  CheckTones(Name, 1, [2, 9], [440, 440]);
+  CheckTones(Name, 2, [2, 9], [880, 880]);
+
+  // A silent file first, also without its subtitles.
+  Convert.SubtitleTracks:=TMediaTrackSelection.Languages(['de']);
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('silent.mp4');
+  Joined:=TMediaJoin.Parts([TMediaJoinPart.Create(Fixture('interlaced.mkv'), Milliseconds(0), Milliseconds(1000)),
+    TMediaJoinPart.Create(Swapped, Milliseconds(0), Milliseconds(3000))], Name, Settings);
+  CheckTracks(Name, 'mpeg4: aac:eng aac:ger mov_text:ger');
+  CheckContinuous(Name, 1, 4);
+  CheckContinuous(Name, 2, 4);
+  CheckTones(Name, 1, [0.5, 2], [0, 440]);
+  CheckTones(Name, 2, [0.5, 2], [0, 880]);
+  CheckHas(Subtitles(ADirectory, Name), '00:00:01,500 --> 00:00:02,500'#10'Guten Tag', 'After a silent file');
+
+  // Numbers mean the position in every file, whatever the language.
+  Convert:=Preset;
+  Convert.AudioTracks:=TMediaTrackSelection.Streams([1, 3]);
+  Settings.Convert:=Convert;
+  Name:=ADirectory.FileName('numbers.mp4');
+  TMediaJoin.Files([Fixture('film.mkv'), Swapped], Name, Settings);
+  CheckTones(Name, 1, [2, 9], [440, 880]);
+  CheckTones(Name, 2, [2, 9], [1320, 440]);
+  Convert.AudioTracks:=TMediaTrackSelection.Streams([1, 9]);
+  Settings.Convert:=Convert;
+  Failed:=False;
+  try
+    TMediaJoin.Files([Fixture('film.mkv'), Swapped], ADirectory.FileName('refused.mp4'), Settings);
+  except
+    on E: EFFmpegMediaError do
+      Failed:=E.Category = mecInvalidSettings;
+  end;
+  Check(Failed AND NOT FileExists(ADirectory.FileName('refused.mp4')), 'An unknown track is refused');
+
+  // Filters are not lost by copying.
+  Convert:=Preset;
+  Convert.Speed:=2;
+  Settings.Convert:=Convert;
+  Joined:=TMediaJoin.Files([Fixture('film.mkv'), Fixture('film.mkv')], ADirectory.FileName('fast.mp4'), Settings);
+  Check(NOT Joined.Copied AND (Abs(Joined.Duration.Seconds - 6) < 0.06), 'Speed converts');
+end;
+
 var
   Directory: TMediaTestDirectory;
 begin
@@ -510,6 +777,8 @@ begin
       TestRange(Directory);
       TestFiles(Directory);
       TestBurnIn(Directory);
+      TestJoin(Directory);
+      TestJoinMatching(Directory);
     finally
       Directory.Free;
     end;

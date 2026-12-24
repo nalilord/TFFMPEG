@@ -9,6 +9,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Filters,
+  TFFmpeg.Media.Reader,
   TFFmpeg.Media.Tracks,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Internal.Native,
@@ -16,6 +17,44 @@ uses
   TFFmpeg.Media.Internal.Writer;
 
 type
+  TMediaExtraFeed = class;
+
+  // One further track of the output.
+  TMediaExtraOutput = class
+  private
+    FWriter: IMediaWriter;
+    FTracks: IMediaTrackOutput;
+    FIndex: Integer;
+  public
+    constructor Create(const AWriter: IMediaWriter);
+    procedure Start;
+    procedure Write(APacket: PAVPacket);
+    property Tracks: IMediaTrackOutput read FTracks;
+    property Index: Integer read FIndex write FIndex;
+  end;
+
+  TMediaExtraInfo = record
+    Stream: TMediaStreamInfo;
+    Language: String;
+    Disposition: Integer;
+  end;
+
+  // Implemented by internal readers that bring their own further tracks.
+  IMediaExtraSource = interface
+    ['{0E7B4C5D-3F0A-4B62-8D43-92C1A6E5F718}']
+    function ExtraSoundCount: Integer;
+    function ExtraSubtitleCount: Integer;
+    function ExtraSound(AIndex: Integer): TMediaExtraInfo;
+    function ExtraSubtitle(AIndex: Integer): TMediaExtraInfo;
+    // In the time of the main reader. It may return mrsTimedOut, meaning that
+    // the main reader has to go on first.
+    function OpenExtraSound(AIndex, ARate, AChannels: Integer): IMediaReader;
+    // Adds the track and returns its source.
+    function OpenExtraSubtitle(AIndex: Integer; const AWriter: IMediaWriter; ASpeed: Double; AOperation: TMediaOperation;
+      out AOutput: Integer; out ACopied: Boolean): TMediaExtraFeed;
+    procedure AddExtraFonts(const AOutput: IMediaTrackOutput; AOperation: TMediaOperation);
+  end;
+
   // What the conversion asks for besides its main picture and sound.
   TMediaExtraPlan = record
     // Empty when the application supplied the reader.
@@ -32,11 +71,12 @@ type
     Start: TMediaTime;
     Duration: TMediaTime;
     Speed: Double;
+    // Replaces the track selections; nil without.
+    Joined: IMediaExtraSource;
     TimeoutMilliseconds: Cardinal;
     function NeedsSource: Boolean;
   end;
 
-  TMediaExtraFeed = class;
   TMediaExtraFeeds = Array of TMediaExtraFeed;
 
   // The additional tracks of one conversion. They are read independently of the
@@ -64,6 +104,7 @@ type
     procedure OpenAudio(AOrigin: Int64; const ATotal: TMediaTime; const AEncoding: TMediaAudioEncoding);
     procedure OpenSubtitles(AOrigin: Int64);
     procedure OpenSubtitleFiles;
+    procedure OpenJoined(const ATotal: TMediaTime; const AEncoding: TMediaAudioEncoding);
     procedure AddFonts;
   public
     constructor Create(const APlan: TMediaExtraPlan; const AToken: IMediaCancellationToken);
@@ -88,6 +129,8 @@ type
     procedure Advance(ATime: Int64); virtual; abstract;
     // Where it goes on; the highest value at the end.
     function NextTime: Int64; virtual; abstract;
+    // The main tracks have ended.
+    procedure Conclude; virtual;
     procedure Finish; virtual; abstract;
   end;
 
@@ -113,7 +156,6 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Frames,
-  TFFmpeg.Media.Reader,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
@@ -126,20 +168,8 @@ const
   LEAD = 500000;
 
 type
-  // One track of the output.
-  TExtraOutput = class
-  private
-    FWriter: IMediaWriter;
-    FTracks: IMediaTrackOutput;
-    FIndex: Integer;
-  public
-    constructor Create(const AWriter: IMediaWriter);
-    procedure Start;
-    procedure Write(APacket: PAVPacket);
-  end;
-
   TPacketRoute = record
-    Output: TExtraOutput;
+    Output: TMediaExtraOutput;
     // Nil copies the packets with a shift.
     Subtitle: TMediaSubtitleTrack;
     Shift: Int64;
@@ -180,17 +210,22 @@ type
     FRange: TMediaAudioRange;
     FOperation: TMediaOperation;
     FCore: TMediaEncoderCore;
-    FOutput: TExtraOutput;
+    FOutput: TMediaExtraOutput;
     FTime: Int64;
     FEnded: Boolean;
     FFillStart: Boolean;
+    // The reader depends on the progress of the main tracks.
+    FFollows: Boolean;
+    FConcluded: Boolean;
     procedure Submit(const ABuffer: IMediaAudioBuffer);
   public
     constructor Create(const APlan: TMediaExtraPlan; const AStream: TMediaStreamInfo; AOrigin: Int64; const ATotal: TMediaTime;
-      const AEncoding: TMediaAudioEncoding; const AWriter: IMediaWriter; AOperation: TMediaOperation; const AToken: IMediaCancellationToken);
+      const AEncoding: TMediaAudioEncoding; const AWriter: IMediaWriter; AOperation: TMediaOperation; const AToken: IMediaCancellationToken;
+      AJoined: Integer = -1);
     destructor Destroy; override;
     procedure Advance(ATime: Int64); override;
     function NextTime: Int64; override;
+    procedure Conclude; override;
     procedure Finish; override;
   end;
 
@@ -229,7 +264,7 @@ begin
   Result:=(AudioTracks.Choice <> mtcNone) OR (SubtitleTracks.Choice <> mtcNone) OR (BurnIn.Enabled AND (BurnIn.SubtitleFile.Filename = ''));
 end;
 
-constructor TExtraOutput.Create(const AWriter: IMediaWriter);
+constructor TMediaExtraOutput.Create(const AWriter: IMediaWriter);
 begin
   inherited Create;
   FWriter:=AWriter;
@@ -237,12 +272,12 @@ begin
   FIndex:=-1;
 end;
 
-procedure TExtraOutput.Start;
+procedure TMediaExtraOutput.Start;
 begin
   FWriter.Start;
 end;
 
-procedure TExtraOutput.Write(APacket: PAVPacket);
+procedure TMediaExtraOutput.Write(APacket: PAVPacket);
 begin
   Start;
   FTracks.WriteTrack(APacket, FIndex);
@@ -277,28 +312,28 @@ end;
 
 function TPacketFeed.AddSubtitle(AStreamIndex: Integer; ACodec: TAVCodecID; const AWriter: IMediaWriter): Integer;
 var
-  Output: TExtraOutput;
+  Output: TMediaExtraOutput;
 begin
-  Output:=TExtraOutput.Create(AWriter);
+  Output:=TMediaExtraOutput.Create(AWriter);
   FRoutes[AStreamIndex].Output:=Output;
   FRoutes[AStreamIndex].Subtitle:=TMediaSubtitleTrack.Create(PPtrIdx(FInput.FormatContext.streams, AStreamIndex), ACodec,
-    Output.FTracks.GetFormat, FMap, Output.Write);
-  Output.FIndex:=Output.FTracks.AddTrack(FRoutes[AStreamIndex].Subtitle.Parameters, TMediaSubtitleTrack.TimeBase);
-  Result:=Output.FIndex;
+    Output.Tracks.GetFormat, FMap, Output.Write);
+  Output.Index:=Output.Tracks.AddTrack(FRoutes[AStreamIndex].Subtitle.Parameters, TMediaSubtitleTrack.TimeBase);
+  Result:=Output.Index;
 end;
 
 function TPacketFeed.AddCopy(AStreamIndex: Integer; const AWriter: IMediaWriter): Integer;
 var
-  Output: TExtraOutput;
+  Output: TMediaExtraOutput;
   Stream: PAVStream;
 begin
   Stream:=PPtrIdx(FInput.FormatContext.streams, AStreamIndex);
-  Output:=TExtraOutput.Create(AWriter);
+  Output:=TMediaExtraOutput.Create(AWriter);
   FRoutes[AStreamIndex].Output:=Output;
   FRoutes[AStreamIndex].Shift:=av_rescale_q(FMap.Origin, Microseconds, Stream.time_base);
   FRoutes[AStreamIndex].LastDTS:=AV_NOPTS_VALUE;
-  Output.FIndex:=Output.FTracks.AddTrack(Stream.codecpar, Stream.time_base);
-  Result:=Output.FIndex;
+  Output.Index:=Output.Tracks.AddTrack(Stream.codecpar, Stream.time_base);
+  Result:=Output.Index;
 end;
 
 procedure TPacketFeed.Prepare;
@@ -420,7 +455,8 @@ begin
 end;
 
 constructor TAudioFeed.Create(const APlan: TMediaExtraPlan; const AStream: TMediaStreamInfo; AOrigin: Int64; const ATotal: TMediaTime;
-  const AEncoding: TMediaAudioEncoding; const AWriter: IMediaWriter; AOperation: TMediaOperation; const AToken: IMediaCancellationToken);
+  const AEncoding: TMediaAudioEncoding; const AWriter: IMediaWriter; AOperation: TMediaOperation; const AToken: IMediaCancellationToken;
+  AJoined: Integer);
 var
   Settings: TMediaReaderSettings;
   Encoding: TMediaAudioEncoding;
@@ -442,6 +478,10 @@ begin
   Settings.AudioStreamIndex:=AStream.Index;
   Settings.SampleRate:=Rate;
   Settings.Channels:=Channels;
+  FFollows:=AJoined >= 0;
+  if FFollows then
+    FReader:=APlan.Joined.OpenExtraSound(AJoined, Rate, Channels)
+  else
   if APlan.UseURL then
     FReader:=TMediaReader.OpenURL(APlan.Source, Settings, AToken)
   else
@@ -472,13 +512,13 @@ begin
       Limit:=TMediaTime.FromMicroseconds(Round(Limit.Microseconds / APlan.Speed));
   end;
   FRange.Open(Start, Limit, Rate);
-  FOutput:=TExtraOutput.Create(AWriter);
+  FOutput:=TMediaExtraOutput.Create(AWriter);
   FCore:=TMediaEncoderCore.CreateAudio(Encoding, mwtPreserve,
-    (FOutput.FTracks.GetFormat.flags AND AVFMT_GLOBALHEADER) <> 0, FOperation, FOutput.Write);
+    (FOutput.Tracks.GetFormat.flags AND AVFMT_GLOBALHEADER) <> 0, FOperation, FOutput.Write);
   FCore.OnStart:=FOutput.Start;
-  FOutput.FIndex:=FOutput.FTracks.AddEncoder(FCore.Context);
+  FOutput.Index:=FOutput.Tracks.AddEncoder(FCore.Context);
   // MP4 cannot store both a late start and AAC's trimmed priming.
-  FFillStart:=(FCore.Context.codec_id = AV_CODEC_ID_AAC) AND IsMovieMuxer(UTF8PtrToString(FOutput.FTracks.GetFormat.name));
+  FFillStart:=(FCore.Context.codec_id = AV_CODEC_ID_AAC) AND IsMovieMuxer(UTF8PtrToString(FOutput.Tracks.GetFormat.name));
 end;
 
 destructor TAudioFeed.Destroy;
@@ -536,7 +576,13 @@ begin
           Exit;
         end;
       mrsCancelled: raise EMediaCancelled.Create('Convert sound track');
-      mrsTimedOut: raise EMediaTimedOut.Create('Convert sound track');
+      mrsTimedOut:
+        begin
+          if NOT FFollows then
+            raise EMediaTimedOut.Create('Convert sound track');
+          FEnded:=FConcluded;
+          Exit;
+        end;
     end;
     Buffer:=FRange.Clip(Sample AS IMediaAudioBuffer);
     if Assigned(Buffer) then
@@ -552,12 +598,21 @@ begin
     Result:=High(Int64);
 end;
 
+procedure TAudioFeed.Conclude;
+begin
+  FConcluded:=True;
+end;
+
 procedure TAudioFeed.Finish;
 begin
   if FCore.HasInput then
     FCore.Finish
   else
-    PostMediaMessage(mmlWarning, 'Sound track ' + IntToStr(FOutput.FIndex) + ' is empty in this range');
+    PostMediaMessage(mmlWarning, 'Sound track ' + IntToStr(FOutput.Index) + ' is empty in this range');
+end;
+
+procedure TMediaExtraFeed.Conclude;
+begin
 end;
 
 constructor TMediaExtraTracks.Create(const APlan: TMediaExtraPlan; const AToken: IMediaCancellationToken);
@@ -723,7 +778,7 @@ var
   begin
     Target:=Output.GetStream(Output.MainTrack(AKind));
     SetTag(Target, 'language', AStream.Language);
-    if AKeepTitles OR ((AKind = mkAudio) AND (FPlan.AudioTracks.Choice <> mtcNone)) then
+    if AKeepTitles OR ((AKind = mkAudio) AND ((FPlan.AudioTracks.Choice <> mtcNone) OR Assigned(FPlan.Joined))) then
       SetTag(Target, 'title', StreamTag(AStream, 'title'));
     Report(AKind, mtaConverted, AStream.Index, Target.index, '', ACodec, AStream.Language, '');
   end;
@@ -742,7 +797,48 @@ begin
   end;
   OpenAudio(AOrigin.Microseconds, ATotal, AEncoding);
   OpenSubtitles(AOrigin.Microseconds);
+  if Assigned(FPlan.Joined) then
+    OpenJoined(ATotal, AEncoding);
   OpenSubtitleFiles;
+end;
+
+procedure TMediaExtraTracks.OpenJoined(const ATotal: TMediaTime; const AEncoding: TMediaAudioEncoding);
+const
+  ACTIONS: Array[Boolean] of TMediaTrackAction = (mtaConverted, mtaCopied);
+var
+  Output: IMediaTrackOutput;
+  Info: TMediaExtraInfo;
+  Feed: TMediaExtraFeed;
+  Target: PAVStream;
+  I, Index: Integer;
+  Copied, Styled: Boolean;
+begin
+  Output:=FWriter AS IMediaTrackOutput;
+  for I:=0 to FPlan.Joined.ExtraSoundCount - 1 do
+  begin
+    Info:=FPlan.Joined.ExtraSound(I);
+    Feed:=TAudioFeed.Create(FPlan, Info.Stream, 0, ATotal, AEncoding, FWriter, FOperation, FToken, I);
+    AddFeed(Feed);
+    Target:=Output.GetStream(TAudioFeed(Feed).FOutput.Index);
+    Target.disposition:=Info.Disposition AND NOT AV_DISPOSITION_DEFAULT;
+    SetTag(Target, 'language', Info.Language);
+    SetTag(Target, 'title', StreamTag(Info.Stream, 'title'));
+    Report(mkAudio, mtaConverted, -1, Target.index, '', TAudioFeed(Feed).FCore.CodecName, Info.Language, '');
+  end;
+  Styled:=False;
+  for I:=0 to FPlan.Joined.ExtraSubtitleCount - 1 do
+  begin
+    Info:=FPlan.Joined.ExtraSubtitle(I);
+    AddFeed(FPlan.Joined.OpenExtraSubtitle(I, FWriter, FPlan.Speed, FOperation, Index, Copied));
+    Target:=Output.GetStream(Index);
+    Target.disposition:=Info.Disposition;
+    SetTag(Target, 'language', Info.Language);
+    SetTag(Target, 'title', StreamTag(Info.Stream, 'title'));
+    Styled:=Styled OR (Target.codecpar.codec_id = AV_CODEC_ID_ASS) OR (Target.codecpar.codec_id = AV_CODEC_ID_SSA);
+    Report(mkSubtitle, ACTIONS[Copied], -1, Index, '', UTF8PtrToString(avcodec_get_name(Target.codecpar.codec_id)), Info.Language, '');
+  end;
+  if Styled then
+    FPlan.Joined.AddExtraFonts(Output, FOperation);
 end;
 
 procedure TMediaExtraTracks.OpenAudio(AOrigin: Int64; const ATotal: TMediaTime; const AEncoding: TMediaAudioEncoding);
@@ -796,7 +892,7 @@ begin
       end;
       Feed:=TAudioFeed.Create(FPlan, Stream, AOrigin, ATotal, AEncoding, FWriter, FOperation, FToken);
       AddFeed(Feed);
-      Index:=Feed.FOutput.FIndex;
+      Index:=Feed.FOutput.Index;
       Report(mkAudio, mtaConverted, Stream.Index, Index, '', Feed.FCore.CodecName, Stream.Language, '');
     end;
     Target:=Output.GetStream(Index);
@@ -933,6 +1029,8 @@ var
   Time: Int64;
   I: Integer;
 begin
+  for I:=0 to Length(FFeeds) - 1 do
+    FFeeds[I].Conclude;
   // The rest may be longer than the main tracks; stay interleaved.
   repeat
     Time:=High(Int64);

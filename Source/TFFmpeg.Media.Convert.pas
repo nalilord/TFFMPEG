@@ -795,11 +795,15 @@ var
 
   function ExtraPlan: TMediaExtraPlan;
   var
+    Extra: IMediaExtraSource;
     I: Integer;
   begin
     Result:=Default(TMediaExtraPlan);
     if NOT Assigned(AReader) then
-      Result.Source:=ASource;
+      Result.Source:=ASource
+    else
+    if Supports(AReader, IMediaExtraSource, Extra) then
+      Result.Joined:=Extra;
     Result.UseURL:=AUseURL;
     Result.Input:=ASettings.Input;
     Result.AudioTracks:=ASettings.AudioTracks;

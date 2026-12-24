@@ -28,6 +28,8 @@ type
     // The range, from the presentation start.
     Start: Int64;
     Length: Int64;
+    // Where the range begins in the output, before the speed applies.
+    Base: Int64;
     Speed: Double;
     class function Create(AOrigin: Int64; const AStart, ADuration: TMediaTime; ASpeed: Double): TMediaTimeMap; static;
     function Time(ASource: Int64): Int64;
@@ -80,6 +82,8 @@ type
     destructor Destroy; override;
     // The codec in which the container takes this stream, NONE with a reason.
     class function TargetCodec(AStream: PAVStream; AFormat: PAVOutputFormat; out AReason: String): TAVCodecID; static;
+    // The container's usual text format, NONE without one.
+    class function TextCodec(AFormat: PAVOutputFormat): TAVCodecID; static;
     class function TimeBase: TAVRational; static;
     procedure Submit(APacket: PAVPacket);
     // No further text begins before this output time.
@@ -88,6 +92,8 @@ type
     property Parameters: PAVCodecParameters read FParameters;
     property Copied: Boolean read GetCopied;
     property Written: Int64 read FWritten;
+    // In milliseconds; continues the times of a previous track.
+    property LastTime: Int64 read FLast write FLast;
   end;
 
   // Drawable copy of a subtitle stream in the time of the output, with its
@@ -183,7 +189,7 @@ end;
 
 function TMediaTimeMap.Time(ASource: Int64): Int64;
 begin
-  Result:=ASource - Origin - Start;
+  Result:=Base + ASource - Origin - Start;
   if Speed <> 1 then
     Result:=Round(Result / Speed);
 end;
@@ -191,23 +197,27 @@ end;
 function TMediaTimeMap.Finish: Int64;
 begin
   Result:=Length;
-  if (Result <> High(Int64)) AND (Speed <> 1) then
+  if Result = High(Int64) then
+    Exit;
+  Result:=Base + Length;
+  if Speed <> 1 then
     Result:=Round(Result / Speed);
 end;
 
 function TMediaTimeMap.Cut(var AStart, AEnd: Int64): Boolean;
 var
-  Limit: Int64;
+  First, Limit: Int64;
 begin
+  First:=Time(Origin + Start);
   Limit:=Finish;
   AStart:=Time(AStart);
   AEnd:=Time(AEnd);
-  if AStart < 0 then
+  if AStart < First then
   begin
     // Also drops entries without a duration.
-    if AEnd <= 0 then
+    if AEnd <= First then
       Exit(False);
-    AStart:=0;
+    AStart:=First;
   end;
   if AEnd > Limit then
     AEnd:=Limit;
@@ -220,27 +230,35 @@ begin
   Result.den:=1000;
 end;
 
-class function TMediaSubtitleTrack.TargetCodec(AStream: PAVStream; AFormat: PAVOutputFormat; out AReason: String): TAVCodecID;
+function HoldsSubtitles(AFormat: PAVOutputFormat; ACodec: TAVCodecID): Boolean;
+begin
+  // Unlike for sound, an undeclared codec would only be stored as private data.
+  Result:=avformat_query_codec(AFormat, ACodec, 0) > 0;
+  if String(AFormat.name) = 'mpegts' then
+    Result:=(ACodec = AV_CODEC_ID_DVB_SUBTITLE) OR (ACodec = AV_CODEC_ID_DVB_TELETEXT);
+end;
+
+class function TMediaSubtitleTrack.TextCodec(AFormat: PAVOutputFormat): TAVCodecID;
 const
   TEXT_CODECS: Array[0..3] of TAVCodecID = (AV_CODEC_ID_SUBRIP, AV_CODEC_ID_ASS, AV_CODEC_ID_WEBVTT, AV_CODEC_ID_MOV_TEXT);
+var
+  I: Integer;
+begin
+  for I:=0 to High(TEXT_CODECS) do
+    if HoldsSubtitles(AFormat, TEXT_CODECS[I]) AND Assigned(avcodec_find_encoder(TEXT_CODECS[I])) then
+      Exit(TEXT_CODECS[I]);
+  Result:=AV_CODEC_ID_NONE;
+end;
+
+class function TMediaSubtitleTrack.TargetCodec(AStream: PAVStream; AFormat: PAVOutputFormat; out AReason: String): TAVCodecID;
 var
   Source: TAVCodecID;
   Descriptor: PAVCodecDescriptor;
   CodecName: String;
-  I: Integer;
-
-  function Holds(ACodec: TAVCodecID): Boolean;
-  begin
-    // Unlike for sound, an undeclared codec would only be stored as private data.
-    Result:=avformat_query_codec(AFormat, ACodec, 0) > 0;
-    if String(AFormat.name) = 'mpegts' then
-      Result:=(ACodec = AV_CODEC_ID_DVB_SUBTITLE) OR (ACodec = AV_CODEC_ID_DVB_TELETEXT);
-  end;
-
 begin
   AReason:='';
   Source:=AStream.codecpar.codec_id;
-  if Holds(Source) then
+  if HoldsSubtitles(AFormat, Source) then
     Exit(Source);
   Result:=AV_CODEC_ID_NONE;
   CodecName:=UTF8PtrToString(avcodec_get_name(Source));
@@ -255,10 +273,9 @@ begin
     AReason:='there is no decoder for ' + CodecName;
     Exit;
   end;
-  for I:=0 to High(TEXT_CODECS) do
-    if Holds(TEXT_CODECS[I]) AND Assigned(avcodec_find_encoder(TEXT_CODECS[I])) then
-      Exit(TEXT_CODECS[I]);
-  AReason:='the ' + UTF8PtrToString(AFormat.name) + ' container does not support text subtitles';
+  Result:=TextCodec(AFormat);
+  if Result = AV_CODEC_ID_NONE then
+    AReason:='the ' + UTF8PtrToString(AFormat.name) + ' container does not support text subtitles';
 end;
 
 constructor TMediaSubtitleTrack.Create(AStream: PAVStream; ACodec: TAVCodecID; AFormat: PAVOutputFormat; const AMap: TMediaTimeMap;

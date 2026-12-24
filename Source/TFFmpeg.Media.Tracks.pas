@@ -111,6 +111,10 @@ type
   end;
   TMediaConvertedTracks = Array of TMediaConvertedTrack;
 
+// Compares codes with two or three letters, without the region. An empty code
+// is the undetermined language, und.
+function SameLanguage(const ALeft, ARight: String): Boolean;
+
 implementation
 
 uses
