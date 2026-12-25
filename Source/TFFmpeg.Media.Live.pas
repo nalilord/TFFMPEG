@@ -12,7 +12,8 @@ type
   // Sends files to a udp, rtp, srt, tcp, rtmp, rtmps, http or https address in real
   // time, one after another without a gap. Files that suit the protocol are sent
   // as they are, others are encoded. The call returns when everything is sent;
-  // use the token to stop earlier. A lost connection raises an error.
+  // use the token to stop earlier. A lost connection is restored, see
+  // TMediaNetworkSettings.ReconnectMilliseconds.
   TMediaLive = class sealed
   public
     // H.264 and AAC at a bitrate for the picture size, with a keyframe at least every

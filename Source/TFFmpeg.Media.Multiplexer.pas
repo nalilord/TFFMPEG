@@ -158,6 +158,7 @@ type
   IMediaMultiplexer = interface
     ['{4F8D2B6C-0A5E-4917-8C3D-6E9F1A7B5CBB}']
     function GetState: TMediaWriterState;
+    function GetConnected: Boolean;
     // MPEG-TS only. Once a program exists, every track must belong to one.
     function AddProgram(AServiceID: Integer; const AName: String = ''; const AProvider: String = ''): IMediaProgram;
     // Connects the encoder to the new track.
@@ -170,6 +171,9 @@ type
     procedure Finish;
     procedure Abort;
     property State: TMediaWriterState read GetState;
+    // False before the start, after the end and while a lost connection is being
+    // restored; packets are then dropped or, unless sent in real time, wait.
+    property Connected: Boolean read GetConnected;
   end;
 
   TMediaMultiplexer = class sealed

@@ -84,6 +84,7 @@ type
     constructor Create(const ASettings: TMediaMultiplexerSettings; const AToken: IMediaCancellationToken);
     destructor Destroy; override;
     function GetState: TMediaWriterState;
+    function GetConnected: Boolean;
     function AddProgram(AServiceID: Integer; const AName: String = ''; const AProvider: String = ''): IMediaProgram;
     function AddTrack(const AEncoder: IMediaEncoder): IMediaTrack; overload;
     function AddTrack(const AEncoder: IMediaEncoder; const ASettings: TMediaTrackSettings): IMediaTrack; overload;
@@ -291,7 +292,7 @@ begin
       begin
         AllocateNetwork(FOutput, FMuxer, AName, FSettings.Network);
         FPacer:=TMediaPacer.Create(FOperation, AName, FSettings.Network);
-        FOutput.OnPace:=FPacer.Wait;
+        FOutput.Connection:=FPacer;
       end;
   end;
   SetMetadata(FOutput.FormatContext.metadata, FSettings.Metadata);
@@ -310,6 +311,11 @@ end;
 function TMuxSession.GetState: TMediaWriterState;
 begin
   Result:=FState;
+end;
+
+function TMuxSession.GetConnected: Boolean;
+begin
+  Result:=(FState = mwsWriting) AND NOT FOutput.Offline;
 end;
 
 function TMuxSession.AddProgram(AServiceID: Integer; const AName, AProvider: String): IMediaProgram;

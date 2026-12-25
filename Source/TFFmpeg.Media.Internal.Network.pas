@@ -8,8 +8,8 @@ uses
   TFFmpeg.Media.Internal.Native;
 
 type
-  // Holds packets back until they are due. Borrows the operation.
-  TMediaPacer = class
+  // Holds packets back until they are due and restores the connection. Borrows the operation.
+  TMediaPacer = class(TOutputConnection)
   private
     FOperation: TMediaOperation;
     FStarted: Boolean;
@@ -18,11 +18,22 @@ type
     FLate: Boolean;
     FRealtime: Boolean;
     FLinger: Cardinal;
+    FReconnect: Int64;
+    FDelay: Int64;
+    FOffline: Boolean;
+    FLostAt: UInt64;
+    FNextAttempt: UInt64;
+    // How late the last packet was, and where sending continues after an outage.
+    FLag: Int64;
+    FResume: Int64;
     procedure Sleep(AMilliseconds: Int64);
   public
     constructor Create(AOperation: TMediaOperation; const AURL: String; const ASettings: TMediaNetworkSettings);
-    // Microseconds of media time.
-    procedure Wait(ATime: Int64);
+    procedure Pace(ATime: Int64); override;
+    function Lost(ACode: Integer): Boolean; override;
+    function WantsAttempt: Boolean; override;
+    function Attempted(ACode: Integer): Boolean; override;
+    function Outdated(ATime: Int64): Boolean; override;
     // SRT drops what it has not delivered when it closes.
     procedure Drain;
   end;
@@ -59,6 +70,7 @@ const
   TS_SEND_AHEAD = 700000;
   SLICE_MILLISECONDS = 10;
   LATE_MICROSECONDS = 2000000;
+  DEFAULT_RETRY_DELAY = 1000;
 
 function Scheme(const AURL: String): String;
 begin
@@ -215,6 +227,11 @@ begin
   inherited Create;
   FOperation:=AOperation;
   FRealtime:=ASettings.Realtime;
+  FResume:=Low(Int64);
+  FReconnect:=ASettings.ReconnectMilliseconds;
+  FDelay:=ASettings.RetryDelayMilliseconds;
+  if FDelay = 0 then
+    FDelay:=DEFAULT_RETRY_DELAY;
   if Scheme(AURL) = 'srt' then
     FLinger:=ASettings.LatencyMilliseconds + 500;
 end;
@@ -237,7 +254,7 @@ begin
   FOperation.RestartTimeout;
 end;
 
-procedure TMediaPacer.Wait(ATime: Int64);
+procedure TMediaPacer.Pace(ATime: Int64);
 var
   Early: Int64;
 begin
@@ -250,13 +267,62 @@ begin
     FFirst:=ATime;
   end;
   Early:=ATime - FFirst - Int64(MediaClock - FClock) * 1000;
-  if (Early < -LATE_MICROSECONDS) AND NOT FLate then
+  if NOT FOffline AND (ATime >= FResume) then
+  begin
+    FLag:=0;
+    if Early < 0 then
+      FLag:=-Early;
+  end;
+  // An outage has its own message and is no lack of speed.
+  if (FLag > LATE_MICROSECONDS) AND NOT FLate then
   begin
     FLate:=True;
     PostMediaMessage(mmlWarning, 'Sending is more than 2 s behind; encoding or the connection is too slow for real time');
   end;
   if Early >= 1000 then
     Sleep(Early DIV 1000);
+end;
+
+function TMediaPacer.Lost(ACode: Integer): Boolean;
+begin
+  if FReconnect = 0 then
+    Exit(False);
+  // A stalled write is a lost connection too; only cancelling ends the operation.
+  FOperation.RestartTimeout;
+  FOperation.Check('Send');
+  FOffline:=True;
+  FLostAt:=MediaClock;
+  FNextAttempt:=FLostAt;
+  PostMediaMessage(mmlWarning, 'Connection lost, trying to restore it: ' + OutputErrorText(ACode));
+  Result:=True;
+end;
+
+function TMediaPacer.WantsAttempt: Boolean;
+begin
+  // Without a schedule nothing may be left out, so the sender waits.
+  if NOT FRealtime AND (MediaClock < FNextAttempt) then
+    Sleep(Int64(FNextAttempt - MediaClock));
+  Result:=MediaClock >= FNextAttempt;
+  FOperation.RestartTimeout;
+end;
+
+function TMediaPacer.Attempted(ACode: Integer): Boolean;
+begin
+  FOperation.RestartTimeout;
+  FOperation.Check('Restore connection');
+  FNextAttempt:=MediaClock + UInt64(FDelay);
+  if ACode < 0 then
+    Exit((FReconnect < 0) OR (Int64(MediaClock - FLostAt) < FReconnect));
+  FOffline:=False;
+  if FRealtime AND FStarted then
+    FResume:=FFirst + Int64(MediaClock - FClock) * 1000 - FLag;
+  PostMediaMessage(mmlWarning, 'Connection restored after ' + IntToStr((MediaClock - FLostAt) DIV 1000) + ' s');
+  Result:=True;
+end;
+
+function TMediaPacer.Outdated(ATime: Int64): Boolean;
+begin
+  Result:=ATime < FResume;
 end;
 
 procedure TMediaPacer.Drain;

@@ -51,11 +51,13 @@ type
     FLast: UInt64;
     FFirst: UInt64;
     FLimit: Integer;
+    FAgain: Boolean;
     FError: String;
+    procedure Receive;
   protected
     procedure Execute; override;
   public
-    constructor Create(const AURL: String; AListen: Boolean; ALimit: Integer = 0);
+    constructor Create(const AURL: String; AListen: Boolean; ALimit: Integer = 0; AAgain: Boolean = False);
     destructor Destroy; override;
     function Expired: Boolean;
     // Waits for the end and returns the received bytes.
@@ -111,11 +113,12 @@ begin
   Result:=Ord(TReceiver(AOpaque).Expired);
 end;
 
-constructor TReceiver.Create(const AURL: String; AListen: Boolean; ALimit: Integer);
+constructor TReceiver.Create(const AURL: String; AListen: Boolean; ALimit: Integer; AAgain: Boolean);
 begin
   FURL:=AURL;
   FListen:=AListen;
   FLimit:=ALimit;
+  FAgain:=AAgain;
   FData:=TMemoryStream.Create;
   FOpened:=MediaClock;
   inherited Create(False);
@@ -135,6 +138,20 @@ begin
 end;
 
 procedure TReceiver.Execute;
+begin
+  Receive;
+  if NOT FAgain OR (FError <> '') then
+    Exit;
+  // Hung up at the limit; be away for a while, then take what comes.
+  Sleep(1200);
+  FData.Clear;
+  FLimit:=0;
+  FFirst:=0;
+  FLast:=0;
+  Receive;
+end;
+
+procedure TReceiver.Receive;
 var
   Options: PAVDictionary;
   Context: PAVIOContext;
@@ -234,7 +251,8 @@ function NextAddress(const AProtocol: String): String;
 begin
   EnterCriticalSection(Lock);
   try
-    Inc(Port);
+    // RTP takes the next port as well.
+    Inc(Port, 3);
     Result:=AProtocol + '://127.0.0.1:' + IntToStr(Port);
   finally
     LeaveCriticalSection(Lock);
@@ -504,13 +522,27 @@ var
   Started: UInt64;
 begin
   // The receiver hangs up early.
+  Network:=TMediaNetworkSettings.Live;
+  Network.ReconnectMilliseconds:=0;
   Address:=NextAddress('tcp');
   Receiver:=TReceiver.Create(Address, True, 20000);
   try
     Sleep(400);
     Started:=MediaClock;
-    Send(Address, TMediaLive.DefaultSettings, mecInputOutput, 'Hang-up');
+    Send(Address, WithNetwork(Network), mecInputOutput, 'Hang-up');
     Check(MediaClock - Started < 3900, 'A lost connection was noticed only at the end');
+  finally
+    Receiver.Free;
+  end;
+
+  // It never comes back.
+  Address:=NextAddress('tcp');
+  Network.ReconnectMilliseconds:=500;
+  Network.Realtime:=False;
+  Receiver:=TReceiver.Create(Address, True, 20000);
+  try
+    Sleep(400);
+    Send(Address, WithNetwork(Network), mecInputOutput, 'Given up');
   finally
     Receiver.Free;
   end;
@@ -552,12 +584,156 @@ begin
   Send(NextAddress('udp'), WithNetwork(Network), mecInvalidSettings, 'Wrong scope');
 end;
 
+// The receiver hangs up early and is back after 1.2 seconds.
+procedure TestReconnect(const AProtocol, APath: String);
+var
+  Receiver: TReceiver;
+  Reader: IMediaPacketReader;
+  Packet: IMediaPacket;
+  Address, Filename: String;
+  Started, Elapsed: UInt64;
+  Pictures: Integer;
+begin
+  Address:=NextAddress(AProtocol) + APath;
+  Filename:=Directory.FileName('reconnected-' + AProtocol + '.bin');
+  Receiver:=TReceiver.Create(Address, True, 15000, True);
+  try
+    Sleep(400);
+    Started:=MediaClock;
+    TMediaLive.SendFiles([Fixture('remux.mp4'), Fixture('remux.mp4')], Address, TMediaLive.DefaultSettings);
+    Elapsed:=MediaClock - Started;
+    Receiver.Complete(Filename);
+    Report('reconnected ' + AProtocol + ': sent in ' + IntToStr(Elapsed) + ' ms, received over ' + IntToStr(Receiver.Milliseconds) + ' ms again');
+    Check((Elapsed > 7500) AND (Elapsed < 11000), 'An outage must not shift the schedule');
+    Check(Receiver.Milliseconds > 2500, 'Too little arrived after the outage');
+    Reader:=TMediaPacketReader.OpenFile(Filename);
+    Pictures:=0;
+    while Reader.ReadPacket(Packet) = mrsSample do
+      if Packet.Format.Kind = mkVideo then
+      begin
+        if Pictures = 0 then
+        begin
+          Check(Packet.Keyframe, 'Sending must continue with a keyframe');
+          Check(Packet.PresentationTime.Seconds < 3, 'Time must start again');
+        end;
+        Inc(Pictures);
+      end;
+    Check((Pictures > 60) AND (Pictures < 180), 'Wrong number of pictures after the outage: ' + IntToStr(Pictures));
+  finally
+    Receiver.Free;
+  end;
+end;
+
+procedure TestReconnectTCP;
+begin
+  TestReconnect('tcp', '');
+end;
+
+procedure TestReconnectRTMP;
+begin
+  TestReconnect('rtmp', '/live/key');
+end;
+
+procedure TestReconnectSRT;
+begin
+  if TMediaCapabilities.HasOutputProtocol('srt') then
+    TestReconnect('srt', '');
+end;
+
+// Constant rate fills time with null packets, which must not make up for the time
+// before the outage. Programs, names and PIDs must survive.
+procedure TestReconnectConstant;
+const
+  RATE = 1000000;
+var
+  Receiver: TReceiver;
+  Settings: TMediaMultiplexerSettings;
+  Broadcast: TMediaBroadcastSettings;
+  Mux: IMediaMultiplexer;
+  Service: IMediaProgram;
+  Reader: IMediaPacketReader;
+  Packet: IMediaPacket;
+  Track: IMediaTrack;
+  Info: TMediaInfo;
+  Address, Filename: String;
+  Index: Integer;
+  WasOffline: Boolean;
+begin
+  Address:=NextAddress('tcp');
+  Filename:=Directory.FileName('constant.ts');
+  Settings:=TMediaMultiplexerSettings.Create(mcfMPEGTS);
+  Broadcast:=TMediaBroadcastSettings.DVB(77, 1234, 'Network');
+  Broadcast.MuxRate:=RATE;
+  Settings.Broadcast:=Broadcast;
+  Settings.Network:=TMediaNetworkSettings.Live;
+  Receiver:=TReceiver.Create(Address, True, 80000, True);
+  try
+    Sleep(400);
+    Mux:=TMediaMultiplexer.CreateURL(Address, Settings);
+    Service:=Mux.AddProgram(4711, 'Service');
+    Reader:=TMediaPacketReader.OpenFile(Fixture('remux.mp4'));
+    Index:=TMediaProbe.SelectStream(Reader.Info, mkVideo);
+    Track:=Service.AddTrack(Reader.Formats[Index], 300);
+    WasOffline:=False;
+    while Reader.ReadPacket(Packet) = mrsSample do
+      if Packet.StreamIndex = Index then
+      begin
+        Track.SubmitPacket(Packet);
+        WasOffline:=WasOffline OR NOT Mux.Connected;
+      end;
+    Check(WasOffline AND Mux.Connected, 'The multiplexer must tell its connection');
+    Mux.Finish;
+    Receiver.Complete(Filename);
+    Report('reconnected constant rate: ' + IntToStr(Receiver.FData.Size) + ' bytes over ' + IntToStr(Receiver.Milliseconds) + ' ms');
+    Check(Receiver.FData.Size < (Receiver.Milliseconds + 1500) * RATE DIV 8000, 'Null packets made up for lost time');
+    Info:=TMediaProbe.ProbeFile(Filename, TMediaInputSettings.Default);
+    Check((Length(Info.Streams) = 1) AND (Info.Streams[0].Kind = mkVideo), 'The track must survive');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+// Without a schedule the sender waits and loses only what was under way.
+procedure TestReconnectWaiting;
+var
+  Receiver: TReceiver;
+  Network: TMediaNetworkSettings;
+  Sources: TMediaStrings;
+  Address, Filename: String;
+  Started: UInt64;
+  I: Integer;
+begin
+  Address:=NextAddress('tcp');
+  Filename:=Directory.FileName('waited.ts');
+  Network:=TMediaNetworkSettings.Live;
+  Network.Realtime:=False;
+  // More than the buffers of the connection hold.
+  SetLength(Sources, 100);
+  for I:=0 to High(Sources) do
+    Sources[I]:=Fixture('remux.mp4');
+  Receiver:=TReceiver.Create(Address, True, 15000, True);
+  try
+    Sleep(400);
+    Started:=MediaClock;
+    TMediaLive.SendFiles(Sources, Address, WithNetwork(Network));
+    Report('reconnected without schedule: ' + IntToStr(MediaClock - Started) + ' ms');
+    Check(MediaClock - Started > 900, 'The sender must wait for the receiver');
+    Receiver.Complete(Filename);
+    I:=CountPackets(Filename, mkVideo);
+    Report('  pictures: ' + IntToStr(I) + ' of ' + IntToStr(100 * CountPackets(Fixture('remux.mp4'), mkVideo)));
+    Check(I > 2000, 'Too much was lost');
+  finally
+    Receiver.Free;
+  end;
+end;
+
 procedure RunTogether;
 const
-  TESTS: Array[0..8] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
-    TestMultiplexer, TestEncoded);
+  TESTS: Array[0..13] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
+    TestMultiplexer, TestEncoded, TestReconnectTCP, TestReconnectRTMP,
+    TestReconnectSRT, TestReconnectConstant, TestReconnectWaiting);
 var
-  Threads: Array[0..8] of TTestThread;
+  Threads: Array[0..13] of TTestThread;
   Error: String;
   I: Integer;
 begin
@@ -590,7 +766,7 @@ begin
     finally
       Directory.Free;
     end;
-    WriteLn('PASS: live sending over UDP, RTP, TCP, HTTP, SRT and RTMP, real time, listening, encryption, errors and cancellation');
+    WriteLn('PASS: live sending over UDP, RTP, TCP, HTTP, SRT and RTMP, real time, listening, encryption, reconnecting, errors and cancellation');
   except
     on E: Exception do
     begin

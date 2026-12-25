@@ -5,6 +5,10 @@ interface
 uses
   TFFmpeg.Media.Types;
 
+const
+  // For ReconnectMilliseconds.
+  MEDIA_RECONNECT_FOREVER = -1;
+
 type
   // How to send to a udp, rtp, srt, tcp, rtmp, rtmps, http or https address.
   // Settings that the protocol does not know are refused.
@@ -19,11 +23,13 @@ type
     FStreamID: String;
     FTimeToLive: Integer;
     FLocalAddress: String;
+    FReconnectMilliseconds: Integer;
+    FRetryDelayMilliseconds: Integer;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
   public
-    // Sends at playback speed.
+    // Sends at playback speed and tries for a minute to restore a lost connection.
     class function Live: TMediaNetworkSettings; static;
     procedure Validate;
     // The destination is an address instead of a filename.
@@ -45,6 +51,14 @@ type
     property TimeToLive: Integer read FTimeToLive write FTimeToLive;
     // Network interface to use with udp.
     property LocalAddress: String read FLocalAddress write FLocalAddress;
+    // How long to try to restore a lost connection. Zero fails at once and
+    // MEDIA_RECONNECT_FOREVER tries until cancelled. The first connection must
+    // succeed. In real time the media runs on meanwhile and continues at a
+    // keyframe; otherwise the sender waits. Times start at zero again.
+    property ReconnectMilliseconds: Integer read FReconnectMilliseconds write FReconnectMilliseconds;
+    // Between two attempts; zero means one second. The operation timeout limits
+    // each attempt.
+    property RetryDelayMilliseconds: Integer read FRetryDelayMilliseconds write FRetryDelayMilliseconds;
     // Raw protocol options with the scope mosProtocol, for everything else.
     property Options: TMediaOptions read GetOptions write SetOptions;
   end;
@@ -64,6 +78,7 @@ begin
   Result:=Default(TMediaNetworkSettings);
   Result.FEnabled:=True;
   Result.FRealtime:=True;
+  Result.FReconnectMilliseconds:=60000;
 end;
 
 function TMediaNetworkSettings.GetOptions: TMediaOptions;
@@ -83,6 +98,8 @@ begin
   if (FPacketBytes < 0) OR (FPacketBytes > 65507) OR (FLatencyMilliseconds < 0) OR (FLatencyMilliseconds > 60000) OR (FTimeToLive < 0) OR
     (FTimeToLive > 255) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'Packets hold up to 65507 bytes, latency is up to 60 s and hops up to 255');
+  if (FReconnectMilliseconds < MEDIA_RECONNECT_FOREVER) OR (FRetryDelayMilliseconds < 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'Reconnect times must not be negative');
   if (FPassphrase <> '') AND ((Length(FPassphrase) < 10) OR (Length(FPassphrase) > 79)) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'An SRT passphrase needs 10 to 79 characters');
   if Pos(#0, FPassphrase + FStreamID + FLocalAddress) > 0 then

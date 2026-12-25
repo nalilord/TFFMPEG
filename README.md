@@ -373,12 +373,25 @@ Settings.Convert:=Convert;
 `PacketBytes`, `TimeToLive` and `LocalAddress` serve UDP and multicast, and `Options`
 passes anything else to the protocol. `Output.TimeoutMilliseconds` limits every
 connection step and stalled write, also the wait for a caller; zero waits until
-cancelled. A lost connection raises an error and is not reopened. With UDP and RTP
+cancelled. With UDP and RTP
 nobody notices whether anyone receives. `TMediaCapabilities.HasOutputProtocol('srt')`
 tells whether the installed runtime has a protocol; small builds often lack SRT.
 
+The first connection must succeed. If it is lost later, it is restored for up to a
+minute, or as long as you like:
+
+```pascal
+Network.ReconnectMilliseconds:=MEDIA_RECONNECT_FOREVER;   // zero fails at once
+Network.RetryDelayMilliseconds:=2000;
+```
+
+The files run on meanwhile, so that the schedule holds, and sending continues at the
+next keyframe with times from zero. A warning message reports the loss and the return.
+Without `Realtime` the sender waits instead and loses only what was under way. If the
+files end while the connection is lost, an error is raised.
+
 `TMediaMultiplexerSettings.Network` does the same for your own tracks with
-`CreateURL`, and the `Network` property of the remux and writer settings makes their
+`CreateURL`, where `Connected` tells the current state, and the `Network` property of the remux and writer settings makes their
 destination an address. Set `Network.Realtime` to `False` for sources that are live
 already, such as a camera.
 

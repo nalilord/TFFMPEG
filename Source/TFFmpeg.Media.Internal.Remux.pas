@@ -615,7 +615,7 @@ begin
   begin
     AllocateNetwork(FOutput, FResult.MuxerName, ADestination, FSettings.Network);
     FPacer:=TMediaPacer.Create(FOperation, ADestination, FSettings.Network);
-    FOutput.OnPace:=FPacer.Wait;
+    FOutput.Connection:=FPacer;
   end else
   begin
     FFile:=TMediaLocalOutput.Create(ADestination, FSettings.Overwrite, True);
