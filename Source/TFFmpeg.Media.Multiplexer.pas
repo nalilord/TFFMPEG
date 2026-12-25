@@ -6,6 +6,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Streams,
+  TFFmpeg.Media.Network,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Packets,
   TFFmpeg.Media.Encoder;
@@ -82,6 +83,7 @@ type
     FMetadata: TMediaMetadata;
     FOptions: TMediaOptions;
     FBroadcast: TMediaBroadcastSettings;
+    FNetwork: TMediaNetworkSettings;
     function GetMetadata: TMediaMetadata;
     procedure SetMetadata(const AValue: TMediaMetadata);
     function GetOptions: TMediaOptions;
@@ -100,6 +102,8 @@ type
     // Raw muxer options, for everything without a property.
     property Options: TMediaOptions read GetOptions write SetOptions;
     property Broadcast: TMediaBroadcastSettings read FBroadcast write FBroadcast;
+    // Only for CreateURL.
+    property Network: TMediaNetworkSettings read FNetwork write FNetwork;
   end;
 
   TMediaTrackSettings = record
@@ -176,7 +180,7 @@ type
     class function CreateStream(const AStream: IMediaOutputStream; const ASettings: TMediaMultiplexerSettings;
       const AToken: IMediaCancellationToken = nil): IMediaMultiplexer; static;
     // udp, rtp, srt, tcp, rtmp, rtmps, http or https. Packets are sent as fast as
-    // they are submitted; pace live output yourself.
+    // they are submitted unless ASettings.Network is set to real time.
     class function CreateURL(const AURL: String; const ASettings: TMediaMultiplexerSettings;
       const AToken: IMediaCancellationToken = nil): IMediaMultiplexer; static;
   end;
@@ -248,6 +252,7 @@ procedure TMediaMultiplexerSettings.Validate;
 var
   I: Integer;
 begin
+  FNetwork.Validate;
   for I:=0 to Length(FOptions) - 1 do
     if (FOptions[I].Scope <> mosMuxer) OR (FOptions[I].Key = '') OR (Pos(#0, FOptions[I].Key + FOptions[I].Value) > 0) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Multiplexer settings', 'Options require muxer scope and names without NUL');

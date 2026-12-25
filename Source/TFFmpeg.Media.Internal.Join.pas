@@ -45,6 +45,7 @@ uses
   TFFmpeg.Media.Internal.Reader,
   TFFmpeg.Media.Internal.Frames,
   TFFmpeg.Media.Internal.JoinTracks,
+  TFFmpeg.Media.Internal.Network,
   TFFmpeg.Media.Internal.Remux,
   TFFmpeg.Media.Internal.Subtitles,
   TFFmpeg.Media.Internal.Tracks,
@@ -799,6 +800,7 @@ begin
   Settings.Input:=ASettings.Convert.Input;
   Settings.MuxerName:=AMuxer;
   Settings.Overwrite:=ASettings.Overwrite;
+  Settings.Network:=ASettings.Convert.Output.Network;
   Settings.CopyChapters:=False;
   Settings.Chapters:=AChapters;
   Settings.Metadata:=ASettings.Convert.Output.Metadata;
@@ -1076,7 +1078,10 @@ begin
   if ASettings.Convert.BurnIn.Enabled AND (ASettings.Convert.BurnIn.SubtitleFile.Filename = '') then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'Joining can only burn in a subtitle file, not a track');
   Started:=MediaClock;
-  Muxer:=ContainerName(ADestination);
+  if ASettings.Convert.Output.Network.Enabled then
+    Muxer:=NetworkMuxer(ADestination)
+  else
+    Muxer:=ContainerName(ADestination);
   Reason:='';
   RefuseSettings;
   Fonts:=nil;

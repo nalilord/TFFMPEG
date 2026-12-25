@@ -40,6 +40,7 @@ uses
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Network,
   TFFmpeg.Media.Internal.Packets;
 
 type
@@ -64,6 +65,7 @@ type
     FOperation: TMediaOperation;
     FFile: TMediaLocalOutput;
     FOutput: TFFmpegOutput;
+    FPacer: TMediaPacer;
     FTracks: Array of TMuxTrackState;
     FServiceIDs: Array of Integer;
     procedure Open(ATarget: TMediaOutputTarget; const AName: String; const AStream: IMediaOutputStream);
@@ -214,6 +216,7 @@ procedure TMuxSession.Cleanup;
 begin
   // Close IO before deleting the temporary file.
   FreeAndNil(FOutput);
+  FreeAndNil(FPacer);
   FreeAndNil(FFile);
 end;
 
@@ -230,7 +233,7 @@ begin
     Exit;
   if FOutput.StreamError <> '' then
     raise EFFmpegMediaError.Create(mecInputOutput, AOperation, 'Output stream failed: ' + FOutput.StreamError, ACode);
-  raise EFFmpegMediaError.Create(ACategory, AOperation, FFmpegErrorText(ACode), ACode);
+  raise EFFmpegMediaError.Create(ACategory, AOperation, OutputErrorText(ACode), ACode);
 end;
 
 procedure TMuxSession.RequireState(AStates: Integer; const AOperation: String);
@@ -263,17 +266,6 @@ begin
     SetText(ADictionary, AMetadata[I].Key, AMetadata[I].Value);
 end;
 
-function KnownProtocol(const AURL: String): Boolean;
-const
-  PROTOCOLS: Array[0..7] of String = ('udp', 'rtp', 'srt', 'tcp', 'rtmp', 'rtmps', 'http', 'https');
-var
-  I: Integer;
-begin
-  Result:=False;
-  for I:=0 to High(PROTOCOLS) do
-    Result:=Result OR (Pos(PROTOCOLS[I] + '://', LowerCase(AURL)) = 1);
-end;
-
 procedure TMuxSession.Open(ATarget: TMediaOutputTarget; const AName: String; const AStream: IMediaOutputStream);
 var
   SendAhead: Integer;
@@ -297,9 +289,9 @@ begin
       end;
     motURL:
       begin
-        if (Pos(#0, AName) > 0) OR NOT KnownProtocol(AName) then
-          raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open multiplexer', 'A udp, rtp, srt, tcp, rtmp or http address is required');
-        CheckNative(FOutput.AllocateURL(FMuxer, AName), mecUnsupported, 'Select muxer');
+        AllocateNetwork(FOutput, FMuxer, AName, FSettings.Network);
+        FPacer:=TMediaPacer.Create(FOperation, AName, FSettings.Network);
+        FOutput.OnPace:=FPacer.Wait;
       end;
   end;
   SetMetadata(FOutput.FormatContext.metadata, FSettings.Metadata);
@@ -631,7 +623,7 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidState, 'Finish multiplexer', 'At least one packet is required');
   FOperation.RestartTimeout;
   try
-    CheckNative(FOutput.Finish, mecInputOutput, 'Finalize output');
+    FinishOutput(FOutput, FPacer, FOperation);
     if Assigned(FFile) then
       FFile.Publish;
     FState:=mwsFinished;

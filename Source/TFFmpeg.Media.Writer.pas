@@ -4,6 +4,7 @@ interface
 
 uses
   TFFmpeg.Media.Types,
+  TFFmpeg.Media.Network,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Images;
@@ -138,6 +139,7 @@ type
     FMetadata: TMediaMetadata;
     FChapters: TMediaChapters;
     FTiming: TMediaWriterTiming;
+    FNetwork: TMediaNetworkSettings;
     function GetChapters: TMediaChapters;
     procedure SetChapters(const AValue: TMediaChapters);
     function GetOptions: TMediaOptions;
@@ -161,6 +163,9 @@ type
     // In MP4, MOV, Matroska, WebM, Ogg and MP3; other containers ignore them.
     property Chapters: TMediaChapters read GetChapters write SetChapters;
     property Timing: TMediaWriterTiming read FTiming write FTiming;
+    // Once enabled, the destination is an address. Needs a container that can be
+    // sent, usually MuxerName mpegts, or flv for rtmp; joining chooses it itself.
+    property Network: TMediaNetworkSettings read FNetwork write FNetwork;
   end;
 
   // Thread-confined. Submission borrows immutable samples only for the call.
@@ -536,6 +541,7 @@ begin
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Audio requires 8-192 kHz, mono/stereo and bitrate in bits/s (zero selects encoder default)');
     ValidateOptions(FAudio.Options, mosEncoder);
   end;
+  FNetwork.Validate;
   ValidateOptions(FOptions, mosMuxer);
   if FTiming = mwtPreserve then
     for I:=0 to Length(FOptions) - 1 do

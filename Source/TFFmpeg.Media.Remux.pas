@@ -4,6 +4,7 @@ interface
 
 uses
   TFFmpeg.Media.Types,
+  TFFmpeg.Media.Network,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Convert;
@@ -35,6 +36,7 @@ type
     FOverwrite: Boolean;
     FOptions: TMediaOptions;
     FProgressIntervalMilliseconds: Cardinal;
+    FNetwork: TMediaNetworkSettings;
     function GetChapters: TMediaChapters;
     procedure SetChapters(const AValue: TMediaChapters);
     function GetStreamIndexes: TMediaStreamIndexes;
@@ -68,6 +70,9 @@ type
     // Stream tags such as the language are always kept.
     property MetadataPolicy: TMediaMetadataPolicy read FMetadataPolicy write FMetadataPolicy;
     property Metadata: TMediaMetadata read GetMetadata write SetMetadata;
+    // Once enabled, the destination is an address; an empty MuxerName then selects
+    // the container that suits the protocol.
+    property Network: TMediaNetworkSettings read FNetwork write FNetwork;
     property CopyChapters: Boolean read FCopyChapters write FCopyChapters;
     // Written instead of the source's chapters unless empty; output times.
     property Chapters: TMediaChapters read GetChapters write SetChapters;
@@ -171,6 +176,7 @@ var
 begin
   ValidateChapters(FChapters);
   FInput.Validate;
+  FNetwork.Validate;
   if Pos(#0, FMuxerName) > 0 then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Remux', 'Muxer name must not contain NUL');
   if (Length(FStreamIndexes) = 0) AND (FKinds = []) then

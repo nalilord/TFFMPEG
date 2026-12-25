@@ -39,7 +39,8 @@ uses
   Winapi.Windows,
 {$ENDIF}
 {$ENDIF}
-  TFFmpeg.Media.Errors;
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.Network;
 
 {$IFDEF MSWINDOWS}
 function WindowsFilename(const AFilename: String): UnicodeString;
@@ -72,6 +73,8 @@ var
 begin
   if (ASource = '') OR (ADestination = '') OR (Pos(#0, ASource) > 0) OR (Pos(#0, ADestination) > 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Convert files', 'Source and destination filenames without NUL are required');
+  if IsNetworkAddress(ADestination) then
+    Exit;
   SourceName:=ExpandFileName(ASource);
   DestinationName:=ExpandFileName(ADestination);
   if SameFileName(SourceName, DestinationName) then

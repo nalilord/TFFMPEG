@@ -32,6 +32,7 @@ No VCL or FMX dependency is required.
 | **Convert files** | Opus, MP3 and FLAC audio; H.264, HEVC, AV1 and VP9 video presets with quality levels; exact ranges |
 | **Filter** | [Crop, rotate, flip, fade, text, logos, volume, loudness](Source/TFFmpeg.Media.Filters.pas), speed and deinterlacing, or any FFmpeg filter description; in conversion, on a reader or before your own encoder |
 | **Join** | [Files one after another](Source/TFFmpeg.Media.Join.pas), copied without quality loss if their formats match and converted otherwise, with chapters |
+| **Send live** | [Files in real time](Source/TFFmpeg.Media.Live.pas) over UDP, RTP, SRT, TCP, RTMP or HTTP, one after another; encoded only if needed |
 | **Preview** | [Thumbnail sheets](Source/TFFmpeg.Media.Thumbnails.pas) and [waveforms](Source/TFFmpeg.Media.Waveform.pas) as data or pictures |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
@@ -336,6 +337,51 @@ waveforms. The first gap is reported as a warning message. Deviations up to 20 m
 are left alone. A late start of the sound is only filled where the container needs
 it, as in MP4, and an early end is kept. Sound whose timestamps jump back still fails.
 
+### Send to the network
+
+```pascal
+uses
+  TFFmpeg.Media.Join,
+  TFFmpeg.Media.Live,
+  TFFmpeg.Media.Network;
+
+begin
+  TMediaLive.SendFile('talk.mp4', 'rtmp://example.com/live/stream-key');
+  TMediaLive.SendFiles(['intro.mp4', 'talk.mp4'], 'udp://239.1.1.1:5000', TMediaLive.DefaultSettings);
+end;
+```
+
+Files are sent at playback speed without a gap between them. RTMP carries FLV, the
+other protocols MPEG-TS. Files that suit this are copied, even if a server does not
+accept their codec, such as HEVC over RTMP; `Mode:=mjmConvert` always encodes, to
+H.264 and AAC by default. The connection is set in the output settings:
+
+```pascal
+Network:=TMediaNetworkSettings.Live;
+Network.Passphrase:='at least ten characters';   // SRT encryption
+Network.LatencyMilliseconds:=400;                // SRT, about four round trips
+Network.Listen:=True;                            // wait for the receiver to call
+
+Settings:=TMediaLive.DefaultSettings;
+Convert:=Settings.Convert;
+Output:=Convert.Output;
+Output.Network:=Network;
+Convert.Output:=Output;
+Settings.Convert:=Convert;
+```
+
+`PacketBytes`, `TimeToLive` and `LocalAddress` serve UDP and multicast, and `Options`
+passes anything else to the protocol. `Output.TimeoutMilliseconds` limits every
+connection step and stalled write, also the wait for a caller; zero waits until
+cancelled. A lost connection raises an error and is not reopened. With UDP and RTP
+nobody notices whether anyone receives. `TMediaCapabilities.HasOutputProtocol('srt')`
+tells whether the installed runtime has a protocol; small builds often lack SRT.
+
+`TMediaMultiplexerSettings.Network` does the same for your own tracks with
+`CreateURL`, and the `Network` property of the remux and writer settings makes their
+destination an address. Set `Network.Realtime` to `False` for sources that are live
+already, such as a camera.
+
 ### Join files, edit chapters and draw previews
 
 ```pascal
@@ -427,7 +473,8 @@ Mux.Finish;                          // publishes the file
 ```
 
 Submit tracks roughly in parallel. `TMediaMultiplexer.CreateStream` writes to
-application code and `CreateURL` to the network, unpaced. To copy existing media,
+application code and `CreateURL` to the network, as [shown below](#send-to-the-network).
+To copy existing media,
 add a track with a format from `TMediaPacketReader` and submit its packets. Without
 a sink, an encoder keeps its packets for `Receive`.
 
@@ -510,6 +557,7 @@ Every high-level example is a complete console program using public units.
 | [RemuxMedia](Examples/RemuxMedia.dpr) | Remux, trim or extract audio without re-encoding, printing events |
 | [FilterVideo](Examples/FilterVideo.dpr) | Deinterlace, change speed, add text, a logo, fades and loudness |
 | [JoinFiles](Examples/JoinFiles.dpr) | Join files, copying if their formats match |
+| [SendLive](Examples/SendLive.dpr) | Send files in real time over UDP, SRT or RTMP |
 | [ConvertTracks](Examples/ConvertTracks.dpr) | Keep all sound and subtitle tracks, add or burn in a subtitle file |
 | [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |

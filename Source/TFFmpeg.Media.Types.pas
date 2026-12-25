@@ -28,7 +28,7 @@ type
   TMediaSampleFormat = (msfUnknown, msfS16, msfFloat32);
   TMediaReadStatus = (mrsSample, mrsEndOfInput, mrsTimedOut, mrsCancelled);
   TMediaFit = (mfFit, mfFill, mfStretch);
-  TMediaOptionScope = (mosDemuxer, mosDecoder, mosEncoder, mosMuxer, mosDevice);
+  TMediaOptionScope = (mosDemuxer, mosDecoder, mosEncoder, mosMuxer, mosDevice, mosProtocol);
   TMediaStrings = Array of String;
 
   TMediaDisplayTransform = record

@@ -60,6 +60,7 @@ uses
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Network,
   TFFmpeg.Media.Internal.Reader,
   TFFmpeg.Media.Internal.Encoder;
 
@@ -110,6 +111,7 @@ type
     FOperation: TMediaOperation;
     FInput: TFFmpegInput;
     FOutput: TFFmpegOutput;
+    FPacer: TMediaPacer;
     FFile: TMediaLocalOutput;
     FPacket: PAVPacket;
     FProgress: TMediaProgressCallback;
@@ -218,6 +220,7 @@ begin
   av_packet_free(@FPacket);
   // Close IO before releasing the interrupt bridge or deleting the sibling.
   FOutput.Free;
+  FPacer.Free;
   FFile.Free;
   FInput.Free;
   avformat_free_context(FBlank);
@@ -229,7 +232,7 @@ procedure TRemuxSession.CheckNative(ACode: Integer; ACategory: TMediaErrorCatego
 begin
   FOperation.Check(AOperation);
   if ACode < 0 then
-    raise EFFmpegMediaError.Create(ACategory, AOperation, FFmpegErrorText(ACode), ACode);
+    raise EFFmpegMediaError.Create(ACategory, AOperation, OutputErrorText(ACode), ACode);
 end;
 
 procedure TRemuxSession.Report(AStage: TMediaProgressStage; AForce: Boolean);
@@ -607,11 +610,19 @@ var
   Options: PAVDictionary;
   I, OutputIndex, SampleRate: Integer;
 begin
-  FFile:=TMediaLocalOutput.Create(ADestination, FSettings.Overwrite, True);
   FOutput:=TFFmpegOutput.Create;
-  CheckNative(FOutput.Allocate(FResult.MuxerName, FFile.Temporary), mecUnsupported, 'Allocate output');
-  // Source interleaving may be coarser than encoder output; use FFmpeg's default.
-  FOutput.FormatContext.max_interleave_delta:=10000000;
+  if FSettings.Network.Enabled then
+  begin
+    AllocateNetwork(FOutput, FResult.MuxerName, ADestination, FSettings.Network);
+    FPacer:=TMediaPacer.Create(FOperation, ADestination, FSettings.Network);
+    FOutput.OnPace:=FPacer.Wait;
+  end else
+  begin
+    FFile:=TMediaLocalOutput.Create(ADestination, FSettings.Overwrite, True);
+    CheckNative(FOutput.Allocate(FResult.MuxerName, FFile.Temporary), mecUnsupported, 'Allocate output');
+    // Source interleaving may be coarser than encoder output; use FFmpeg's default.
+    FOutput.FormatContext.max_interleave_delta:=10000000;
+  end;
   for I:=0 to Length(FTracks) - 1 do
   begin
     FTracks[I].OutputBase:=FTracks[I].Source.time_base;
@@ -1217,6 +1228,8 @@ begin
   FTotal:=ATotal;
   FContinues:=Length(AParts) > 1;
   Report(mpsOpening, True);
+  if FSettings.Network.Enabled AND (FSettings.MuxerName = '') then
+    FSettings.MuxerName:=NetworkMuxer(ADestination);
   Name:=StringToUTF8String(FSettings.MuxerName);
   if FSettings.MuxerName <> '' then
     OutputFormat:=av_guess_format(PAnsiChar(Name), nil, nil)
@@ -1262,9 +1275,10 @@ begin
   end;
   Report(mpsFinalizing, True);
   FOperation.RestartTimeout;
-  CheckNative(FOutput.Finish, mecInputOutput, 'Finalize output');
+  FinishOutput(FOutput, FPacer, FOperation);
   FreeAndNil(FOutput);
-  FFile.Publish;
+  if Assigned(FFile) then
+    FFile.Publish;
 
   FResult.Duration:=TMediaTime.FromMicroseconds(FBase + FLastEnd - FCut);
   FResult.ElapsedMilliseconds:=MediaClock - FStarted;

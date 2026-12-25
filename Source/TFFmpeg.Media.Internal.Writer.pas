@@ -51,7 +51,8 @@ uses
   TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Files,
-  TFFmpeg.Media.Internal.Native;
+  TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Network;
 
 type
   TMediaWriterSession = class(TInterfacedObject, IMediaWriter, IMediaTrackOutput)
@@ -61,6 +62,7 @@ type
     FOperation: TMediaOperation;
     FFile: TMediaLocalOutput;
     FOutput: TFFmpegOutput;
+    FPacer: TMediaPacer;
     FEncoders: Array[0..1] of TMediaEncoderCore;
     FStreamIndexes: Array[0..1] of Integer;
     FEncoderNames: Array[0..1] of String;
@@ -113,7 +115,10 @@ begin
   FOperation.Check('Open writer');
   FOutput:=TFFmpegOutput.Create;
   // Allocate creates no file. Preflight codecs before reserving the sibling.
-  CheckNative(FOutput.Allocate(ASettings.MuxerName, AFilename), mecUnsupported, 'Select muxer');
+  if ASettings.Network.Enabled then
+    AllocateNetwork(FOutput, ASettings.MuxerName, AFilename, ASettings.Network)
+  else
+    CheckNative(FOutput.Allocate(ASettings.MuxerName, AFilename), mecUnsupported, 'Select muxer');
   if ASettings.Video.Enabled then
     ConfigureEncoder(0);
   if ASettings.Audio.Enabled then
@@ -127,9 +132,17 @@ begin
   if Assigned(FEncoders[1]) then
     CheckNative(FOutput.AddStream(FEncoders[1].Context, FStreamIndexes[1]), mecUnsupported, 'Preflight audio container');
   FOperation.Check('Open writer');
-  FFile:=TMediaLocalOutput.Create(AFilename, ASettings.Overwrite);
   // Reallocate with the reserved sibling, retaining the opened encoders.
-  CheckNative(FOutput.Allocate(ASettings.MuxerName, FFile.Temporary), mecUnsupported, 'Allocate output');
+  if ASettings.Network.Enabled then
+  begin
+    AllocateNetwork(FOutput, ASettings.MuxerName, AFilename, ASettings.Network);
+    FPacer:=TMediaPacer.Create(FOperation, AFilename, ASettings.Network);
+    FOutput.OnPace:=FPacer.Wait;
+  end else
+  begin
+    FFile:=TMediaLocalOutput.Create(AFilename, ASettings.Overwrite);
+    CheckNative(FOutput.Allocate(ASettings.MuxerName, FFile.Temporary), mecUnsupported, 'Allocate output');
+  end;
   if ASettings.Timing = mwtPreserve then
     FOutput.FormatContext.avoid_negative_ts:=AVFMT_AVOID_NEG_TS_DISABLED;
   Metadata:=ASettings.Metadata;
@@ -164,6 +177,7 @@ procedure TMediaWriterSession.Cleanup;
 begin
   // Close IO before releasing the interrupt bridge or deleting its sibling.
   FreeAndNil(FOutput);
+  FreeAndNil(FPacer);
   FreeAndNil(FEncoders[0]);
   FreeAndNil(FEncoders[1]);
   FreeAndNil(FFile);
@@ -179,7 +193,7 @@ procedure TMediaWriterSession.CheckNative(ACode: Integer; ACategory: TMediaError
 begin
   FOperation.Check(AOperation);
   if ACode < 0 then
-    raise EFFmpegMediaError.Create(ACategory, AOperation, FFmpegErrorText(ACode), ACode);
+    raise EFFmpegMediaError.Create(ACategory, AOperation, OutputErrorText(ACode), ACode);
 end;
 
 procedure TMediaWriterSession.ConfigureEncoder(AIndex: Integer);
@@ -317,9 +331,10 @@ begin
       FEncoders[1].Finish;
     if Assigned(FEncoders[0]) then
       FEncoders[0].Finish;
-    CheckNative(FOutput.Finish, mecInputOutput, 'Finalize output');
+    FinishOutput(FOutput, FPacer, FOperation);
     FOperation.Check('Publish output');
-    FFile.Publish;
+    if Assigned(FFile) then
+      FFile.Publish;
     FState:=mwsFinished;
     Cleanup;
   except

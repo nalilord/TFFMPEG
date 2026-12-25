@@ -1,0 +1,112 @@
+unit TFFmpeg.Media.Live;
+
+interface
+
+uses
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Control,
+  TFFmpeg.Media.Events,
+  TFFmpeg.Media.Join;
+
+type
+  // Sends files to a udp, rtp, srt, tcp, rtmp, rtmps, http or https address in real
+  // time, one after another without a gap. Files that suit the protocol are sent
+  // as they are, others are encoded. The call returns when everything is sent;
+  // use the token to stop earlier. A lost connection raises an error.
+  TMediaLive = class sealed
+  public
+    // H.264 and AAC at a bitrate for the picture size, with a keyframe at least every
+    // 50 pictures, so that receivers can join. See TMediaJoinSettings for choosing
+    // tracks and Convert.Output.Network for the connection.
+    class function DefaultSettings: TMediaJoinSettings; static;
+    class function SendFile(const ASource, AURL: String; const AToken: IMediaCancellationToken = nil): TMediaJoinResult; overload; static;
+    class function SendFile(const ASource, AURL: String; const ASettings: TMediaJoinSettings; AProgress: TMediaProgressCallback = nil;
+      const AToken: IMediaCancellationToken = nil; AEvents: TMediaEvents = nil): TMediaJoinResult; overload; static;
+    class function SendFiles(const ASources: Array of String; const AURL: String; const ASettings: TMediaJoinSettings;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaJoinResult; static;
+    class function SendParts(const AParts: Array of TMediaJoinPart; const AURL: String; const ASettings: TMediaJoinSettings;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaJoinResult; static;
+  end;
+
+implementation
+
+uses
+  TFFmpeg.Media.Writer,
+  TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Network;
+
+const
+  TIMEOUT_MILLISECONDS = 10000;
+
+class function TMediaLive.DefaultSettings: TMediaJoinSettings;
+var
+  Convert: TMediaAVConvertSettings;
+  Output: TMediaWriterSettings;
+  Video: TMediaVideoEncoding;
+  Input: TMediaInputSettings;
+begin
+  Result:=TMediaJoinSettings.Default;
+  Result.Chapters:=mjcNone;
+  Convert:=Result.Convert;
+  Output:=Convert.Output;
+  Video:=Output.Video;
+  Video.Quality:=mvqBitRate;
+  Video.BitRate:=0;
+  Video.KeyframeInterval:=50;
+  Video.Threads:=MEDIA_AUTO_THREADS;
+  Video.Options:=[TMediaOption.Create(mosEncoder, 'preset', 'veryfast')];
+  Output.Video:=Video;
+  Output.Network:=TMediaNetworkSettings.Live;
+  Output.TimeoutMilliseconds:=TIMEOUT_MILLISECONDS;
+  Convert.Output:=Output;
+  Input:=Convert.Input;
+  Input.TimeoutMilliseconds:=TIMEOUT_MILLISECONDS;
+  Convert.Input:=Input;
+  Result.Convert:=Convert;
+end;
+
+class function TMediaLive.SendFile(const ASource, AURL: String; const AToken: IMediaCancellationToken): TMediaJoinResult;
+begin
+  Result:=SendFile(ASource, AURL, DefaultSettings, nil, AToken);
+end;
+
+class function TMediaLive.SendFile(const ASource, AURL: String; const ASettings: TMediaJoinSettings; AProgress: TMediaProgressCallback;
+  const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaJoinResult;
+begin
+  Result:=SendFiles([ASource], AURL, ASettings, AProgress, AToken, AEvents);
+end;
+
+class function TMediaLive.SendFiles(const ASources: Array of String; const AURL: String; const ASettings: TMediaJoinSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaJoinResult;
+var
+  Parts: TMediaJoinParts;
+  I: Integer;
+begin
+  SetLength(Parts, Length(ASources));
+  for I:=0 to High(ASources) do
+    Parts[I]:=TMediaJoinPart.Create(ASources[I]);
+  Result:=SendParts(Parts, AURL, ASettings, AProgress, AToken, AEvents);
+end;
+
+class function TMediaLive.SendParts(const AParts: Array of TMediaJoinPart; const AURL: String; const ASettings: TMediaJoinSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaJoinResult;
+var
+  Settings: TMediaJoinSettings;
+  Convert: TMediaAVConvertSettings;
+  Output: TMediaWriterSettings;
+begin
+  Settings:=ASettings;
+  if NOT Settings.Convert.Output.Network.Enabled then
+  begin
+    Convert:=Settings.Convert;
+    Output:=Convert.Output;
+    Output.Network:=TMediaNetworkSettings.Live;
+    Convert.Output:=Output;
+    Settings.Convert:=Convert;
+  end;
+  Result:=TMediaJoin.Parts(AParts, AURL, Settings, AProgress, AToken, AEvents);
+end;
+
+end.

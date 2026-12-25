@@ -19,6 +19,8 @@ type
     class function HasMuxer(const AName: String): Boolean; static;
     class function HasDemuxer(const AName: String): Boolean; static;
     class function HasFilter(const AName: String): Boolean; static;
+    // Whether the runtime can send to such addresses, for example srt.
+    class function HasOutputProtocol(const AName: String): Boolean; static;
     class function RuntimeVersion: String; static;
   end;
 
@@ -37,7 +39,8 @@ uses
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Types,
-  TFFmpeg.Media.Internal.Encoder;
+  TFFmpeg.Media.Internal.Encoder,
+  TFFmpeg.Media.Internal.Network;
 
 type
   TEncoderAnswer = (eaUnknown, eaWorks, eaFails);
@@ -119,6 +122,11 @@ end;
 class function TMediaCapabilities.HasFilter(const AName: String): Boolean;
 begin
   Result:=Assigned(avfilter_get_by_name(PAnsiChar(CapabilityName(AName))));
+end;
+
+class function TMediaCapabilities.HasOutputProtocol(const AName: String): Boolean;
+begin
+  Result:=HasNetworkProtocol(UTF8PtrToString(PAnsiChar(CapabilityName(AName))));
 end;
 
 class function TMediaCapabilities.RuntimeVersion: String;

@@ -20,6 +20,8 @@ uses
   TFFmpeg.Media.Streams;
 
 type
+  TOutputPaceEvent = procedure(ATime: Int64) of object;
+
   // Thread-confined file muxer. Owns format/IO and a reusable packet reference.
   // Context/stream pointers are borrowed. Close/destruction abort without trailer.
   // Callers configure global headers before encoder open, then add opened codecs.
@@ -31,9 +33,12 @@ type
     FPacket: PAVPacket;
     FHeaderWritten: Boolean;
     FFinished: Boolean;
+    FTrailerWritten: Boolean;
     FFailed: Boolean;
     FStream: IMediaOutputStream;
     FNetwork: Boolean;
+    FProtocolOptions: PAVDictionary;
+    FOnPace: TOutputPaceEvent;
     FCustomIO: PAVIOContext;
     FStreamError: String;
     function GetRequiresGlobalHeader: Boolean;
@@ -48,6 +53,9 @@ type
     function AllocateStream(const AMuxerName: String; const AStream: IMediaOutputStream): Integer;
     // Permits network protocols; the caller validates the address.
     function AllocateURL(const AMuxerName, AURL: String): Integer;
+    // For the protocol of the address, after AllocateURL. WriteHeader fails if the
+    // protocol does not know it.
+    function SetProtocolOption(const AKey, AValue: String): Integer;
     function AddStream(ACodecContext: PAVCodecContext; out AStreamIndex: Integer): Integer;
     // Copies codec parameters without an encoder. WritePacket then expects
     // timestamps in ATimeBase, usually ASource.time_base. Borrows the source.
@@ -60,8 +68,13 @@ type
     // Borrows APacket. Retains/rescales a private reference, preserving caller data,
     // PTS and DTS. Native interleaving consumes only the private packet reference.
     function WritePacket(APacket: PAVPacket; AStreamIndex: Integer): Integer;
+    // Optional; Finish does it otherwise. Also hands buffered data to the protocol.
+    function WriteTrailer: Integer;
     function Finish: Integer;
     procedure Close;
+    // Called with every packet's decode time in microseconds before it is written,
+    // and may wait or raise. Survives Allocate.
+    property OnPace: TOutputPaceEvent read FOnPace write FOnPace;
     property FormatContext: PAVFormatContext read FFormatContext;
     property RequiresGlobalHeader: Boolean read GetRequiresGlobalHeader;
     property HeaderWritten: Boolean read FHeaderWritten;
@@ -74,7 +87,10 @@ type
 implementation
 
 uses
+  FFTypes,
+  libavutil,
   libavutil_error,
+  libavutil_mathematics,
   libavutil_mem,
   TFFmpeg.Utils;
 
@@ -93,6 +109,7 @@ begin
     FFormatContext:=nil;
   end;
   av_packet_free(@FPacket);
+  av_dict_free(@FProtocolOptions);
   FStream:=nil;
   FNetwork:=False;
   FStreamError:='';
@@ -100,6 +117,7 @@ begin
   FFilename:='';
   FHeaderWritten:=False;
   FFinished:=False;
+  FTrailerWritten:=False;
   FFailed:=False;
 end;
 
@@ -174,6 +192,18 @@ begin
     Exit;
   Result:=AllocateNamed(AMuxerName, AURL);
   FNetwork:=Result >= 0;
+end;
+
+function TFFmpegOutput.SetProtocolOption(const AKey, AValue: String): Integer;
+var
+  Key, Value: UTF8String;
+begin
+  Result:=AVERROR_EINVAL;
+  if NOT FNetwork OR FHeaderWritten OR (AKey = '') OR (Pos(#0, AKey + AValue) > 0) then
+    Exit;
+  Key:=StringToUTF8String(AKey);
+  Value:=StringToUTF8String(AValue);
+  Result:=av_dict_set(@FProtocolOptions, PAnsiChar(Key), PAnsiChar(Value), 0);
 end;
 
 function TFFmpegOutput.AllocateNamed(const AMuxerName, AURL: String): Integer;
@@ -335,12 +365,18 @@ begin
   end;
   Options:=nil;
   try
+    Result:=av_dict_copy(@Options, FProtocolOptions, 0);
+    if Result < 0 then
+      Exit;
     Protocols:='file';
     if FNetwork then
       Protocols:='udp,rtp,tcp,srt,rtmp,rtmps,http,https,tls,crypto';
     Result:=av_dict_set(@Options, 'protocol_whitelist', PAnsiChar(Protocols), 0);
     if Result >= 0 then
       Result:=avio_open2(@FFormatContext.pb, PAnsiChar(FFilename), AVIO_FLAG_WRITE, @FFormatContext.interrupt_callback, @Options);
+    // Some protocols leave the list of permitted ones behind.
+    if (Result >= 0) AND (av_dict_set(@Options, 'protocol_whitelist', nil, 0) >= 0) AND (av_dict_count(Options) > 0) then
+      Result:=AVERROR_OPTION_NOT_FOUND;
   finally
     av_dict_free(@Options);
   end;
@@ -377,12 +413,19 @@ end;
 
 function TFFmpegOutput.WritePacket(APacket: PAVPacket; AStreamIndex: Integer): Integer;
 var
+  Microseconds: TAVRational;
   Stream: PAVStream;
 begin
   Result:=AVERROR_EINVAL;
   if NOT FHeaderWritten OR FFinished OR FFailed OR NOT Assigned(FFormatContext) OR NOT Assigned(APacket) OR
     (AStreamIndex < 0) OR (AStreamIndex >= Length(FEncoderTimeBases)) then
     Exit;
+  if Assigned(FOnPace) AND (APacket.dts <> AV_NOPTS_VALUE) then
+  begin
+    Microseconds.num:=1;
+    Microseconds.den:=1000000;
+    FOnPace(av_rescale_q(APacket.dts, FEncoderTimeBases[AStreamIndex], Microseconds));
+  end;
   Stream:=PPtrIdx(FFormatContext.streams, AStreamIndex);
   av_packet_unref(FPacket);
   Result:=av_packet_ref(FPacket, APacket);
@@ -407,6 +450,21 @@ begin
   end;
 end;
 
+function TFFmpegOutput.WriteTrailer: Integer;
+begin
+  Result:=AVERROR_EINVAL;
+  if FTrailerWritten then
+    Exit(0);
+  if NOT Assigned(FFormatContext) OR NOT FHeaderWritten OR FFailed then
+    Exit;
+  Result:=av_write_trailer(FFormatContext);
+  // It frees the muxer's state even if it fails.
+  FTrailerWritten:=True;
+  FFailed:=Result < 0;
+  if (Result >= 0) AND Assigned(FFormatContext.pb) then
+    avio_flush(FFormatContext.pb);
+end;
+
 function TFFmpegOutput.Finish: Integer;
 var
   IOCode, CloseCode: Integer;
@@ -416,7 +474,7 @@ begin
     Exit(0);
   if NOT Assigned(FFormatContext) OR NOT FHeaderWritten OR FFailed then
     Exit;
-  Result:=av_write_trailer(FFormatContext);
+  Result:=WriteTrailer;
   IOCode:=0;
   if Assigned(FFormatContext.pb) then
     IOCode:=FFormatContext.pb.error;

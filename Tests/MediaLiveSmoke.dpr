@@ -1,0 +1,601 @@
+program MediaLiveSmoke;
+
+{$APPTYPE CONSOLE}
+
+// Sends to receivers in this process, on 127.0.0.1 only.
+uses
+{$IFDEF FPC}
+{$IFDEF UNIX}
+  cthreads,
+{$ENDIF}
+  SysUtils,
+  Classes,
+{$ELSE}
+  System.SysUtils,
+  System.Classes,
+  Winapi.Windows,
+{$ENDIF}
+  FFTypes,
+  libavutil,
+  libavutil_dict,
+  libavformat_avio,
+  TFFmpeg.Utils,
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Control,
+  TFFmpeg.Media.Events,
+  TFFmpeg.Media.Capabilities,
+  TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Join,
+  TFFmpeg.Media.Live,
+  TFFmpeg.Media.Multiplexer,
+  TFFmpeg.Media.Network,
+  TFFmpeg.Media.Packets,
+  TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Remux,
+  TFFmpeg.Media.Writer,
+  TFFmpeg.Media.Internal.Events,
+  MediaTestSupport;
+
+const
+  QUIET_MILLISECONDS = 1500;
+  RECEIVE_TIMEOUT = 20000;
+
+type
+  TReceiver = class(TThread)
+  private
+    FURL: String;
+    FListen: Boolean;
+    FData: TMemoryStream;
+    FOpened: UInt64;
+    FLast: UInt64;
+    FFirst: UInt64;
+    FLimit: Integer;
+    FError: String;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const AURL: String; AListen: Boolean; ALimit: Integer = 0);
+    destructor Destroy; override;
+    function Expired: Boolean;
+    // Waits for the end and returns the received bytes.
+    procedure Complete(const AFilename: String);
+    function Milliseconds: Int64;
+  end;
+
+  TMessages = class
+  private
+    FText: String;
+  public
+    procedure Add(const AMessage: TMediaMessage);
+  end;
+
+  TTestProcedure = procedure;
+
+  // Most tests only wait for playback, so they run side by side.
+  TTestThread = class(TThread)
+  private
+    FTest: TTestProcedure;
+    FError: String;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(ATest: TTestProcedure);
+  end;
+
+  TCanceller = class(TThread)
+  private
+    FSource: IMediaCancellationSource;
+  protected
+    procedure Execute; override;
+  end;
+
+var
+  Directory: TMediaTestDirectory;
+  Port: Integer;
+  Lock: TRTLCriticalSection;
+
+procedure Check(ACondition: Boolean; const AMessage: String);
+begin
+  if NOT ACondition then
+    raise Exception.Create(AMessage);
+end;
+
+function Fixture(const AName: String): String;
+begin
+  Result:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + AName);
+end;
+
+function InterruptReceiver(AOpaque: Pointer): Integer; cdecl;
+begin
+  Result:=Ord(TReceiver(AOpaque).Expired);
+end;
+
+constructor TReceiver.Create(const AURL: String; AListen: Boolean; ALimit: Integer);
+begin
+  FURL:=AURL;
+  FListen:=AListen;
+  FLimit:=ALimit;
+  FData:=TMemoryStream.Create;
+  FOpened:=MediaClock;
+  inherited Create(False);
+end;
+
+destructor TReceiver.Destroy;
+begin
+  Terminate;
+  WaitFor;
+  FData.Free;
+  inherited Destroy;
+end;
+
+function TReceiver.Expired: Boolean;
+begin
+  Result:=Terminated OR (MediaClock - FOpened > RECEIVE_TIMEOUT) OR ((FLast <> 0) AND (MediaClock - FLast > QUIET_MILLISECONDS));
+end;
+
+procedure TReceiver.Execute;
+var
+  Options: PAVDictionary;
+  Context: PAVIOContext;
+  Callback: TAVIOInterruptCB;
+  Buffer: Array[0..65535] of Byte;
+  Name: UTF8String;
+  Count: Integer;
+begin
+  Callback.callback:=InterruptReceiver;
+  Callback.opaque:=Self;
+  Name:=StringToUTF8String(FURL);
+  Context:=nil;
+  repeat
+    Options:=nil;
+    if FListen then
+      if Pos('srt', FURL) = 1 then
+        av_dict_set(@Options, 'mode', 'listener', 0)
+      else
+        av_dict_set(@Options, 'listen', '1', 0);
+    Count:=avio_open2(@Context, PAnsiChar(Name), AVIO_FLAG_READ, @Callback, @Options);
+    av_dict_free(@Options);
+    // As a caller, wait until the sender listens.
+    if (Count < 0) AND NOT FListen then
+      Sleep(100);
+  until (Count >= 0) OR FListen OR Expired;
+  if Count < 0 then
+  begin
+    FError:=FFmpegErrorText(Count);
+    Exit;
+  end;
+  try
+    repeat
+      Count:=avio_read_partial(Context, @Buffer[0], SizeOf(Buffer));
+      if Count > 0 then
+      begin
+        FLast:=MediaClock;
+        if FFirst = 0 then
+          FFirst:=FLast;
+        FData.WriteBuffer(Buffer, Count);
+      end;
+    until (Count <= 0) OR ((FLimit > 0) AND (FData.Size >= FLimit));
+  finally
+    avio_closep(@Context);
+  end;
+end;
+
+procedure TReceiver.Complete(const AFilename: String);
+begin
+  WaitFor;
+  Check(FError = '', 'Receiver: ' + FError);
+  FData.SaveToFile(AFilename);
+end;
+
+function TReceiver.Milliseconds: Int64;
+begin
+  Result:=Int64(FLast - FFirst);
+end;
+
+procedure TMessages.Add(const AMessage: TMediaMessage);
+begin
+  FText:=FText + AMessage.Text + #10;
+end;
+
+constructor TTestThread.Create(ATest: TTestProcedure);
+begin
+  FTest:=ATest;
+  inherited Create(False);
+end;
+
+procedure TTestThread.Execute;
+begin
+  try
+    FTest;
+  except
+    on E: Exception do
+      FError:=E.ClassName + ': ' + E.Message;
+  end;
+end;
+
+procedure Report(const AText: String);
+begin
+  EnterCriticalSection(Lock);
+  try
+    WriteLn(AText);
+  finally
+    LeaveCriticalSection(Lock);
+  end;
+end;
+
+procedure TCanceller.Execute;
+begin
+  Sleep(1200);
+  FSource.Cancel;
+end;
+
+function NextAddress(const AProtocol: String): String;
+begin
+  EnterCriticalSection(Lock);
+  try
+    Inc(Port);
+    Result:=AProtocol + '://127.0.0.1:' + IntToStr(Port);
+  finally
+    LeaveCriticalSection(Lock);
+  end;
+end;
+
+function CountPackets(const AFilename: String; AKind: TMediaKind): Integer;
+var
+  Reader: IMediaPacketReader;
+  Packet: IMediaPacket;
+begin
+  Result:=0;
+  Reader:=TMediaPacketReader.OpenFile(AFilename);
+  while Reader.ReadPacket(Packet) = mrsSample do
+    if Packet.Format.Kind = AKind then
+      Inc(Result);
+end;
+
+procedure CompareWithSource(const AFilename, AWhat: String);
+begin
+  Check(CountPackets(AFilename, mkVideo) = CountPackets(Fixture('remux.mp4'), mkVideo), AWhat + ': pictures are missing');
+  Check(Abs(CountPackets(AFilename, mkAudio) - CountPackets(Fixture('remux.mp4'), mkAudio)) <= 1, AWhat + ': sound is missing');
+end;
+
+function WithNetwork(const ANetwork: TMediaNetworkSettings): TMediaJoinSettings;
+var
+  Convert: TMediaAVConvertSettings;
+  Output: TMediaWriterSettings;
+begin
+  Result:=TMediaLive.DefaultSettings;
+  Convert:=Result.Convert;
+  Output:=Convert.Output;
+  Output.Network:=ANetwork;
+  Convert.Output:=Output;
+  Result.Convert:=Convert;
+end;
+
+// Copies the four-second file and checks that all of it arrives in about its time.
+procedure TestCopy(const AProtocol, APath: String; const ANetwork: TMediaNetworkSettings; const AReceiverQuery: String = '');
+var
+  Receiver: TReceiver;
+  Sent: TMediaJoinResult;
+  Address, Filename: String;
+  Started, Elapsed: UInt64;
+begin
+  Address:=NextAddress(AProtocol) + APath;
+  Filename:=Directory.FileName('received-' + AProtocol + StringReplace(Copy(Address, Length(AProtocol) + 14, 5), '/', '', []) + '.bin');
+  Receiver:=TReceiver.Create(Address + AReceiverQuery, NOT ANetwork.Listen AND (AProtocol <> 'udp'));
+  try
+    if NOT ANetwork.Listen then
+      Sleep(400);
+    Started:=MediaClock;
+    Sent:=TMediaLive.SendFile(Fixture('remux.mp4'), Address, WithNetwork(ANetwork));
+    Elapsed:=MediaClock - Started;
+    Check(Sent.Copied, AProtocol + ': should have been copied, ' + Sent.Reason);
+    Receiver.Complete(Filename);
+    CompareWithSource(Filename, AProtocol);
+    Report(AProtocol + ': sent in ' + IntToStr(Elapsed) + ' ms, received over ' + IntToStr(Receiver.Milliseconds) + ' ms');
+    if ANetwork.Realtime then
+      Check((Elapsed >= 3500) AND (Elapsed < 7000) AND (Receiver.Milliseconds > 2800), AProtocol + ': not sent in real time')
+    else
+      Check(Elapsed < 2500, AProtocol + ': waited although not asked to');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+// RTP packets carry their own headers, so only their kind is checked here.
+procedure TestRTP;
+var
+  Receiver: TReceiver;
+  Bytes: TBytes;
+  Address: String;
+begin
+  Address:=NextAddress('rtp');
+  Receiver:=TReceiver.Create(StringReplace(Address, 'rtp', 'udp', []), False);
+  try
+    Sleep(400);
+    TMediaLive.SendFile(Fixture('remux.mp4'), Address);
+    Receiver.WaitFor;
+    Check(Receiver.FError = '', 'RTP receiver: ' + Receiver.FError);
+    Check(Receiver.FData.Size > 20000, 'RTP: data is missing');
+    SetLength(Bytes, 13);
+    Receiver.FData.Position:=0;
+    Receiver.FData.ReadBuffer(Bytes[0], 13);
+    Check((Bytes[0] = $80) AND ((Bytes[1] AND $7F) = 33) AND (Bytes[12] = $47), 'RTP must carry MPEG-TS');
+    Report('rtp: ' + IntToStr(Receiver.FData.Size) + ' bytes over ' + IntToStr(Receiver.Milliseconds) + ' ms');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+procedure Send(const AURL: String; const ASettings: TMediaJoinSettings; ACategory: TMediaErrorCategory; const AWhat: String;
+  const AToken: IMediaCancellationToken = nil; AEvents: TMediaEvents = nil);
+var
+  Failed: Boolean;
+begin
+  Failed:=False;
+  try
+    TMediaLive.SendFile(Fixture('remux.mp4'), AURL, ASettings, nil, AToken, AEvents);
+  except
+    on E: EFFmpegMediaError do
+    begin
+      Failed:=True;
+      WriteLn(AWhat, ': ', E.Message);
+      Check(E.Category = ACategory, AWhat + ': wrong category, ' + E.Message);
+      Check(Pos('secret', E.Message) = 0, AWhat + ': the message reveals the key');
+    end;
+  end;
+  Check(Failed, AWhat + ': no error');
+end;
+
+procedure TestUDP;
+begin
+  TestCopy('udp', '', TMediaNetworkSettings.Live, '?fifo_size=100000');
+end;
+
+procedure TestRTMP;
+begin
+  TestCopy('rtmp', '/live/secret-key', TMediaNetworkSettings.Live);
+end;
+
+procedure TestFast;
+var
+  Network: TMediaNetworkSettings;
+begin
+  Network:=TMediaNetworkSettings.Live;
+  Network.Realtime:=False;
+  TestCopy('tcp', '', Network);
+  TestCopy('http', '/live', Network);
+  Network.Listen:=True;
+  TestCopy('tcp', '', Network);
+end;
+
+procedure TestEncryptedSRT;
+var
+  Network: TMediaNetworkSettings;
+begin
+  Network:=TMediaNetworkSettings.Live;
+  if NOT TMediaCapabilities.HasOutputProtocol('srt') then
+  begin
+    Report('SRT skipped: this runtime does not have it');
+    Send(NextAddress('srt'), TMediaLive.DefaultSettings, mecUnsupported, 'Missing protocol');
+    Exit;
+  end;
+  Network.LatencyMilliseconds:=200;
+  Network.Passphrase:='correct horse battery';
+  TestCopy('srt', '', Network, '?passphrase=correct%20horse%20battery');
+end;
+
+procedure TestListeningSRT;
+var
+  Network: TMediaNetworkSettings;
+begin
+  Network:=TMediaNetworkSettings.Live;
+  if NOT TMediaCapabilities.HasOutputProtocol('srt') then
+    Exit;
+  Network.Listen:=True;
+  TestCopy('srt', '', Network);
+end;
+
+// Two files, the second of another format, so that both are encoded.
+procedure TestEncoded;
+var
+  Receiver: TReceiver;
+  Settings: TMediaJoinSettings;
+  Sent: TMediaJoinResult;
+  Info: TMediaInfo;
+  Address, Filename: String;
+begin
+  if NOT TMediaCapabilities.HasEncoder('libx264') then
+  begin
+    Report('Encoding skipped: this runtime has no libx264');
+    Exit;
+  end;
+  Address:=NextAddress('rtmp') + '/live/key';
+  Filename:=Directory.FileName('encoded.flv');
+  Settings:=TMediaLive.DefaultSettings;
+  Receiver:=TReceiver.Create(Address, True);
+  try
+    Sleep(400);
+    Sent:=TMediaLive.SendParts([TMediaJoinPart.Create(Fixture('remux.mp4'), TMediaTime.Unknown, TMediaTime.FromSeconds(1)),
+      TMediaJoinPart.Create(Fixture('film.mkv'), TMediaTime.Unknown, TMediaTime.FromSeconds(2))], Address, Settings);
+    Check(NOT Sent.Copied, 'Different files cannot be copied');
+    Receiver.Complete(Filename);
+    Info:=TMediaProbe.ProbeFile(Filename, TMediaInputSettings.Default);
+    Check(Info.FormatName = 'flv', 'RTMP needs FLV, not ' + Info.FormatName);
+    Check(Length(Info.Streams) = 2, 'Pictures and sound expected');
+    Report('encoded: ' + IntToStr(CountPackets(Filename, mkVideo)) + ' pictures, received over ' + IntToStr(Receiver.Milliseconds) + ' ms');
+    Check((CountPackets(Filename, mkVideo) >= 73) AND (CountPackets(Filename, mkVideo) <= 77), 'Three seconds at 25 pictures expected');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+procedure TestMultiplexer;
+var
+  Receiver: TReceiver;
+  Settings: TMediaMultiplexerSettings;
+  Mux: IMediaMultiplexer;
+  Reader: IMediaPacketReader;
+  Packet: IMediaPacket;
+  Tracks: Array of IMediaTrack;
+  Address, Filename: String;
+  Started: UInt64;
+  I: Integer;
+begin
+  Address:=NextAddress('udp');
+  Filename:=Directory.FileName('multiplexed.ts');
+  Settings:=TMediaMultiplexerSettings.Create(mcfMPEGTS);
+  Settings.Network:=TMediaNetworkSettings.Live;
+  Receiver:=TReceiver.Create(Address, False);
+  try
+    Sleep(400);
+    Mux:=TMediaMultiplexer.CreateURL(Address, Settings);
+    Reader:=TMediaPacketReader.OpenFile(Fixture('remux.mp4'));
+    SetLength(Tracks, Length(Reader.Info.Streams));
+    for I:=0 to Length(Tracks) - 1 do
+      Tracks[I]:=Mux.AddTrack(Reader.Formats[Reader.Info.Streams[I].Index]);
+    Started:=MediaClock;
+    while Reader.ReadPacket(Packet) = mrsSample do
+      for I:=0 to Length(Tracks) - 1 do
+        if Tracks[I].Format = Packet.Format then
+          Tracks[I].SubmitPacket(Packet);
+    Mux.Finish;
+    Check(MediaClock - Started > 3500, 'Multiplexer did not pace');
+    Receiver.Complete(Filename);
+    CompareWithSource(Filename, 'multiplexer');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+procedure TestRemux;
+var
+  Receiver: TReceiver;
+  Settings: TMediaRemuxSettings;
+  Network: TMediaNetworkSettings;
+  Address, Filename: String;
+begin
+  Address:=NextAddress('tcp');
+  Filename:=Directory.FileName('remuxed.ts');
+  Network:=TMediaNetworkSettings.Live;
+  Network.Realtime:=False;
+  Settings:=TMediaRemuxSettings.Default;
+  Settings.Network:=Network;
+  Receiver:=TReceiver.Create(Address, True);
+  try
+    Sleep(400);
+    Check(TMediaRemux.CopyFile(Fixture('remux.mp4'), Address, Settings).MuxerName = 'mpegts', 'TCP uses MPEG-TS');
+    Receiver.Complete(Filename);
+    CompareWithSource(Filename, 'remux');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+procedure TestFailures;
+var
+  Receiver: TReceiver;
+  Canceller: TCanceller;
+  Messages: TMessages;
+  Events: TMediaEvents;
+  Source: IMediaCancellationSource;
+  Network: TMediaNetworkSettings;
+  Address: String;
+  Started: UInt64;
+begin
+  // The receiver hangs up early.
+  Address:=NextAddress('tcp');
+  Receiver:=TReceiver.Create(Address, True, 20000);
+  try
+    Sleep(400);
+    Started:=MediaClock;
+    Send(Address, TMediaLive.DefaultSettings, mecInputOutput, 'Hang-up');
+    Check(MediaClock - Started < 3900, 'A lost connection was noticed only at the end');
+  finally
+    Receiver.Free;
+  end;
+
+  Messages:=TMessages.Create;
+  Events:=TMediaEvents.Create;
+  try
+    Events.OnMessage:=Messages.Add;
+    Events.MinimumLevel:=mmlDebug;
+    Send(NextAddress('rtmp') + '/live/secret-key', TMediaLive.DefaultSettings, mecInputOutput, 'Nobody there', nil, Events);
+    Check(Pos('secret', Messages.FText) = 0, 'Messages reveal the key: ' + Messages.FText);
+  finally
+    Events.Free;
+    Messages.Free;
+  end;
+
+  Source:=TMediaCancellation.CreateSource;
+  Canceller:=TCanceller.Create(True);
+  try
+    Canceller.FSource:=Source;
+    Canceller.Start;
+    Started:=MediaClock;
+    Send(NextAddress('udp'), TMediaLive.DefaultSettings, mecCancelled, 'Cancel', Source.Token);
+    Check(MediaClock - Started < 2000, 'Cancelling took too long');
+  finally
+    Canceller.Free;
+  end;
+
+  Send('ftp://127.0.0.1/x', TMediaLive.DefaultSettings, mecInvalidSettings, 'Protocol');
+  Network:=TMediaNetworkSettings.Live;
+  Network.Passphrase:='long enough';
+  Send(NextAddress('udp'), WithNetwork(Network), mecInvalidSettings, 'Passphrase for UDP');
+  Network.Passphrase:='short';
+  Send(NextAddress('srt'), WithNetwork(Network), mecInvalidSettings, 'Short passphrase');
+  Network:=TMediaNetworkSettings.Live;
+  Network.Options:=[TMediaOption.Create(mosProtocol, 'no_such_option', '1')];
+  Send(NextAddress('udp'), WithNetwork(Network), mecInputOutput, 'Unknown option');
+  Network.Options:=[TMediaOption.Create(mosMuxer, 'ttl', '1')];
+  Send(NextAddress('udp'), WithNetwork(Network), mecInvalidSettings, 'Wrong scope');
+end;
+
+procedure RunTogether;
+const
+  TESTS: Array[0..8] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
+    TestMultiplexer, TestEncoded);
+var
+  Threads: Array[0..8] of TTestThread;
+  Error: String;
+  I: Integer;
+begin
+  for I:=0 to High(TESTS) do
+    Threads[I]:=TTestThread.Create(TESTS[I]);
+  Error:='';
+  for I:=0 to High(TESTS) do
+  begin
+    Threads[I].WaitFor;
+    if Error = '' then
+      Error:=Threads[I].FError;
+    Threads[I].Free;
+  end;
+  Check(Error = '', Error);
+end;
+
+begin
+  try
+{$IFDEF FPC}
+    InitCriticalSection(Lock);
+{$ELSE}
+    InitializeCriticalSection(Lock);
+{$ENDIF}
+    Randomize;
+    Port:=21000 + Random(20000);
+    Directory:=TMediaTestDirectory.Create;
+    try
+      TestFailures;
+      RunTogether;
+    finally
+      Directory.Free;
+    end;
+    WriteLn('PASS: live sending over UDP, RTP, TCP, HTTP, SRT and RTMP, real time, listening, encryption, errors and cancellation');
+  except
+    on E: Exception do
+    begin
+      WriteLn(E.ClassName, ': ', E.Message);
+      Halt(1);
+    end;
+  end;
+end.
