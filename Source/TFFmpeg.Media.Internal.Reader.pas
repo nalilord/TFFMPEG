@@ -59,7 +59,9 @@ uses
   TFFmpeg.Decoder,
   TFFmpeg.AudioResampler,
   TFFmpeg.VideoScaler,
+  TFFmpeg.Media.Events,
   TFFmpeg.Media.Internal.Chapters,
+  TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.FilterGraph,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Input,
@@ -68,6 +70,12 @@ uses
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Internal.Frames,
   TFFmpeg.Media.Internal.Native;
+
+const
+  // Smaller deviations are inaudible, and coarse timestamps cause them all the time.
+  GAP_TOLERANCE = 20000;
+  // More is a broken clock, such as a wrapped MPEG-TS one.
+  MAX_GAP = Int64(12) * 3600 * 1000000;
 
 type
   TMediaReaderSession = class(TInterfacedObject, IMediaReader)
@@ -100,6 +108,10 @@ type
     FAudioOutputSamples: Int64;
     FAudioInputSamples: Int64;
     FAudioPacketDuration: Boolean;
+    // Silence still to deliver, in input samples, before the frame behind the gap.
+    FGapSamples: Int64;
+    FGapFrame: PAVFrame;
+    FGapReported: Boolean;
     FVideoWidth: Integer;
     FVideoHeight: Integer;
     FVideoFormat: Integer;
@@ -114,6 +126,8 @@ type
     function FrameTime(ADecoder: Integer; AValue: Int64): TMediaTime;
     function VideoSample: IMediaSample;
     function AudioSample(AFlush: Boolean): IMediaSample;
+    procedure HoldGap(ALength: Int64; const APosition: TMediaTime);
+    procedure NextGapFrame;
     procedure ResetPump;
     function Pump(out ASample: IMediaSample): TMediaReadStatus;
   public
@@ -593,7 +607,8 @@ begin
   FResampler:=TFFmpegAudioResampler.Create;
   FPacket:=av_packet_alloc;
   FFrame:=av_frame_alloc;
-  if NOT Assigned(FPacket) OR NOT Assigned(FFrame) then
+  FGapFrame:=av_frame_alloc;
+  if NOT Assigned(FPacket) OR NOT Assigned(FFrame) OR NOT Assigned(FGapFrame) then
     raise EFFmpegMediaError.Create(mecDecode, 'Open reader', 'Cannot allocate decode buffers');
   ResetPump;
   FOperation.Check('Open reader');
@@ -619,6 +634,7 @@ begin
   FOpened:=False;
   av_packet_free(@FPacket);
   av_frame_free(@FFrame);
+  av_frame_free(@FGapFrame);
   FResampler.Free;
   FResampler:=nil;
   FreeAndNil(FDeinterlacer);
@@ -651,6 +667,8 @@ var
 begin
   av_packet_unref(FPacket);
   av_frame_unref(FFrame);
+  av_frame_unref(FGapFrame);
+  FGapSamples:=0;
   FPendingDecoder:=-1;
   FDemuxDone:=False;
   for I:=0 to 1 do
@@ -854,6 +872,38 @@ begin
   end;
 end;
 
+// Keeps the current frame until the silence before it is delivered.
+procedure TMediaReaderSession.HoldGap(ALength: Int64; const APosition: TMediaTime);
+begin
+  if ALength > MAX_GAP then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Read audio', 'Audio timestamp discontinuity of more than 12 hours');
+  FGapSamples:=av_rescale(ALength, FAudioInputRate, 1000000);
+  av_frame_move_ref(FGapFrame, FFrame);
+  if NOT FGapReported then
+    PostMediaMessage(mmlWarning, 'Sound is missing at ' + FormatFloat('0.000', APosition.Seconds) + ' s; gaps are filled with silence');
+  FGapReported:=True;
+end;
+
+// Up to a second of silence, or the frame behind it.
+procedure TMediaReaderSession.NextGapFrame;
+begin
+  if FGapSamples = 0 then
+  begin
+    av_frame_move_ref(FFrame, FGapFrame);
+    Exit;
+  end;
+  FFrame.format:=FAudioInputFormat;
+  FFrame.sample_rate:=FAudioInputRate;
+  FFrame.nb_samples:=Integer(Min(FGapSamples, FAudioInputRate));
+  FFrame.pts:=AV_NOPTS_VALUE;
+  FFrame.best_effort_timestamp:=AV_NOPTS_VALUE;
+  CheckNative(av_channel_layout_copy(@FFrame.ch_layout, @FAudioInputLayout), 'Fill audio gap');
+  CheckNative(av_frame_get_buffer(FFrame, 0), 'Fill audio gap');
+  CheckNative(av_samples_set_silence(FFrame.extended_data, 0, FFrame.nb_samples, FFrame.ch_layout.nb_channels,
+    TAVSampleFormat(FAudioInputFormat)), 'Fill audio gap');
+  Dec(FGapSamples, FFrame.nb_samples);
+end;
+
 function TMediaReaderSession.AudioSample(AFlush: Boolean): IMediaSample;
 var
   Buffer: PByte;
@@ -922,7 +972,15 @@ begin
         // File readers retain their contiguous, sample-count clock contract.
         FAudioAnchor:=FAudioAnchor.Add(TMediaTime.FromMicroseconds(Difference));
       end else
-      if (Difference > Tolerance) OR (Difference < -Tolerance) then
+      if FSettings.Input.FillAudioGaps AND (Abs(Difference) <= Max(Tolerance, GAP_TOLERANCE)) then
+        Difference:=0
+      else
+      if FSettings.Input.FillAudioGaps AND (Difference > 0) then
+      begin
+        HoldGap(Difference, ExpectedTimestamp);
+        Exit;
+      end;
+      if NOT FDeviceInput AND ((Difference > Tolerance) OR (Difference < -Tolerance)) then
         raise EFFmpegMediaError.Create(mecUnsupported, 'Read audio', 'Audio timestamp discontinuity requires an explicit gap policy');
     end;
     if FAudioInputSamples > High(Int64) - FFrame.nb_samples then
@@ -973,6 +1031,18 @@ begin
   while True do
   begin
     FOperation.Check('Read sample');
+    if Assigned(FGapFrame.buf[0]) then
+    begin
+      NextGapFrame;
+      try
+        ASample:=AudioSample(False);
+      finally
+        av_frame_unref(FFrame);
+      end;
+      if Assigned(ASample) then
+        Exit(mrsSample);
+      Continue;
+    end;
     ReceivedFrame:=False;
     for I:=0 to 1 do
       if NOT FDecoderDone[I] then

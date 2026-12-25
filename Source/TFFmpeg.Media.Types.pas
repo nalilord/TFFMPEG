@@ -161,6 +161,7 @@ type
     FMaxStreams: Integer;
     FMaxProbeBytes: Int64;
     FTimeoutMilliseconds: Cardinal;
+    FFillAudioGaps: Boolean;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
@@ -170,6 +171,10 @@ type
     property MaxStreams: Integer read FMaxStreams write FMaxStreams;
     property MaxProbeBytes: Int64 read FMaxProbeBytes write FMaxProbeBytes;
     property TimeoutMilliseconds: Cardinal read FTimeoutMilliseconds write FTimeoutMilliseconds;
+    // Replaces missing sound with silence, wherever sound is decoded. Without
+    // it, reading fails at a gap. Deviations up to 20 ms are then left alone.
+    // Only gaps between sound are filled, not a late start or an early end.
+    property FillAudioGaps: Boolean read FFillAudioGaps write FFillAudioGaps;
     property Options: TMediaOptions read GetOptions write SetOptions;
   end;
 

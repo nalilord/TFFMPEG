@@ -503,6 +503,7 @@ end;
 function ToneAt(const AFilename: String; AStream: Integer; ATime: Double): Integer;
 var
   Settings: TMediaReaderSettings;
+  Input: TMediaInputSettings;
   Reader: IMediaReader;
   Sample: IMediaSample;
   Buffer: IMediaAudioBuffer;
@@ -516,10 +517,15 @@ begin
   Settings.AudioStreamIndex:=AStream;
   Settings.SampleRate:=48000;
   Settings.Channels:=1;
+  // Copied sound may have gaps.
+  Input:=Settings.Input;
+  Input.FillAudioGaps:=True;
+  Settings.Input:=Input;
   Reader:=TMediaReader.OpenFile(AFilename, Settings);
-  // Copied sound may have gaps, which the reader does not cross.
-  if ATime > 1 then
-    Reader.Seek(Milliseconds(Round(ATime * 1000) - 500));
+  // Positions for seeking count from the start of the track.
+  Position:=ATime - 0.5 - Reader.PresentationOrigin.Seconds;
+  if Position > 0 then
+    Reader.Seek(Milliseconds(Round(Position * 1000)));
   Position:=0;
   Crossings:=0;
   Peak:=0;
@@ -585,6 +591,8 @@ var
   Remux: TMediaRemuxSettings;
   Joined: TMediaJoinResult;
   Parts: TMediaJoinParts;
+  Filled: TMediaAVConvertSettings;
+  Input: TMediaInputSettings;
   Name, Text, Plain: String;
   Failed: Boolean;
 begin
@@ -646,6 +654,18 @@ begin
   CheckTones(Name, 3, [0.5, 1.5, 5.5, 6.5, 7.5, 11.5], [0, 1320, 0, 0, 1320, 0]);
   CheckHas(Subtitles(ADirectory, Name, 4), '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Copied');
   CheckHas(Subtitles(ADirectory, Name, 5), '00:00:07,000 --> 00:00:09,000', 'Copied');
+
+  // The French sound has a gap now, which a conversion can fill.
+  Filled:=Preset(True);
+  Filled.AudioStreamIndex:=3;
+  Input:=Filled.Input;
+  Input.FillAudioGaps:=True;
+  Filled.Input:=Input;
+  Plain:=ADirectory.FileName('filled.mkv');
+  TMediaConvert.MediaFile(Name, Plain, Filled);
+  // From 1 to 11 seconds; a late start is kept.
+  CheckContinuous(Plain, 1, 10);
+  CheckTones(Plain, 1, [0.5, 1.5, 4.5, 5.5, 6.5, 7.5, 10.5], [0, 1320, 1320, 0, 0, 1320, 1320]);
 
   // Missing subtitles do not prevent copying, wherever they are missing.
   Remux:=TMediaRemuxSettings.Default;

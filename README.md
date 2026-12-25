@@ -305,6 +305,23 @@ simultaneous ones are joined. Subtitle files may use an old code page: text that
 not valid UTF-8 is read as Windows-1252, or as `CodePage` says. Burning in needs
 FFmpeg's `subtitles` filter.
 
+### Read sound with gaps
+
+Recordings with lost packets, and some copied joins, have holes in their sound. By
+default reading fails there, so that nothing is lost unnoticed. `FillAudioGaps`
+replaces them with silence and keeps sound and picture together:
+
+```pascal
+Input:=Settings.Input;
+Input.FillAudioGaps:=True;
+Settings.Input:=Input;
+```
+
+It belongs to the input settings and so works for reading, converting, joining and
+waveforms. The first gap is reported as a warning message. Deviations up to 20 ms
+are left alone. A late start or early end of the sound is not filled, and sound
+whose timestamps jump back still fails.
+
 ### Join files, edit chapters and draw previews
 
 ```pascal
@@ -360,7 +377,7 @@ continue each other, in whatever order the files have them. A `Streams` list mea
 the same numbers in every file. Sound that a file lacks becomes silence, which needs
 conversion; missing subtitles stay empty. When copying, a sound track that is shorter
 than its file leaves a gap, which players skip but `TMediaReader` refuses to read
-across; `mjmConvert` fills it. `SubtitleFiles` and `BurnIn.FromFile` count from the
+across unless `FillAudioGaps` is on; `mjmConvert` fills it. `SubtitleFiles` and `BurnIn.FromFile` count from the
 beginning of the joined file. `Joined.Tracks` lists what was kept or left out.
 
 `TMediaInfo.Chapters` reads chapters. Conversions keep them, cut to the converted

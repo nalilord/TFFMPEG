@@ -298,12 +298,80 @@ begin
   WriteLn('PASS: elapsed read/seek timeout, stale-output clearing and terminal interrupted state');
 end;
 
+// Reads all sound as 16 bit samples and requires a continuous timeline.
+function ReadPCM(const AName: String; ARate, AChannels: Integer; AFill: Boolean; ASeek: Integer = -1): TBytes;
+var
+  Reader: IMediaReader;
+  Settings: TMediaReaderSettings;
+  InputSettings: TMediaInputSettings;
+  Sample: IMediaSample;
+  Buffer: IMediaAudioBuffer;
+  Bytes: TBytes;
+  Start, Expected: Int64;
+  Size: Integer;
+begin
+  Settings:=TMediaReaderSettings.Default;
+  InputSettings:=Settings.Input;
+  InputSettings.FillAudioGaps:=AFill;
+  Settings.Input:=InputSettings;
+  Settings.SampleRate:=ARate;
+  Settings.Channels:=AChannels;
+  Reader:=TMediaReader.OpenFile(Fixture(AName), Settings);
+  if ASeek >= 0 then
+    Reader.Seek(TMediaTime.FromMicroseconds(Int64(ASeek) * 1000));
+  Result:=nil;
+  Start:=-1;
+  while Reader.ReadSample(Sample) = mrsSample do
+  begin
+    Buffer:=Sample AS IMediaAudioBuffer;
+    if Start < 0 then
+      Start:=Buffer.Timestamp.Microseconds;
+    Expected:=Start + Int64(Length(Result) DIV (2 * AChannels)) * 1000000 DIV ARate;
+    Check(Abs(Buffer.Timestamp.Microseconds - Expected) <= 2, 'Filled sound keeps one clock');
+    Check(Buffer.SampleCount <= ARate, 'Silence comes in pieces');
+    Bytes:=Buffer.CopyBytes;
+    Size:=Length(Result);
+    SetLength(Result, Size + Length(Bytes));
+    Move(Bytes[0], Result[Size], Length(Bytes));
+  end;
+end;
+
+procedure TestAudioGap;
+var
+  Source, Filled: TBytes;
+  Failed: Boolean;
+  I: Integer;
+begin
+  Failed:=False;
+  try
+    ReadPCM('audio-gap.mka', 24000, 1, False);
+  except
+    on E: EFFmpegMediaError do
+      Failed:=E.Category = mecUnsupported;
+  end;
+  Check(Failed, 'A gap fails by default');
+  // The fixture is markers.wav with 50 ms missing after sample 1200.
+  Source:=ReadPCM('markers.wav', 24000, 1, False);
+  Filled:=ReadPCM('audio-gap.mka', 24000, 1, True);
+  Check(Length(Filled) = Length(Source) + 2400, 'Exactly the gap is added: ' + IntToStr(Length(Filled) - Length(Source)));
+  Check(CompareMem(@Source[0], @Filled[0], 2400), 'Sound before the gap');
+  for I:=2400 to 4799 do
+    Check(Filled[I] = 0, 'Silence in the gap');
+  Check(CompareMem(@Source[2400], @Filled[4800], Length(Source) - 2400), 'Sound after the gap');
+  Check(Length(ReadPCM('audio-gap.mka', 48000, 2, True)) = Length(Filled) * 4, 'Gap with another sound format');
+  Source:=ReadPCM('markers.wav', 24000, 1, True);
+  Check(Length(Source) + 2400 = Length(Filled), 'Sound without gaps is unchanged');
+  Check(Length(ReadPCM('audio-gap.mka', 24000, 1, True, 0)) = Length(Filled), 'Gap after seeking');
+  WriteLn('PASS: sound gaps fail by default or become exact silence');
+end;
+
 begin
   try
     TestVideoAndMixed;
     TestPCMAndCancellation;
     TestLifecycleAndLimits;
     TestReadTimeout;
+    TestAudioGap;
   except
     on E: Exception do
     begin
