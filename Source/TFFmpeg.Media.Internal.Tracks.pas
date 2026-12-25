@@ -518,7 +518,7 @@ begin
   FCore.OnStart:=FOutput.Start;
   FOutput.Index:=FOutput.Tracks.AddEncoder(FCore.Context);
   // MP4 cannot store both a late start and AAC's trimmed priming.
-  FFillStart:=(FCore.Context.codec_id = AV_CODEC_ID_AAC) AND IsMovieMuxer(UTF8PtrToString(FOutput.Tracks.GetFormat.name));
+  FFillStart:=(FCore.Context.codec_id = AV_CODEC_ID_AAC) AND FOutput.Tracks.NeedsFilledStart;
 end;
 
 destructor TAudioFeed.Destroy;

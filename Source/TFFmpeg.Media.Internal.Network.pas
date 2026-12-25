@@ -26,9 +26,11 @@ type
     // How late the last packet was, and where sending continues after an outage.
     FLag: Int64;
     FResume: Int64;
+    FAttachment: TObject;
     procedure Sleep(AMilliseconds: Int64);
   public
     constructor Create(AOperation: TMediaOperation; const AURL: String; const ASettings: TMediaNetworkSettings);
+    destructor Destroy; override;
     procedure Pace(ATime: Int64); override;
     function Lost(ACode: Integer): Boolean; override;
     function WantsAttempt: Boolean; override;
@@ -36,6 +38,8 @@ type
     function Outdated(ATime: Int64): Boolean; override;
     // SRT drops what it has not delivered when it closes.
     procedure Drain;
+    // Freed with the pacer.
+    property Attachment: TObject read FAttachment write FAttachment;
   end;
 
 function IsNetworkAddress(const AName: String): Boolean;
@@ -234,6 +238,12 @@ begin
     FDelay:=DEFAULT_RETRY_DELAY;
   if Scheme(AURL) = 'srt' then
     FLinger:=ASettings.LatencyMilliseconds + 500;
+end;
+
+destructor TMediaPacer.Destroy;
+begin
+  FAttachment.Free;
+  inherited Destroy;
 end;
 
 procedure TMediaPacer.Sleep(AMilliseconds: Int64);

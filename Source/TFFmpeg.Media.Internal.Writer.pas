@@ -21,6 +21,8 @@ type
     function GetStream(AIndex: Integer): PAVStream;
     // Index of the writer's own video or audio track, -1 without one.
     function MainTrack(AKind: TMediaKind): Integer;
+    // The container cannot store a late start of AAC sound.
+    function NeedsFilledStart: Boolean;
     function AddTrack(AParameters: PAVCodecParameters; const ATimeBase: TAVRational): Integer;
     function AddEncoder(AContext: PAVCodecContext): Integer;
     // Timestamps in the time base given above.
@@ -49,6 +51,7 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Internal.Chapters,
+  TFFmpeg.Media.Internal.Destinations,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
@@ -88,6 +91,7 @@ type
     function GetFormat: PAVOutputFormat;
     function GetStream(AIndex: Integer): PAVStream;
     function MainTrack(AKind: TMediaKind): Integer;
+    function NeedsFilledStart: Boolean;
     function AddTrack(AParameters: PAVCodecParameters; const ATimeBase: TAVRational): Integer;
     function AddEncoder(AContext: PAVCodecContext): Integer;
     procedure WriteTrack(APacket: PAVPacket; AIndex: Integer);
@@ -107,7 +111,7 @@ var
   Key, Value: UTF8String;
 begin
   inherited Create;
-  if (AFilename = '') OR (Pos(#0, AFilename) > 0) then
+  if ((AFilename = '') AND NOT Assigned(ASettings.Network.Destinations)) OR (Pos(#0, AFilename) > 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open writer', 'A local destination filename without NUL is required');
   ASettings.Validate;
   FSettings:=ASettings;
@@ -116,7 +120,7 @@ begin
   FOutput:=TFFmpegOutput.Create;
   // Allocate creates no file. Preflight codecs before reserving the sibling.
   if ASettings.Network.Enabled then
-    AllocateNetwork(FOutput, ASettings.MuxerName, AFilename, ASettings.Network)
+    AllocateDestination(FOutput, ASettings.MuxerName, AFilename, ASettings.Network)
   else
     CheckNative(FOutput.Allocate(ASettings.MuxerName, AFilename), mecUnsupported, 'Select muxer');
   if ASettings.Video.Enabled then
@@ -135,9 +139,8 @@ begin
   // Reallocate with the reserved sibling, retaining the opened encoders.
   if ASettings.Network.Enabled then
   begin
-    AllocateNetwork(FOutput, ASettings.MuxerName, AFilename, ASettings.Network);
-    FPacer:=TMediaPacer.Create(FOperation, AFilename, ASettings.Network);
-    FOutput.Connection:=FPacer;
+    AllocateDestination(FOutput, ASettings.MuxerName, AFilename, ASettings.Network);
+    FPacer:=ConnectDestination(FOutput, FOperation, AFilename, ASettings.TimeoutMilliseconds, ASettings.Network);
   end else
   begin
     FFile:=TMediaLocalOutput.Create(AFilename, ASettings.Overwrite);
@@ -306,7 +309,7 @@ begin
   try
     // AAC in MP4 uses its only edit to trim the encoder's delay, so a late start
     // cannot be stored and becomes silence.
-    if (FEncoders[1].Context.codec_id = AV_CODEC_ID_AAC) AND IsMovieMuxer(FSettings.MuxerName) then
+    if (FEncoders[1].Context.codec_id = AV_CODEC_ID_AAC) AND NeedsFilledStart then
       FEncoders[1].FillStart(ABuffer);
     FEncoders[1].SubmitAudio(ABuffer);
   except
@@ -395,6 +398,11 @@ begin
     Result:=FStreamIndexes[0];
   if (AKind = mkAudio) AND Assigned(FEncoders[1]) then
     Result:=FStreamIndexes[1];
+end;
+
+function TMediaWriterSession.NeedsFilledStart: Boolean;
+begin
+  Result:=IsMovieMuxer(FSettings.MuxerName) OR HasMovieDestination(FSettings.Network);
 end;
 
 function TMediaWriterSession.AddTrack(AParameters: PAVCodecParameters; const ATimeBase: TAVRational): Integer;

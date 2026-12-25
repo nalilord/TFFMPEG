@@ -29,6 +29,9 @@ function WrapPacket(APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStrea
 // Caller frees the result with av_packet_free.
 function ReferencePacket(const APacket: IMediaPacket): PAVPacket;
 
+// Puts codec headers before a keyframe that lacks them; replaces the packet.
+function PrependHeaders(var APacket: PAVPacket; const AHeaders: TBytes): Integer;
+
 function OpenPacketReader(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
   const AToken: IMediaCancellationToken): IMediaPacketReader;
 
@@ -817,6 +820,31 @@ begin
     Exit;
   end;
   SeekNative(Target, False);
+end;
+
+function PrependHeaders(var APacket: PAVPacket; const AHeaders: TBytes): Integer;
+var
+  Extended: PAVPacket;
+begin
+  Result:=0;
+  if (Length(AHeaders) = 0) OR ((APacket.flags AND AV_PKT_FLAG_KEY) = 0) OR
+    ((APacket.size >= Length(AHeaders)) AND CompareMem(APacket.data, @AHeaders[0], Length(AHeaders))) then
+    Exit;
+  Extended:=av_packet_alloc;
+  if NOT Assigned(Extended) then
+    Exit(AVERROR_ENOMEM);
+  Result:=av_new_packet(Extended, Length(AHeaders) + APacket.size);
+  if Result >= 0 then
+    Result:=av_packet_copy_props(Extended, APacket);
+  if Result < 0 then
+  begin
+    av_packet_free(@Extended);
+    Exit;
+  end;
+  Move(AHeaders[0], Extended.data^, Length(AHeaders));
+  Move(APacket.data^, PByte(NativeUInt(Extended.data) + NativeUInt(Length(AHeaders)))^, APacket.size);
+  av_packet_free(@APacket);
+  APacket:=Extended;
 end;
 
 function OpenPacketReader(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;

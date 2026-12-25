@@ -37,6 +37,7 @@ uses
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Packets,
   TFFmpeg.Media.Encoder,
+  TFFmpeg.Media.Internal.Destinations,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
@@ -78,7 +79,6 @@ type
     function MuxerOptions: TMediaOptions;
     function NewTrack(const AFormat: IMediaTrackFormat; const AEncoder: IMediaEncoder; const ASettings: TMediaTrackSettings;
       AProgram: Integer): IMediaTrack;
-    procedure AddHeaders(var APacket: PAVPacket; const AHeaders: TBytes);
     procedure Submit(AIndex: Integer; const APacket: IMediaPacket);
   public
     constructor Create(const ASettings: TMediaMultiplexerSettings; const AToken: IMediaCancellationToken);
@@ -290,9 +290,8 @@ begin
       end;
     motURL:
       begin
-        AllocateNetwork(FOutput, FMuxer, AName, FSettings.Network);
-        FPacer:=TMediaPacer.Create(FOperation, AName, FSettings.Network);
-        FOutput.Connection:=FPacer;
+        AllocateDestination(FOutput, FMuxer, AName, FSettings.Network);
+        FPacer:=ConnectDestination(FOutput, FOperation, AName, FSettings.TimeoutMilliseconds, FSettings.Network);
       end;
   end;
   SetMetadata(FOutput.FormatContext.metadata, FSettings.Metadata);
@@ -548,29 +547,6 @@ begin
   end;
 end;
 
-procedure TMuxSession.AddHeaders(var APacket: PAVPacket; const AHeaders: TBytes);
-var
-  Extended: PAVPacket;
-begin
-  if (Length(AHeaders) = 0) OR ((APacket.flags AND AV_PKT_FLAG_KEY) = 0) OR
-    ((APacket.size >= Length(AHeaders)) AND CompareMem(APacket.data, @AHeaders[0], Length(AHeaders))) then
-    Exit;
-  Extended:=av_packet_alloc;
-  if NOT Assigned(Extended) then
-    raise EFFmpegMediaError.Create(mecEncode, 'Submit packet', 'Cannot allocate packet');
-  try
-    CheckNative(av_new_packet(Extended, Length(AHeaders) + APacket.size), mecEncode, 'Submit packet');
-    CheckNative(av_packet_copy_props(Extended, APacket), mecEncode, 'Submit packet');
-    Move(AHeaders[0], Extended.data^, Length(AHeaders));
-    Move(APacket.data^, PByte(NativeUInt(Extended.data) + NativeUInt(Length(AHeaders)))^, APacket.size);
-  except
-    av_packet_free(@Extended);
-    raise;
-  end;
-  av_packet_free(@APacket);
-  APacket:=Extended;
-end;
-
 procedure TMuxSession.Submit(AIndex: Integer; const APacket: IMediaPacket);
 var
   Packet: PAVPacket;
@@ -598,7 +574,7 @@ begin
       if (Packet.pts < Packet.dts) OR ((FTracks[AIndex].LastDecode <> AV_NOPTS_VALUE) AND (Packet.dts < FTracks[AIndex].LastDecode)) then
         raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit packet', 'Packets must arrive in decode order and be shown no earlier than decoded');
     end;
-    AddHeaders(Packet, FTracks[AIndex].Headers);
+    CheckNative(PrependHeaders(Packet, FTracks[AIndex].Headers), mecEncode, 'Submit packet');
     Start;
     FOperation.RestartTimeout;
     try

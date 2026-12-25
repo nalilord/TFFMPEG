@@ -32,7 +32,7 @@ No VCL or FMX dependency is required.
 | **Convert files** | Opus, MP3 and FLAC audio; H.264, HEVC, AV1 and VP9 video presets with quality levels; exact ranges |
 | **Filter** | [Crop, rotate, flip, fade, text, logos, volume, loudness](Source/TFFmpeg.Media.Filters.pas), speed and deinterlacing, or any FFmpeg filter description; in conversion, on a reader or before your own encoder |
 | **Join** | [Files one after another](Source/TFFmpeg.Media.Join.pas), copied without quality loss if their formats match and converted otherwise, with chapters |
-| **Send live** | [Files in real time](Source/TFFmpeg.Media.Live.pas) over UDP, RTP, SRT, TCP, RTMP or HTTP, one after another; encoded only if needed |
+| **Send live** | [Files in real time](Source/TFFmpeg.Media.Live.pas) over UDP, RTP, SRT, TCP, RTMP or HTTP, one after another, to several destinations and recordings at once; encoded only if needed |
 | **Preview** | [Thumbnail sheets](Source/TFFmpeg.Media.Thumbnails.pas) and [waveforms](Source/TFFmpeg.Media.Waveform.pas) as data or pictures |
 | **Capture and record** | Windows DirectShow discovery, mode queries, camera/microphone capture, bounded preview queues and timed or gracefully stopped recording |
 
@@ -390,9 +390,28 @@ next keyframe with times from zero. A warning message reports the loss and the r
 Without `Realtime` the sender waits instead and loses only what was under way. If the
 files end while the connection is lost, an error is raised.
 
+Several destinations share one encoding, and recordings may be among them:
+
+```pascal
+var
+  Targets: IMediaDestinations;
+...
+Targets:=TMediaDestinations.Create([
+  TMediaDestination.ToAddress('rtmp://example.com/live/stream-key'),
+  TMediaDestination.ToAddress('srt://backup.example.com:9000', Network),
+  TMediaDestination.ToFile('recording.mkv')]);
+TMediaLive.SendTo([TMediaJoinPart.Create('talk.mp4')], Targets, TMediaLive.DefaultSettings);
+```
+
+Each has its own thread, connection settings and container and does not disturb the
+others. One that is lost for good is left out; the call only fails if none is left or
+no address answers at the start. `Targets.States` and `Targets.ErrorTexts` tell how each
+one is doing, also from other threads and afterwards. Recordings are kept if you cancel.
+Every container must hold the codecs, otherwise the files are encoded.
+
 `TMediaMultiplexerSettings.Network` does the same for your own tracks with
 `CreateURL`, where `Connected` tells the current state, and the `Network` property of the remux and writer settings makes their
-destination an address. Set `Network.Realtime` to `False` for sources that are live
+destination an address; `Network.Destinations` sends to several there too. Set `Network.Realtime` to `False` for sources that are live
 already, such as a camera.
 
 ### Join files, edit chapters and draw previews

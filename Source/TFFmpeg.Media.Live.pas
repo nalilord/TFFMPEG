@@ -6,6 +6,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Events,
+  TFFmpeg.Media.Network,
   TFFmpeg.Media.Join;
 
 type
@@ -29,14 +30,18 @@ type
     class function SendParts(const AParts: Array of TMediaJoinPart; const AURL: String; const ASettings: TMediaJoinSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaJoinResult; static;
+    // Sends to several destinations at once, encoding only once. See IMediaDestinations.
+    class function SendTo(const AParts: Array of TMediaJoinPart; const ADestinations: IMediaDestinations; const ASettings: TMediaJoinSettings;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaJoinResult; static;
   end;
 
 implementation
 
 uses
   TFFmpeg.Media.Writer,
-  TFFmpeg.Media.Convert,
-  TFFmpeg.Media.Network;
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Convert;
 
 const
   TIMEOUT_MILLISECONDS = 10000;
@@ -108,6 +113,30 @@ begin
     Settings.Convert:=Convert;
   end;
   Result:=TMediaJoin.Parts(AParts, AURL, Settings, AProgress, AToken, AEvents);
+end;
+
+class function TMediaLive.SendTo(const AParts: Array of TMediaJoinPart; const ADestinations: IMediaDestinations;
+  const ASettings: TMediaJoinSettings; AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken;
+  AEvents: TMediaEvents): TMediaJoinResult;
+var
+  Settings: TMediaJoinSettings;
+  Convert: TMediaAVConvertSettings;
+  Output: TMediaWriterSettings;
+  Network: TMediaNetworkSettings;
+begin
+  if NOT Assigned(ADestinations) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Send', 'Destinations are required');
+  Settings:=ASettings;
+  Convert:=Settings.Convert;
+  Output:=Convert.Output;
+  Network:=Output.Network;
+  if NOT Network.Enabled then
+    Network:=TMediaNetworkSettings.Live;
+  Network.Destinations:=ADestinations;
+  Output.Network:=Network;
+  Convert.Output:=Output;
+  Settings.Convert:=Convert;
+  Result:=TMediaJoin.Parts(AParts, '', Settings, AProgress, AToken, AEvents);
 end;
 
 end.

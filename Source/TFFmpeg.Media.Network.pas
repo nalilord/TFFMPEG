@@ -10,6 +10,8 @@ const
   MEDIA_RECONNECT_FOREVER = -1;
 
 type
+  IMediaDestinations = interface;
+
   // How to send to a udp, rtp, srt, tcp, rtmp, rtmps, http or https address.
   // Settings that the protocol does not know are refused.
   TMediaNetworkSettings = record
@@ -26,6 +28,7 @@ type
     FReconnectMilliseconds: Integer;
     FRetryDelayMilliseconds: Integer;
     FOptions: TMediaOptions;
+    FDestinations: IMediaDestinations;
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
   public
@@ -61,6 +64,61 @@ type
     property RetryDelayMilliseconds: Integer read FRetryDelayMilliseconds write FRetryDelayMilliseconds;
     // Raw protocol options with the scope mosProtocol, for everything else.
     property Options: TMediaOptions read GetOptions write SetOptions;
+    // Sends to all of these instead of the destination given elsewhere. Of the
+    // settings here only Enabled and Realtime then apply; use Realtime unless
+    // the slowest destination shall set the pace.
+    property Destinations: IMediaDestinations read FDestinations write FDestinations;
+  end;
+
+  // An address or a file.
+  TMediaDestination = record
+  private
+    FAddress: String;
+    FIsFile: Boolean;
+    FNetwork: TMediaNetworkSettings;
+    FOverwrite: Boolean;
+    FMuxerName: String;
+    FOptions: TMediaOptions;
+    function GetOptions: TMediaOptions;
+    procedure SetOptions(const AValue: TMediaOptions);
+  public
+    class function ToAddress(const AURL: String): TMediaDestination; overload; static;
+    class function ToAddress(const AURL: String; const ANetwork: TMediaNetworkSettings): TMediaDestination; overload; static;
+    // Records what is sent. Matroska and MPEG-TS survive a crash, MP4 does not.
+    class function ToFile(const AFilename: String; AOverwrite: Boolean = False): TMediaDestination; static;
+    procedure Validate;
+    property Address: String read FAddress;
+    property IsFile: Boolean read FIsFile;
+    property Overwrite: Boolean read FOverwrite;
+    property Network: TMediaNetworkSettings read FNetwork write FNetwork;
+    // Empty chooses by protocol or extension.
+    property MuxerName: String read FMuxerName write FMuxerName;
+    // Muxer options for this destination.
+    property Options: TMediaOptions read GetOptions write SetOptions;
+  end;
+
+  TMediaDestinationState = (mdsIdle, mdsConnecting, mdsSending, mdsOffline, mdsFinished, mdsFailed);
+
+  // Every destination has its own thread and does not disturb the others. One
+  // that cannot be reached or fails is tried again as its Network settings say and
+  // then left out; the operation only fails if none is left. At least one address
+  // must answer at the start. Files are kept even if sending is cancelled or
+  // fails later. States may be read from any thread and remain afterwards.
+  IMediaDestinations = interface
+    ['{6E1C6B0A-5A52-4C84-9C5F-0B7D0A5E2D37}']
+    function GetCount: Integer;
+    function GetItem(AIndex: Integer): TMediaDestination;
+    function GetState(AIndex: Integer): TMediaDestinationState;
+    function GetErrorText(AIndex: Integer): String;
+    property Count: Integer read GetCount;
+    property Items[AIndex: Integer]: TMediaDestination read GetItem; default;
+    property States[AIndex: Integer]: TMediaDestinationState read GetState;
+    property ErrorTexts[AIndex: Integer]: String read GetErrorText;
+  end;
+
+  TMediaDestinations = class sealed
+  public
+    class function Create(const AItems: Array of TMediaDestination): IMediaDestinations; static;
   end;
 
 implementation
@@ -71,7 +129,8 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
-  TFFmpeg.Media.Errors;
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.Destinations;
 
 class function TMediaNetworkSettings.Live: TMediaNetworkSettings;
 begin
@@ -108,6 +167,55 @@ begin
     if (FOptions[I].Scope <> mosProtocol) OR (FOptions[I].Key = '') OR (Pos(#0, FOptions[I].Key + FOptions[I].Value) > 0) OR
       SameText(FOptions[I].Key, 'protocol_whitelist') then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'Options require protocol scope and names without NUL');
+end;
+
+class function TMediaDestination.ToAddress(const AURL: String): TMediaDestination;
+begin
+  Result:=ToAddress(AURL, TMediaNetworkSettings.Live);
+end;
+
+class function TMediaDestination.ToAddress(const AURL: String; const ANetwork: TMediaNetworkSettings): TMediaDestination;
+begin
+  Result:=Default(TMediaDestination);
+  Result.FAddress:=AURL;
+  Result.FNetwork:=ANetwork;
+end;
+
+class function TMediaDestination.ToFile(const AFilename: String; AOverwrite: Boolean): TMediaDestination;
+begin
+  Result:=Default(TMediaDestination);
+  Result.FAddress:=AFilename;
+  Result.FIsFile:=True;
+  Result.FOverwrite:=AOverwrite;
+end;
+
+function TMediaDestination.GetOptions: TMediaOptions;
+begin
+  Result:=Copy(FOptions);
+end;
+
+procedure TMediaDestination.SetOptions(const AValue: TMediaOptions);
+begin
+  FOptions:=Copy(AValue);
+end;
+
+procedure TMediaDestination.Validate;
+var
+  I: Integer;
+begin
+  if (FAddress = '') OR (Pos(#0, FAddress + FMuxerName) > 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Destinations', 'An address or filename without NUL is required');
+  if Assigned(FNetwork.Destinations) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Destinations', 'A destination cannot contain others');
+  FNetwork.Validate;
+  for I:=0 to Length(FOptions) - 1 do
+    if (FOptions[I].Scope <> mosMuxer) OR (FOptions[I].Key = '') then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Destinations', 'Options require muxer scope and a name');
+end;
+
+class function TMediaDestinations.Create(const AItems: Array of TMediaDestination): IMediaDestinations;
+begin
+  Result:=CreateDestinations(AItems);
 end;
 
 end.

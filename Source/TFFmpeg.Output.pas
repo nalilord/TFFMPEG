@@ -35,6 +35,20 @@ type
     function Outdated(ATime: Int64): Boolean; virtual; abstract;
   end;
 
+  TFFmpegOutput = class;
+
+  // Passes tracks and packets on to other outputs instead of writing. Methods may
+  // wait or raise.
+  TOutputSplitter = class
+  public
+    // Takes the options it uses out of AOptions.
+    procedure Open(ATemplate: TFFmpegOutput; var AOptions: PAVDictionary); virtual; abstract;
+    // Borrows the packet; timestamps are those given to WritePacket.
+    procedure Write(APacket: PAVPacket; AStreamIndex: Integer); virtual; abstract;
+    procedure Finish; virtual; abstract;
+    function Online: Boolean; virtual; abstract;
+  end;
+
   // Thread-confined file muxer. Owns format/IO and a reusable packet reference.
   // Context/stream pointers are borrowed. Close/destruction abort without trailer.
   // Callers configure global headers before encoder open, then add opened codecs.
@@ -52,6 +66,9 @@ type
     FNetwork: Boolean;
     FProtocolOptions: PAVDictionary;
     FConnection: TOutputConnection;
+    FSplitter: TOutputSplitter;
+    FGlobalHeader: Boolean;
+    FLateStart: Boolean;
     // Unopened copy of the output to start over from, and the header's options.
     FTemplate: PAVFormatContext;
     FHeaderOptions: PAVDictionary;
@@ -69,6 +86,8 @@ type
     function OpenIO(const AInterrupt: TAVIOInterruptCB): Integer;
     function CloseIO: Integer;
     function CloneContext(ASource: PAVFormatContext; out AClone: PAVFormatContext): Integer;
+    function CopyStreams(ASource, ATarget: PAVFormatContext; AKeepTags: Boolean): Integer;
+    function GetOffline: Boolean;
     procedure DropContext;
     function Reconnect: Integer;
     function Restore: Integer;
@@ -80,6 +99,8 @@ type
     function AllocateStream(const AMuxerName: String; const AStream: IMediaOutputStream): Integer;
     // Permits network protocols; the caller validates the address.
     function AllocateURL(const AMuxerName, AURL: String): Integer;
+    // Only collects tracks for the splitter.
+    function AllocateTemplate(const AMuxerName: String): Integer;
     // For the protocol of the address, after AllocateURL. WriteHeader fails if the
     // protocol does not know it.
     function SetProtocolOption(const AKey, AValue: String): Integer;
@@ -92,6 +113,10 @@ type
     // AOptions remains caller-owned; native code consumes recognized entries.
     // Interrupt state is borrowed until Close or successful Finish closes IO.
     function WriteHeader(var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB): Integer;
+    // Takes over every track, program and tag of another output before its header.
+    function CopyTracks(ASource: TFFmpegOutput): Integer;
+    // Leaves out everything up to the next keyframe, for network output.
+    procedure SkipToKeyframe;
     // Borrows APacket. Retains/rescales a private reference, preserving caller data,
     // PTS and DTS. Native interleaving consumes only the private packet reference.
     function WritePacket(APacket: PAVPacket; AStreamIndex: Integer): Integer;
@@ -102,7 +127,13 @@ type
     // Borrowed; for network output. Survives Allocate.
     property Connection: TOutputConnection read FConnection write FConnection;
     // The connection is lost and packets are being dropped.
-    property Offline: Boolean read FOffline;
+    property Offline: Boolean read GetOffline;
+    // The header may fail to be sent; the connection is then lost from the start.
+    property LateStart: Boolean read FLateStart write FLateStart;
+    // Borrowed. Survives Allocate.
+    property Splitter: TOutputSplitter read FSplitter write FSplitter;
+    // Demands codec headers outside the packets whatever the container; until Close.
+    property GlobalHeader: Boolean read FGlobalHeader write FGlobalHeader;
     property FormatContext: PAVFormatContext read FFormatContext;
     property RequiresGlobalHeader: Boolean read GetRequiresGlobalHeader;
     property HeaderWritten: Boolean read FHeaderWritten;
@@ -136,6 +167,8 @@ begin
   FTemplate:=nil;
   av_dict_free(@FHeaderOptions);
   FOffline:=False;
+  FGlobalHeader:=False;
+  FShiftKnown:=False;
   FWaiting:=nil;
   FShift:=0;
   av_packet_free(@FPacket);
@@ -162,9 +195,9 @@ end;
 
 function TFFmpegOutput.GetRequiresGlobalHeader: Boolean;
 begin
-  Result:=False;
+  Result:=FGlobalHeader;
   if Assigned(FFormatContext) AND Assigned(FFormatContext.oformat) then
-    Result:=(FFormatContext.oformat.flags AND AVFMT_GLOBALHEADER) <> 0;
+    Result:=Result OR ((FFormatContext.oformat.flags AND AVFMT_GLOBALHEADER) <> 0);
 end;
 
 function WriteStreamIO(AOpaque: Pointer; const ABuffer: PByte; ASize: Integer): Integer; cdecl;
@@ -231,6 +264,19 @@ begin
     Exit;
   Result:=AllocateNamed(AMuxerName, AURL);
   FNetwork:=Result >= 0;
+end;
+
+function TFFmpegOutput.AllocateTemplate(const AMuxerName: String): Integer;
+begin
+  Close;
+  Result:=AllocateNamed(AMuxerName, 'destinations');
+end;
+
+function TFFmpegOutput.GetOffline: Boolean;
+begin
+  if Assigned(FSplitter) then
+    Exit(NOT FSplitter.Online);
+  Result:=FOffline;
 end;
 
 function TFFmpegOutput.SetProtocolOption(const AKey, AValue: String): Integer;
@@ -441,6 +487,15 @@ begin
   Result:=AVERROR_EINVAL;
   if NOT Assigned(FFormatContext) OR FHeaderWritten OR FFinished OR FFailed OR (FFormatContext.nb_streams = 0) then
     Exit;
+  if Assigned(FSplitter) then
+  begin
+    FFailed:=True;
+    FFormatContext.interrupt_callback:=AInterrupt;
+    FSplitter.Open(Self, AOptions);
+    FFailed:=False;
+    FHeaderWritten:=True;
+    Exit(0);
+  end;
   if Assigned(FConnection) then
   begin
     // Writing the header may change the streams, so copy them before.
@@ -458,15 +513,21 @@ begin
     Result:=avformat_write_header(FFormatContext, @AOptions);
   if (Result >= 0) AND Assigned(FFormatContext.pb) AND (FFormatContext.pb.error < 0) then
     Result:=FFormatContext.pb.error;
+  if (Result < 0) AND (Result <> AVERROR_OPTION_NOT_FOUND) AND FLateStart AND Assigned(FConnection) then
+  begin
+    FLostCode:=Result;
+    if FConnection.Lost(Result) then
+    begin
+      CloseIO;
+      FOffline:=True;
+      Result:=0;
+    end;
+  end;
   FHeaderWritten:=Result >= 0;
   FFailed:=Result < 0;
 end;
 
 function TFFmpegOutput.CloneContext(ASource: PAVFormatContext; out AClone: PAVFormatContext): Integer;
-var
-  Source, Stream: PAVStream;
-  FromProgram, ToProgram: PAVProgram;
-  I, J: Integer;
 begin
   AClone:=nil;
   Result:=avformat_alloc_output_context2(@AClone, ASource.oformat, nil, PAnsiChar(FFilename));
@@ -480,49 +541,7 @@ begin
     if Assigned(ASource.priv_data) then
       Result:=av_opt_copy(AClone.priv_data, ASource.priv_data);
     if Result >= 0 then
-      Result:=av_dict_copy(@AClone.metadata, ASource.metadata, 0);
-    for I:=0 to Integer(ASource.nb_streams) - 1 do
-    begin
-      if Result < 0 then
-        Exit;
-      Source:=PPtrIdx(ASource.streams, I);
-      Stream:=avformat_new_stream(AClone, nil);
-      if NOT Assigned(Stream) then
-      begin
-        Result:=AVERROR_ENOMEM;
-        Exit;
-      end;
-      Stream.id:=Source.id;
-      Stream.time_base:=Source.time_base;
-      Stream.avg_frame_rate:=Source.avg_frame_rate;
-      Stream.r_frame_rate:=Source.r_frame_rate;
-      Stream.sample_aspect_ratio:=Source.sample_aspect_ratio;
-      Stream.disposition:=Source.disposition;
-      Result:=avcodec_parameters_copy(Stream.codecpar, Source.codecpar);
-      if Result >= 0 then
-        Result:=av_dict_copy(@Stream.metadata, Source.metadata, 0);
-    end;
-    for I:=0 to Integer(ASource.nb_programs) - 1 do
-    begin
-      if Result < 0 then
-        Exit;
-      FromProgram:=PPAVProgram(NativeUInt(ASource.programs) + NativeUInt(I) * SizeOf(Pointer))^;
-      ToProgram:=av_new_program(AClone, FromProgram.id);
-      if NOT Assigned(ToProgram) then
-      begin
-        Result:=AVERROR_ENOMEM;
-        Exit;
-      end;
-      ToProgram.program_num:=FromProgram.program_num;
-      ToProgram.pmt_pid:=FromProgram.pmt_pid;
-      ToProgram.pcr_pid:=FromProgram.pcr_pid;
-      ToProgram.pmt_version:=FromProgram.pmt_version;
-      Result:=av_dict_copy(@ToProgram.metadata, FromProgram.metadata, 0);
-      for J:=0 to FromProgram.nb_stream_indexes - 1 do
-        if Result >= 0 then
-          Result:=av_program_add_stream_index2(AClone, FromProgram.id,
-            PCardinal(NativeUInt(FromProgram.stream_index) + NativeUInt(J) * SizeOf(Cardinal))^);
-    end;
+      Result:=CopyStreams(ASource, AClone, True);
   finally
     if Result < 0 then
     begin
@@ -530,6 +549,77 @@ begin
       AClone:=nil;
     end;
   end;
+end;
+
+function TFFmpegOutput.CopyStreams(ASource, ATarget: PAVFormatContext; AKeepTags: Boolean): Integer;
+var
+  Source, Stream: PAVStream;
+  FromProgram, ToProgram: PAVProgram;
+  I, J: Integer;
+begin
+  Result:=av_dict_copy(@ATarget.metadata, ASource.metadata, 0);
+  for I:=0 to Integer(ASource.nb_streams) - 1 do
+  begin
+    if Result < 0 then
+      Exit;
+    Source:=PPtrIdx(ASource.streams, I);
+    Stream:=avformat_new_stream(ATarget, nil);
+    if NOT Assigned(Stream) then
+      Exit(AVERROR_ENOMEM);
+    Stream.id:=Source.id;
+    Stream.time_base:=Source.time_base;
+    Stream.avg_frame_rate:=Source.avg_frame_rate;
+    Stream.r_frame_rate:=Source.r_frame_rate;
+    Stream.sample_aspect_ratio:=Source.sample_aspect_ratio;
+    Stream.disposition:=Source.disposition;
+    Result:=avcodec_parameters_copy(Stream.codecpar, Source.codecpar);
+    if (Result >= 0) AND NOT AKeepTags then
+      KeepTag(Stream, Source.codecpar);
+    if Result >= 0 then
+      Result:=av_dict_copy(@Stream.metadata, Source.metadata, 0);
+  end;
+  for I:=0 to Integer(ASource.nb_programs) - 1 do
+  begin
+    if Result < 0 then
+      Exit;
+    FromProgram:=PPAVProgram(NativeUInt(ASource.programs) + NativeUInt(I) * SizeOf(Pointer))^;
+    ToProgram:=av_new_program(ATarget, FromProgram.id);
+    if NOT Assigned(ToProgram) then
+      Exit(AVERROR_ENOMEM);
+    ToProgram.program_num:=FromProgram.program_num;
+    ToProgram.pmt_pid:=FromProgram.pmt_pid;
+    ToProgram.pcr_pid:=FromProgram.pcr_pid;
+    ToProgram.pmt_version:=FromProgram.pmt_version;
+    Result:=av_dict_copy(@ToProgram.metadata, FromProgram.metadata, 0);
+    for J:=0 to FromProgram.nb_stream_indexes - 1 do
+      if Result >= 0 then
+        Result:=av_program_add_stream_index2(ATarget, FromProgram.id,
+          PCardinal(NativeUInt(FromProgram.stream_index) + NativeUInt(J) * SizeOf(Cardinal))^);
+  end;
+end;
+
+function TFFmpegOutput.CopyTracks(ASource: TFFmpegOutput): Integer;
+begin
+  Result:=AVERROR_EINVAL;
+  if NOT Assigned(FFormatContext) OR (FFormatContext.nb_streams > 0) OR FHeaderWritten OR FFailed then
+    Exit;
+  FFormatContext.avoid_negative_ts:=ASource.FFormatContext.avoid_negative_ts;
+  FEncoderTimeBases:=Copy(ASource.FEncoderTimeBases);
+  Result:=CopyStreams(ASource.FFormatContext, FFormatContext, False);
+  FFailed:=Result < 0;
+end;
+
+procedure TFFmpegOutput.SkipToKeyframe;
+var
+  I: Integer;
+begin
+  // Nothing was sent yet on this connection.
+  if (Length(FWaiting) > 0) AND NOT FShiftKnown then
+    Exit;
+  FShiftKnown:=True;
+  SetLength(FWaiting, Length(FEncoderTimeBases));
+  for I:=0 to Length(FWaiting) - 1 do
+    FWaiting[I]:=True;
 end;
 
 function TFFmpegOutput.Reconnect: Integer;
@@ -633,6 +723,11 @@ begin
       Time:=av_rescale_q(APacket.dts, FEncoderTimeBases[AStreamIndex], Microseconds);
       FConnection.Pace(Time);
     end;
+    if Assigned(FSplitter) then
+    begin
+      FSplitter.Write(APacket, AStreamIndex);
+      Exit(0);
+    end;
     Result:=Restore;
     if (Result < 0) OR FOffline OR NOT Resumes(APacket, AStreamIndex, Time) then
       Exit;
@@ -686,6 +781,12 @@ begin
     Exit(0);
   if NOT Assigned(FFormatContext) OR NOT FHeaderWritten OR FFailed then
     Exit;
+  if Assigned(FSplitter) then
+  begin
+    FSplitter.Finish;
+    FTrailerWritten:=True;
+    Exit(0);
+  end;
   if FOffline then
   begin
     FFailed:=True;

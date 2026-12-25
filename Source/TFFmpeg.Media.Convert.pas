@@ -191,7 +191,7 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Internal.Events,
-  TFFmpeg.Media.Internal.Files,
+  TFFmpeg.Media.Internal.Destinations,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Filters,
   TFFmpeg.Media.Internal.Pixels,
@@ -483,7 +483,7 @@ var
 begin
   Result:=Default(TMediaConversionResult);
   ASettings.Validate;
-  RequireDifferentFiles(ASource, ADestination);
+  RequireOtherDestinations(ASource, ADestination, ASettings.Output.Network);
   Started:=MediaClock;
   LastProgress:=Started;
   Samples:=0;
@@ -817,16 +817,16 @@ var
     Result.Speed:=EffectiveSpeed(ASettings.Speed);
     Result.TimeoutMilliseconds:=ASettings.Input.TimeoutMilliseconds;
     for I:=0 to Length(Result.SubtitleFiles) - 1 do
-      RequireDifferentFiles(Result.SubtitleFiles[I].Filename, ADestination);
+      RequireOtherDestinations(Result.SubtitleFiles[I].Filename, ADestination, ASettings.Output.Network);
     if Result.BurnIn.SubtitleFile.Filename <> '' then
-      RequireDifferentFiles(Result.BurnIn.SubtitleFile.Filename, ADestination);
+      RequireOtherDestinations(Result.BurnIn.SubtitleFile.Filename, ADestination, ASettings.Output.Network);
   end;
 
 begin
   Result:=Default(TMediaConversionResult);
   ASettings.Validate;
   if NOT AUseURL AND NOT Assigned(AReader) then
-    RequireDifferentFiles(ASource, ADestination);
+    RequireOtherDestinations(ASource, ADestination, ASettings.Output.Network);
   Started:=MediaClock;
   LastProgress:=Started;
   ProcessedBytes:=0;

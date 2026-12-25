@@ -45,7 +45,7 @@ uses
   TFFmpeg.Media.Internal.Reader,
   TFFmpeg.Media.Internal.Frames,
   TFFmpeg.Media.Internal.JoinTracks,
-  TFFmpeg.Media.Internal.Network,
+  TFFmpeg.Media.Internal.Destinations,
   TFFmpeg.Media.Internal.Remux,
   TFFmpeg.Media.Internal.Subtitles,
   TFFmpeg.Media.Internal.Tracks,
@@ -1007,7 +1007,7 @@ var
   begin
     CheckInterrupted(AToken);
     Part:=AParts[APart];
-    RequireDifferentFiles(Part.Filename, ADestination);
+    RequireOtherDestinations(Part.Filename, ADestination, ASettings.Convert.Output.Network);
     if (Part.Start.Valid AND (Part.Start.Microseconds < 0)) OR (Part.Duration.Valid AND (Part.Duration.Microseconds <= 0)) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Join', 'A nonnegative start and positive duration are required');
     Sources[APart].Part:=Part;
@@ -1038,6 +1038,8 @@ var
     begin
       if NOT MuxerHoldsCodec(OutputFormat, Main.codecpar.codec_id) then
         Refuse('the ' + Muxer + ' container does not support the codecs', 0);
+      if RefusingMuxer(ASettings.Convert.Output.Network, Ord(Main.codecpar.codec_id)) <> '' then
+        Refuse('not every destination supports the codecs', 0);
       Exit;
     end;
     if NOT SameDisplay(FindStream(Sources[0].Info, Sources[0].Video), FindStream(Sources[APart].Info, Sources[APart].Video)) then
@@ -1064,6 +1066,8 @@ var
               Refuse('not every file has every sound track', K);
         if NOT MuxerHoldsCodec(OutputFormat, Slot.Parameters.codec_id) then
           Refuse('the ' + Muxer + ' container does not support the codecs', 0);
+        if RefusingMuxer(ASettings.Convert.Output.Network, Ord(Slot.Parameters.codec_id)) <> '' then
+          Refuse('not every destination supports the codecs', 0);
       end;
       Refuse(Slot.Difference, Slot.DifferentPart);
       if (Slot.Kind = mkSubtitle) AND ((Slot.Target = AV_CODEC_ID_ASS) OR (Slot.Target = AV_CODEC_ID_SSA)) AND (Muxer = 'matroska') then
@@ -1079,7 +1083,7 @@ begin
     raise EFFmpegMediaError.Create(mecUnsupported, 'Join', 'Joining can only burn in a subtitle file, not a track');
   Started:=MediaClock;
   if ASettings.Convert.Output.Network.Enabled then
-    Muxer:=NetworkMuxer(ADestination)
+    Muxer:=OutputMuxer(ADestination, ASettings.Convert.Output.Network)
   else
     Muxer:=ContainerName(ADestination);
   Reason:='';

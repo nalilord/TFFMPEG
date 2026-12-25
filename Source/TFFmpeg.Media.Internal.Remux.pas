@@ -57,6 +57,7 @@ uses
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Convert,
   TFFmpeg.Media.Internal.Chapters,
+  TFFmpeg.Media.Internal.Destinations,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
@@ -305,6 +306,9 @@ var
     // Attachments are identified by their MIME type, not by a codec query.
     if AStream.Kind = mkAttachment then
     begin
+      if FSettings.Network.Enabled then
+        Result:='attachments cannot be sent'
+      else
       if MuxerName <> 'matroska' then
         Result:='the ' + MuxerName + ' container does not store attachments';
       Exit;
@@ -312,6 +316,8 @@ var
     // Negative means undeclared; writing the header then gives the final answer.
     if avformat_query_codec(AFormat, Native.codecpar.codec_id, 0) = 0 then
       Result:='the ' + MuxerName + ' container does not support ' + AStream.CodecName;
+    if (Result = '') AND (RefusingMuxer(FSettings.Network, Ord(Native.codecpar.codec_id)) <> '') then
+      Result:='the ' + RefusingMuxer(FSettings.Network, Ord(Native.codecpar.codec_id)) + ' container does not support ' + AStream.CodecName;
   end;
 
   procedure Consider(const AStream: TMediaStreamInfo);
@@ -613,9 +619,8 @@ begin
   FOutput:=TFFmpegOutput.Create;
   if FSettings.Network.Enabled then
   begin
-    AllocateNetwork(FOutput, FResult.MuxerName, ADestination, FSettings.Network);
-    FPacer:=TMediaPacer.Create(FOperation, ADestination, FSettings.Network);
-    FOutput.Connection:=FPacer;
+    AllocateDestination(FOutput, FResult.MuxerName, ADestination, FSettings.Network);
+    FPacer:=ConnectDestination(FOutput, FOperation, ADestination, FSettings.Input.TimeoutMilliseconds, FSettings.Network);
   end else
   begin
     FFile:=TMediaLocalOutput.Create(ADestination, FSettings.Overwrite, True);
@@ -1229,7 +1234,7 @@ begin
   FContinues:=Length(AParts) > 1;
   Report(mpsOpening, True);
   if FSettings.Network.Enabled AND (FSettings.MuxerName = '') then
-    FSettings.MuxerName:=NetworkMuxer(ADestination);
+    FSettings.MuxerName:=OutputMuxer(ADestination, FSettings.Network);
   Name:=StringToUTF8String(FSettings.MuxerName);
   if FSettings.MuxerName <> '' then
     OutputFormat:=av_guess_format(PAnsiChar(Name), nil, nil)
@@ -1299,7 +1304,7 @@ begin
   if AUseURL then
     ValidateHTTPURL(ASource)
   else
-    RequireDifferentFiles(ASource, ADestination);
+    RequireOtherDestinations(ASource, ADestination, ASettings.Network);
   Session:=TRemuxSession.Create(ASettings, AProgress, AToken);
   try
     Parts:=nil;

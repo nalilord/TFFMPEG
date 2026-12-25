@@ -46,6 +46,22 @@ type
     property Callback: TMediaProgressCallback read GetCallback;
   end;
 
+  // Carries messages of an operation's helper threads to its own thread.
+  TMediaMessageRelay = class
+  private
+    FLock: TObject;
+    FMessages: Array of TMediaMessage;
+    procedure Add(ALevel: TMediaMessageLevel; const ASource, AText: String; ANative: Boolean);
+  public
+    constructor Create;
+    destructor Destroy; override;
+    // Collects what the calling thread posts from now on.
+    procedure Attach(const APrefix: String);
+    procedure Detach;
+    // On the operation's thread.
+    procedure Deliver;
+  end;
+
 // Adds a library message to the innermost operation on this thread, if any.
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
 
@@ -72,6 +88,8 @@ const
 
 threadvar
   GCurrentScope: TMediaEventScope;
+  GCurrentRelay: TMediaMessageRelay;
+  GRelayPrefix: String;
 
 var
   GLogLock: TCriticalSection;
@@ -130,7 +148,73 @@ end;
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
 begin
   if Assigned(GCurrentScope) then
-    GCurrentScope.Append(ALevel, GCurrentScope.FOperation, AText, False);
+    GCurrentScope.Append(ALevel, GCurrentScope.FOperation, AText, False)
+  else
+  if Assigned(GCurrentRelay) then
+    GCurrentRelay.Add(ALevel, '', GRelayPrefix + AText, False);
+end;
+
+constructor TMediaMessageRelay.Create;
+begin
+  inherited Create;
+  FLock:=TCriticalSection.Create;
+end;
+
+destructor TMediaMessageRelay.Destroy;
+begin
+  FLock.Free;
+  inherited Destroy;
+end;
+
+procedure TMediaMessageRelay.Add(ALevel: TMediaMessageLevel; const ASource, AText: String; ANative: Boolean);
+begin
+  TCriticalSection(FLock).Acquire;
+  try
+    if Length(FMessages) >= MAX_PENDING_MESSAGES then
+      Exit;
+    SetLength(FMessages, Length(FMessages) + 1);
+    FMessages[High(FMessages)]:=TMediaMessage.Create('', ALevel, ASource, AText, ANative);
+  finally
+    TCriticalSection(FLock).Release;
+  end;
+end;
+
+procedure TMediaMessageRelay.Attach(const APrefix: String);
+begin
+  GCurrentRelay:=Self;
+  GRelayPrefix:=APrefix;
+end;
+
+procedure TMediaMessageRelay.Detach;
+begin
+  GCurrentRelay:=nil;
+  GRelayPrefix:='';
+end;
+
+procedure TMediaMessageRelay.Deliver;
+var
+  Pending: Array of TMediaMessage;
+  Source: String;
+  I: Integer;
+begin
+  TCriticalSection(FLock).Acquire;
+  try
+    SetLength(Pending, Length(FMessages));
+    for I:=0 to Length(Pending) - 1 do
+      Pending[I]:=FMessages[I];
+    FMessages:=nil;
+  finally
+    TCriticalSection(FLock).Release;
+  end;
+  if NOT Assigned(GCurrentScope) then
+    Exit;
+  for I:=0 to Length(Pending) - 1 do
+  begin
+    Source:=Pending[I].Source;
+    if Source = '' then
+      Source:=GCurrentScope.FOperation;
+    GCurrentScope.Append(Pending[I].Level, Source, Pending[I].Text, Pending[I].Native);
+  end;
 end;
 
 function PublicLevel(ALevel: Integer): TMediaMessageLevel;
@@ -152,6 +236,7 @@ end;
 procedure MediaLog(AClass: Pointer; ALevel: Integer; const AFormat: PAnsiChar; AArguments: PAnsiChar); cdecl;
 var
   Scope: TMediaEventScope;
+  Relay: TMediaMessageRelay;
   Line: Array[0..4095] of AnsiChar;
   PrintPrefix: Integer;
   ClassInfo: PAVClass;
@@ -159,13 +244,15 @@ var
 begin
   // Codec worker threads have no scope and keep FFmpeg's default destination.
   Scope:=GCurrentScope;
-  if NOT Assigned(Scope) OR NOT Scope.FNative then
+  Relay:=GCurrentRelay;
+  if (NOT Assigned(Scope) OR NOT Scope.FNative) AND NOT Assigned(Relay) then
   begin
     av_log_default_callback(AClass, ALevel, AFormat, AArguments);
     Exit;
   end;
   try
-    if (ALevel < 0) OR (PublicLevel(ALevel) < Scope.FEvents.MinimumLevel) then
+    if (ALevel < 0) OR (Assigned(Scope) AND (PublicLevel(ALevel) < Scope.FEvents.MinimumLevel)) OR
+      (NOT Assigned(Scope) AND (PublicLevel(ALevel) = mmlDebug)) then
       Exit;
     PrintPrefix:=0;
     Line[0]:=#0;
@@ -181,7 +268,10 @@ begin
         else
           Source:=UTF8PtrToString(ClassInfo.class_name);
     end;
-    Scope.AppendNative(PublicLevel(ALevel), Source, UTF8PtrToString(@Line[0]));
+    if Assigned(Scope) then
+      Scope.AppendNative(PublicLevel(ALevel), Source, UTF8PtrToString(@Line[0]))
+    else
+      Relay.Add(PublicLevel(ALevel), Source, GRelayPrefix + TrimRight(UTF8PtrToString(@Line[0])), True);
   except
     // Exceptions must never cross FFmpeg's C callback boundary.
   end;

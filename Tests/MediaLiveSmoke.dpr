@@ -38,7 +38,8 @@ uses
   MediaTestSupport;
 
 const
-  QUIET_MILLISECONDS = 1500;
+  // Longer than sending may wait for further destinations at the start.
+  QUIET_MILLISECONDS = 3000;
   RECEIVE_TIMEOUT = 20000;
 
 type
@@ -727,13 +728,208 @@ begin
   end;
 end;
 
+procedure CheckState(const ATargets: IMediaDestinations; AIndex: Integer; AState: TMediaDestinationState);
+begin
+  Check(ATargets.States[AIndex] = AState, 'Destination ' + IntToStr(AIndex + 1) + ' has state ' + IntToStr(Ord(ATargets.States[AIndex])) + ': ' +
+    ATargets.ErrorTexts[AIndex]);
+end;
+
+// Four good destinations beside one that nobody answers and one nobody calls.
+procedure TestDestinations;
+var
+  First, Second: TReceiver;
+  Targets: IMediaDestinations;
+  Network: TMediaNetworkSettings;
+  FirstAddress, SecondAddress: String;
+  Sent: TMediaJoinResult;
+  Started: UInt64;
+begin
+  FirstAddress:=NextAddress('rtmp') + '/live/key';
+  SecondAddress:=NextAddress('tcp');
+  First:=TReceiver.Create(FirstAddress, True);
+  Second:=TReceiver.Create(SecondAddress, True);
+  try
+    Sleep(400);
+    Network:=TMediaNetworkSettings.Live;
+    Network.Listen:=True;
+    Targets:=TMediaDestinations.Create([TMediaDestination.ToAddress(FirstAddress), TMediaDestination.ToAddress(SecondAddress),
+      TMediaDestination.ToFile(Directory.FileName('sent.mkv')), TMediaDestination.ToFile(Directory.FileName('sent.mp4')),
+      TMediaDestination.ToAddress(NextAddress('tcp')), TMediaDestination.ToAddress(NextAddress('tcp'), Network)]);
+    Started:=MediaClock;
+    Sent:=TMediaLive.SendTo([TMediaJoinPart.Create(Fixture('remux.mp4'))], Targets, TMediaLive.DefaultSettings);
+    Report('destinations: ' + IntToStr(MediaClock - Started) + ' ms');
+    Check(Sent.Copied, 'Every container holds H.264 and AAC: ' + Sent.Reason);
+    // The start waits two seconds for the silent address.
+    Check((MediaClock - Started > 3500) AND (MediaClock - Started < 8000), 'Destinations disturb each other');
+    CheckState(Targets, 0, mdsFinished);
+    CheckState(Targets, 1, mdsFinished);
+    CheckState(Targets, 2, mdsFinished);
+    CheckState(Targets, 3, mdsFinished);
+    CheckState(Targets, 4, mdsFailed);
+    CheckState(Targets, 5, mdsFailed);
+    First.Complete(Directory.FileName('first.flv'));
+    Second.Complete(Directory.FileName('second.ts'));
+    CompareWithSource(Directory.FileName('first.flv'), 'first destination');
+    CompareWithSource(Directory.FileName('second.ts'), 'second destination');
+    CompareWithSource(Directory.FileName('sent.mkv'), 'Matroska recording');
+    CompareWithSource(Directory.FileName('sent.mp4'), 'MP4 recording');
+  finally
+    First.Free;
+    Second.Free;
+  end;
+end;
+
+// One receiver hangs up and returns; the recording must not notice.
+procedure TestDestinationReconnect;
+var
+  Receiver: TReceiver;
+  Targets: IMediaDestinations;
+  Address: String;
+begin
+  Address:=NextAddress('tcp');
+  Receiver:=TReceiver.Create(Address, True, 8000, True);
+  try
+    Sleep(400);
+    Targets:=TMediaDestinations.Create([TMediaDestination.ToAddress(Address), TMediaDestination.ToFile(Directory.FileName('whole.ts'))]);
+    TMediaLive.SendTo([TMediaJoinPart.Create(Fixture('remux.mp4')), TMediaJoinPart.Create(Fixture('remux.mp4'))], Targets,
+      TMediaLive.DefaultSettings);
+    CheckState(Targets, 0, mdsFinished);
+    CheckState(Targets, 1, mdsFinished);
+    Check(CountPackets(Directory.FileName('whole.ts'), mkVideo) = 2 * CountPackets(Fixture('remux.mp4'), mkVideo),
+      'The outage of one destination damaged another');
+    Receiver.Complete(Directory.FileName('half.ts'));
+    Check(CountPackets(Directory.FileName('half.ts'), mkVideo) > 10, 'The receiver must get the rest');
+  finally
+    Receiver.Free;
+  end;
+end;
+
+// Own tracks to files only, as fast as possible.
+procedure TestMultiplexerDestinations;
+var
+  Settings: TMediaMultiplexerSettings;
+  Network: TMediaNetworkSettings;
+  Mux: IMediaMultiplexer;
+  Reader: IMediaPacketReader;
+  Packet: IMediaPacket;
+  Tracks: Array of IMediaTrack;
+  Started: UInt64;
+  I: Integer;
+begin
+  Network:=TMediaNetworkSettings.Live;
+  Network.Realtime:=False;
+  Network.Destinations:=TMediaDestinations.Create([TMediaDestination.ToFile(Directory.FileName('muxed.ts')),
+    TMediaDestination.ToFile(Directory.FileName('muxed.mov'))]);
+  Settings:=TMediaMultiplexerSettings.Create(mcfMPEGTS);
+  Settings.Network:=Network;
+  Mux:=TMediaMultiplexer.CreateURL('', Settings);
+  Reader:=TMediaPacketReader.OpenFile(Fixture('remux.mp4'));
+  SetLength(Tracks, Length(Reader.Info.Streams));
+  for I:=0 to Length(Tracks) - 1 do
+    Tracks[I]:=Mux.AddTrack(Reader.Formats[Reader.Info.Streams[I].Index]);
+  Started:=MediaClock;
+  while Reader.ReadPacket(Packet) = mrsSample do
+    for I:=0 to Length(Tracks) - 1 do
+      if Tracks[I].Format = Packet.Format then
+        Tracks[I].SubmitPacket(Packet);
+  Mux.Finish;
+  Check(MediaClock - Started < 2500, 'Files alone must not wait');
+  CompareWithSource(Directory.FileName('muxed.ts'), 'multiplexed MPEG-TS');
+  CompareWithSource(Directory.FileName('muxed.mov'), 'multiplexed MOV');
+end;
+
+procedure TestDestinationFailures;
+var
+  Receiver: TReceiver;
+  Canceller: TCanceller;
+  Targets: IMediaDestinations;
+  Source: IMediaCancellationSource;
+  Parts: TMediaJoinParts;
+  Address, Text: String;
+
+  procedure SendAll(ACategory: TMediaErrorCategory; const AWhat: String; const AToken: IMediaCancellationToken = nil);
+  begin
+    Text:='';
+    try
+      TMediaLive.SendTo(Parts, Targets, TMediaLive.DefaultSettings, nil, AToken);
+    except
+      on E: EFFmpegMediaError do
+      begin
+        Text:=E.Message;
+        Check(E.Category = ACategory, AWhat + ': wrong category, ' + E.Message);
+      end;
+    end;
+    Check(Text <> '', AWhat + ': no error');
+    Report(AWhat + ': ' + Text);
+  end;
+
+begin
+  SetLength(Parts, 1);
+  Parts[0]:=TMediaJoinPart.Create(Fixture('remux.mp4'));
+
+  // A cancelled playout keeps its recording.
+  Address:=NextAddress('udp');
+  Receiver:=TReceiver.Create(Address, False);
+  Source:=TMediaCancellation.CreateSource;
+  Canceller:=TCanceller.Create(True);
+  try
+    Targets:=TMediaDestinations.Create([TMediaDestination.ToAddress(Address), TMediaDestination.ToFile(Directory.FileName('stopped.mp4'))]);
+    Canceller.FSource:=Source;
+    Canceller.Start;
+    SendAll(mecCancelled, 'Cancelled destinations', Source.Token);
+    CheckState(Targets, 1, mdsFinished);
+    Check(CountPackets(Directory.FileName('stopped.mp4'), mkVideo) > 15, 'The recording must be kept');
+  finally
+    Canceller.Free;
+    Receiver.Free;
+  end;
+
+  // The file exists now and must stay as it is.
+  SendAll(mecInputOutput, 'Existing file');
+  Check(CountPackets(Directory.FileName('stopped.mp4'), mkVideo) > 15, 'The existing file was damaged');
+
+  Targets:=TMediaDestinations.Create([TMediaDestination.ToAddress(NextAddress('tcp')), TMediaDestination.ToFile(Directory.FileName('never.mkv'))]);
+  SendAll(mecInputOutput, 'Nobody answers');
+  Check(NOT FileExists(Directory.FileName('never.mkv')), 'Nothing was sent, so nothing must be recorded');
+
+  Targets:=TMediaDestinations.Create([TMediaDestination.ToFile(Directory.FileName('right.mp4')), TMediaDestination.ToFile(Directory.FileName('wrong.webm'))]);
+  SendAll(mecUnsupported, 'Unsuitable container');
+end;
+
+procedure TestEncodedDestinations;
+var
+  Receiver: TReceiver;
+  Targets: IMediaDestinations;
+  Address: String;
+  Info: TMediaInfo;
+begin
+  if NOT TMediaCapabilities.HasEncoder('libx264') then
+    Exit;
+  Address:=NextAddress('tcp');
+  Receiver:=TReceiver.Create(Address, True);
+  try
+    Sleep(400);
+    Targets:=TMediaDestinations.Create([TMediaDestination.ToAddress(Address), TMediaDestination.ToFile(Directory.FileName('both.mp4'))]);
+    TMediaLive.SendTo([TMediaJoinPart.Create(Fixture('remux.mp4'), TMediaTime.Unknown, TMediaTime.FromSeconds(1)),
+      TMediaJoinPart.Create(Fixture('film.mkv'), TMediaTime.Unknown, TMediaTime.FromSeconds(1))], Targets, TMediaLive.DefaultSettings);
+    Receiver.Complete(Directory.FileName('both.ts'));
+    Check(CountPackets(Directory.FileName('both.ts'), mkVideo) = CountPackets(Directory.FileName('both.mp4'), mkVideo), 'Both must hold the same');
+    // Known only if the stream repeats the codec headers.
+    Info:=TMediaProbe.ProbeFile(Directory.FileName('both.ts'), TMediaInputSettings.Default);
+    Check(Info.Streams[TMediaProbe.SelectStream(Info, mkVideo)].Width > 0, 'MPEG-TS lacks codec headers');
+  finally
+    Receiver.Free;
+  end;
+end;
+
 procedure RunTogether;
 const
-  TESTS: Array[0..13] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
+  TESTS: Array[0..18] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
     TestMultiplexer, TestEncoded, TestReconnectTCP, TestReconnectRTMP,
-    TestReconnectSRT, TestReconnectConstant, TestReconnectWaiting);
+    TestReconnectSRT, TestReconnectConstant, TestReconnectWaiting, TestDestinations, TestDestinationReconnect,
+    TestDestinationFailures, TestEncodedDestinations, TestMultiplexerDestinations);
 var
-  Threads: Array[0..13] of TTestThread;
+  Threads: Array[0..18] of TTestThread;
   Error: String;
   I: Integer;
 begin
@@ -766,7 +962,7 @@ begin
     finally
       Directory.Free;
     end;
-    WriteLn('PASS: live sending over UDP, RTP, TCP, HTTP, SRT and RTMP, real time, listening, encryption, reconnecting, errors and cancellation');
+    WriteLn('PASS: live sending over UDP, RTP, TCP, HTTP, SRT and RTMP, real time, listening, encryption, reconnecting, several destinations, errors and cancellation');
   except
     on E: Exception do
     begin
