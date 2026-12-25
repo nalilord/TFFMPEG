@@ -94,6 +94,9 @@ type
     procedure SubmitVideoAt(const AFrame: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
     procedure SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
+    // Call before the first buffer: silence from zero up to it, for containers
+    // that cannot begin sound later.
+    procedure FillStart(const ABuffer: IMediaAudioBuffer);
     procedure RequireCompletePlan;
     procedure Finish;
     // Runs after input validation, before the first native work.
@@ -113,6 +116,11 @@ procedure RequireConsumed(ADictionary: PAVDictionary; const AOperation: String);
 function IsMovieMuxer(const AName: String): Boolean;
 // The encoder's format closest to the source's; mpfUnknown if there is none.
 function ClosestPixelFormat(const AEncoderName: String; ASource: TAVPixelFormat): TMediaPixelFormat;
+// About 0.1 bits per pixel, twice that for the older codecs.
+function DefaultVideoBitRate(const AEncoderName: String; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): Int64;
+function HasQualityLevels(const AEncoderName: String): Boolean;
+// Encodes a picture, since drivers are only involved from there on.
+function EncoderWorks(const AVideo: TMediaVideoEncoding): Boolean;
 // Gives MP4/MOV files with AAC a clock that represents every track exactly.
 procedure SetMovieClock(const AMuxerName: String; AContext: PAVFormatContext; var AOptions: PAVDictionary);
 
@@ -318,16 +326,125 @@ begin
   AOptions[High(AOptions)]:=TMediaOption.Create(mosEncoder, AKey, AValue);
 end;
 
+function StartsWith(const AText, AStart: String): Boolean;
+begin
+  Result:=Copy(AText, 1, Length(AStart)) = AStart;
+end;
+
+function EndsWith(const AText, AEnd: String): Boolean;
+begin
+  Result:=Copy(AText, Length(AText) - Length(AEnd) + 1, Length(AEnd)) = AEnd;
+end;
+
+function HasQualityLevels(const AEncoderName: String): Boolean;
+begin
+  Result:=(AEncoderName = 'libx264') OR (AEncoderName = 'libx265') OR (AEncoderName = 'libsvtav1') OR (AEncoderName = 'libaom-av1') OR
+    (AEncoderName = 'libvpx-vp9');
+  if StartsWith(AEncoderName, 'h264_') OR StartsWith(AEncoderName, 'hevc_') then
+    Result:=EndsWith(AEncoderName, '_nvenc') OR EndsWith(AEncoderName, '_qsv') OR EndsWith(AEncoderName, '_amf');
+end;
+
+function DefaultVideoBitRate(const AEncoderName: String; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): Int64;
+var
+  Rate: Double;
+begin
+  Rate:=25;
+  if AFrameRate.Known then
+    Rate:=AFrameRate.Value;
+  Rate:=Rate * AWidth * AHeight * 0.1;
+  if StartsWith(AEncoderName, 'mpeg') OR StartsWith(AEncoderName, 'vp8') OR (AEncoderName = 'libvpx') then
+    Rate:=Rate * 2;
+  if Rate < 200000 then
+    Rate:=200000;
+  if Rate > 200000000 then
+    Rate:=200000000;
+  Result:=Round(Rate);
+end;
+
+type
+  TPacketCounter = class
+  public
+    Count: Integer;
+    procedure Add(APacket: PAVPacket);
+  end;
+
+procedure TPacketCounter.Add(APacket: PAVPacket);
+begin
+  Inc(Count);
+end;
+
+function EncoderWorks(const AVideo: TMediaVideoEncoding): Boolean;
+var
+  Core: TMediaEncoderCore;
+  Operation: TMediaOperation;
+  Counter: TPacketCounter;
+  Bytes: TBytes;
+begin
+  Core:=nil;
+  Operation:=nil;
+  Counter:=TPacketCounter.Create;
+  try
+    try
+      Operation:=TMediaOperation.Create(nil, 0);
+      Core:=TMediaEncoderCore.CreateVideo(AVideo, mwtGenerate, False, Operation, Counter.Add);
+      Bytes:=nil;
+      SetLength(Bytes, AVideo.Width * AVideo.Height * 4);
+      Core.SubmitNextVideo(TMediaFrames.CopyVideo(Bytes, AVideo.Width, AVideo.Height, AVideo.Width * 4, mpfBGRA32, TMediaTime.Unknown));
+      Core.Finish;
+    except
+      // Any failure means that it cannot be used here.
+      on E: EFFmpegMediaError do
+        Exit(False);
+    end;
+    Result:=Counter.Count > 0;
+  finally
+    Core.Free;
+    Operation.Free;
+    Counter.Free;
+  end;
+end;
+
 function TMediaEncoderCore.VideoOptions: TMediaOptions;
 const
   // CRF values with similar measured SSIM; the encoders use different scales.
   X264_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (28, 23, 20, 16);
   X265_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (29, 24, 21, 17);
   WIDE_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (43, 34, 28, 19);
+  // Quantizers for the same SSIM, measured with H.264 and HEVC on a Radeon RX 6950 XT.
+  AMF_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (32, 28, 24, 19);
+  // Their scales resemble x264's CRF. Not measured.
+  HARDWARE_QUALITY: Array[mvqCompact..mvqVeryHigh] of Integer = (30, 25, 22, 18);
 var
   Name: String;
   Quality: TMediaVideoQuality;
   Value: Integer;
+
+  procedure AddHardwareQuality(var AOptions: TMediaOptions);
+  var
+    Level: String;
+  begin
+    // Explicit rate control takes precedence as a whole.
+    if HasOption(AOptions, 'rc') OR HasOption(AOptions, 'qp') OR HasOption(AOptions, 'cq') OR HasOption(AOptions, 'qp_i') OR
+      HasOption(AOptions, 'global_quality') then
+      Exit;
+    Level:=IntToStr(HARDWARE_QUALITY[Quality]);
+    if EndsWith(Name, '_amf') then
+    begin
+      Level:=IntToStr(AMF_QUALITY[Quality]);
+      AddOption(AOptions, 'rc', 'cqp');
+      AddOption(AOptions, 'qp_i', Level);
+      AddOption(AOptions, 'qp_p', Level);
+      if StartsWith(Name, 'h264') then
+        AddOption(AOptions, 'qp_b', Level);
+    end else
+    if EndsWith(Name, '_nvenc') then
+    begin
+      AddOption(AOptions, 'rc', 'vbr');
+      AddOption(AOptions, 'cq', Level);
+    end else
+      AddOption(AOptions, 'global_quality', Level);
+  end;
+
 begin
   Result:=FVideo.Options;
   Name:=FEncoderName;
@@ -343,6 +460,11 @@ begin
     if (Name = 'libsvtav1') OR (Name = 'libaom-av1') OR (Name = 'libvpx-vp9') then
       Value:=WIDE_QUALITY[Quality]
     else
+    if HasQualityLevels(Name) then
+    begin
+      AddHardwareQuality(Result);
+      Exit;
+    end else
       raise EFFmpegMediaError.Create(mecUnsupported, 'Configure video',
         'No quality levels are defined for encoder ' + Name + '; use mvqBitRate with a bitrate or encoder options');
     if NOT HasOption(Result, 'crf') AND NOT HasOption(Result, 'qp') then
@@ -464,6 +586,8 @@ begin
     Context.sample_aspect_ratio.den:=FVideo.PixelAspect.Denominator;
   end;
   Context.bit_rate:=FVideo.BitRate;
+  if FVideo.BitRate = 0 then
+    Context.bit_rate:=DefaultVideoBitRate(FEncoderName, FVideo.Width, FVideo.Height, FVideo.FrameRate);
   if FVideo.Quality <> mvqBitRate then
     // A remaining bitrate would cap or override constant quality.
     Context.bit_rate:=0;
@@ -479,6 +603,12 @@ begin
   if FVideo.Threads = MEDIA_AUTO_THREADS then
     Context.thread_count:=0;
   Context.colorspace:=FColor.Matrix;
+  // AMF writes BT.709 for an unknown matrix. Name the one that players assume.
+  if EndsWith(FEncoderName, '_amf') AND (FColor.Matrix = AVCOL_SPC_UNSPECIFIED) then
+    if (FVideo.Height > 576) OR (FVideo.Width > 1024) then
+      Context.colorspace:=AVCOL_SPC_BT709
+    else
+      Context.colorspace:=AVCOL_SPC_SMPTE170M;
   Context.color_range:=FColor.ColorRange;
   Context.color_primaries:=FColor.Primaries;
   Context.color_trc:=FColor.Transfer;
@@ -853,6 +983,37 @@ begin
     if Assigned(AData) then
       Exit;
   until Count = 0;
+end;
+
+procedure TMediaEncoderCore.FillStart(const ABuffer: IMediaAudioBuffer);
+var
+  Silence: TBytes;
+  Rate: TMediaRate;
+  Missing, Done: Int64;
+  Count, SampleBytes: Integer;
+begin
+  if NOT Assigned(ABuffer) OR AudioStarted OR (FTiming <> mwtPreserve) OR NOT ABuffer.Timestamp.Valid OR (ABuffer.SampleRate < 8000) then
+    Exit;
+  Rate:=TMediaRate.Create(1, ABuffer.SampleRate);
+  SampleBytes:=ABuffer.ChannelLayout.Channels * 2;
+  if ABuffer.SampleFormat = msfFloat32 then
+    SampleBytes:=SampleBytes * 2;
+  Missing:=ABuffer.Timestamp.ToTicks(Rate);
+  Done:=0;
+  while Done < Missing do
+  begin
+    Count:=ABuffer.SampleRate;
+    if Count > Missing - Done then
+      Count:=Integer(Missing - Done);
+    Silence:=nil;
+    SetLength(Silence, Count * SampleBytes);
+    SubmitAudio(CreateAudioCopy(Silence, Count, ABuffer.SampleRate, ABuffer.SampleFormat, ABuffer.ChannelLayout,
+      TMediaTime.FromTicks(Done, Rate), ABuffer.StreamIndex, False));
+    Inc(Done, Count);
+  end;
+  // The sound may begin between two samples; continue on its own clock.
+  if Missing > 0 then
+    FAudioAnchor:=ABuffer.Timestamp.Subtract(TMediaTime.FromTicks(Missing, Rate));
 end;
 
 procedure TMediaEncoderCore.SubmitAudio(const ABuffer: IMediaAudioBuffer);

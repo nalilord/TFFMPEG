@@ -532,30 +532,9 @@ begin
 end;
 
 procedure TAudioFeed.Submit(const ABuffer: IMediaAudioBuffer);
-var
-  Silence: TBytes;
-  Missing, Done: Int64;
-  Count, SampleBytes: Integer;
 begin
-  if FFillStart AND ABuffer.Timestamp.Valid then
-  begin
-    SampleBytes:=ABuffer.ChannelLayout.Channels * 2;
-    if ABuffer.SampleFormat = msfFloat32 then
-      SampleBytes:=SampleBytes * 2;
-    Missing:=ABuffer.Timestamp.ToTicks(TMediaRate.Create(1, ABuffer.SampleRate));
-    Done:=0;
-    while Done < Missing do
-    begin
-      Count:=ABuffer.SampleRate;
-      if Count > Missing - Done then
-        Count:=Integer(Missing - Done);
-      Silence:=nil;
-      SetLength(Silence, Count * SampleBytes);
-      FCore.SubmitAudio(TMediaFrames.CopyAudio(Silence, Count, ABuffer.SampleRate, ABuffer.SampleFormat, ABuffer.ChannelLayout,
-        TMediaTime.FromTicks(Done, TMediaRate.Create(1, ABuffer.SampleRate)), ABuffer.StreamIndex));
-      Inc(Done, Count);
-    end;
-  end;
+  if FFillStart then
+    FCore.FillStart(ABuffer);
   FFillStart:=False;
   FCore.SubmitAudio(ABuffer);
   FTime:=ABuffer.Timestamp.Microseconds + Int64(ABuffer.SampleCount) * 1000000 DIV ABuffer.SampleRate;

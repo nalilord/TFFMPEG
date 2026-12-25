@@ -19,27 +19,35 @@ var
   Output: TMediaWriterSettings;
   Converted: TMediaConversionResult;
   Video: TMediaVideoEncoding;
+  Codec: TMediaVideoCodec;
   Format: TFormatSettings;
   I: Integer;
   UseURL: Boolean;
 begin
   if ParamCount < 2 then
-    raise Exception.Create('Usage: ConvertVideo input output [--codec h264|hevc|av1|vp9] [--start seconds] [--duration seconds] [--width pixels] [--cfr] [--native] [--url]; '
+    raise Exception.Create('Usage: ConvertVideo input output [--codec h264|hevc|av1|vp9] [--start seconds] [--duration seconds] [--width pixels] [--hardware] [--cfr] [--native] [--url]; '
       + 'writes H264/Opus Matroska, HEVC/AAC MP4, AV1/Opus WebM or VP9/Opus WebM; source size and rate, no overwrite');
   Settings:=TMediaAVConvertSettings.H264OpusMatroska;
+  Codec:=mvcH264;
   // The codec selects a whole preset, so it must be known before other options.
   for I:=3 to ParamCount - 1 do
     if ParamStr(I) = '--codec' then
     begin
       if ParamStr(I + 1) = 'hevc' then
-        Settings:=TMediaAVConvertSettings.HEVCAACMP4
-      else
+      begin
+        Settings:=TMediaAVConvertSettings.HEVCAACMP4;
+        Codec:=mvcHEVC;
+      end else
       if ParamStr(I + 1) = 'av1' then
-        Settings:=TMediaAVConvertSettings.AV1OpusWebM
-      else
+      begin
+        Settings:=TMediaAVConvertSettings.AV1OpusWebM;
+        Codec:=mvcAV1;
+      end else
       if ParamStr(I + 1) = 'vp9' then
-        Settings:=TMediaAVConvertSettings.VP9OpusWebM
-      else
+      begin
+        Settings:=TMediaAVConvertSettings.VP9OpusWebM;
+        Codec:=mvcVP9;
+      end else
       if ParamStr(I + 1) <> 'h264' then
         raise Exception.Create('Unknown codec: ' + ParamStr(I + 1));
     end;
@@ -72,6 +80,12 @@ begin
       Inc(I);
       Video:=Output.Video;
       Video.Width:=StrToInt(ParamStr(I));
+      Output.Video:=Video;
+    end else
+    if ParamStr(I) = '--hardware' then
+    begin
+      // Uses the GPU if it can encode the codec, otherwise software.
+      Video:=TMediaVideoEncoding.Create(Codec, Output.Video.Width, 0, TMediaRate.Unknown, mebHardware);
       Output.Video:=Video;
     end else
     if ParamStr(I) = '--cfr' then

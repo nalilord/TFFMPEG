@@ -2,11 +2,19 @@ unit TFFmpeg.Media.Capabilities;
 
 interface
 
+uses
+  TFFmpeg.Media.Writer;
+
 type
   TMediaCapabilities = class sealed
   public
     // Names are concrete FFmpeg codec implementations, not filename extensions.
     class function HasEncoder(const AName: String): Boolean; static;
+    // Encodes a test picture, because an encoder in the build still needs its GPU
+    // and driver. Takes a moment once; the answer is kept for the process.
+    class function EncoderWorks(ACodec: TMediaVideoCodec; ABackend: TMediaEncoderBackend): Boolean; static;
+    // The first of NVENC, AMF and Quick Sync that works, otherwise mebAutomatic.
+    class function HardwareBackend(ACodec: TMediaVideoCodec): TMediaEncoderBackend; static;
     class function HasDecoder(const AName: String): Boolean; static;
     class function HasMuxer(const AName: String): Boolean; static;
     class function HasDemuxer(const AName: String): Boolean; static;
@@ -27,7 +35,16 @@ uses
   libavformat,
   libavutil,
   TFFmpeg.Utils,
-  TFFmpeg.Media.Errors;
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Internal.Encoder;
+
+type
+  TEncoderAnswer = (eaUnknown, eaWorks, eaFails);
+
+var
+  // Threads may at worst ask twice.
+  GAnswers: Array[TMediaVideoCodec, TMediaEncoderBackend] of TEncoderAnswer;
 
 function CapabilityName(const AName: String): UTF8String;
 begin
@@ -40,6 +57,35 @@ end;
 class function TMediaCapabilities.HasEncoder(const AName: String): Boolean;
 begin
   Result:=Assigned(avcodec_find_encoder_by_name(PAnsiChar(CapabilityName(AName))));
+end;
+
+class function TMediaCapabilities.EncoderWorks(ACodec: TMediaVideoCodec; ABackend: TMediaEncoderBackend): Boolean;
+var
+  Video: TMediaVideoEncoding;
+begin
+  if ABackend = mebHardware then
+    Exit(HardwareBackend(ACodec) <> mebAutomatic);
+  if GAnswers[ACodec, ABackend] = eaUnknown then
+  begin
+    Video:=TMediaVideoEncoding.Create(ACodec, 640, 480, TMediaRate.Create(25, 1), ABackend);
+    if HasEncoder(Video.EncoderName) AND TFFmpeg.Media.Internal.Encoder.EncoderWorks(Video) then
+      GAnswers[ACodec, ABackend]:=eaWorks
+    else
+      GAnswers[ACodec, ABackend]:=eaFails;
+  end;
+  Result:=GAnswers[ACodec, ABackend] = eaWorks;
+end;
+
+class function TMediaCapabilities.HardwareBackend(ACodec: TMediaVideoCodec): TMediaEncoderBackend;
+const
+  ORDER: Array[0..2] of TMediaEncoderBackend = (mebNVENC, mebAMF, mebQuickSync);
+var
+  I: Integer;
+begin
+  for I:=0 to High(ORDER) do
+    if EncoderWorks(ACodec, ORDER[I]) then
+      Exit(ORDER[I]);
+  Result:=mebAutomatic;
 end;
 
 class function TMediaCapabilities.HasDecoder(const AName: String): Boolean;

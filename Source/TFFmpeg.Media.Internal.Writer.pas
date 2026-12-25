@@ -289,12 +289,11 @@ begin
   RequireActive('Submit audio');
   if NOT Assigned(FEncoders[1]) OR NOT Assigned(ABuffer) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Audio stream and buffer are required');
-  if (FSettings.Timing = mwtPreserve) AND NOT FEncoders[1].AudioStarted AND ABuffer.Timestamp.Valid AND
-    (FEncoders[1].Context.codec_id = AV_CODEC_ID_AAC) AND IsMovieMuxer(FSettings.MuxerName) then
-    if ABuffer.Timestamp.Microseconds > 0 then
-      raise EFFmpegMediaError.Create(mecUnsupported, 'Submit audio',
-        'This MP4/AAC muxer cannot preserve delayed audio and gapless trim together; select an explicit compatible output preset');
   try
+    // AAC in MP4 uses its only edit to trim the encoder's delay, so a late start
+    // cannot be stored and becomes silence.
+    if (FEncoders[1].Context.codec_id = AV_CODEC_ID_AAC) AND IsMovieMuxer(FSettings.MuxerName) then
+      FEncoders[1].FillStart(ABuffer);
     FEncoders[1].SubmitAudio(ABuffer);
   except
     FailWith(1);

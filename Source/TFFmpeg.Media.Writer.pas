@@ -19,8 +19,10 @@ type
   TMediaVideoCodec = (mvcH264, mvcHEVC, mvcAV1, mvcVP9, mvcVP8, mvcMPEG2, mvcMPEG4);
   TMediaAudioCodec = (macAAC, macMP3, macOpus, macVorbis, macFLAC, macPCM, macAC3, macEAC3, macMP2);
   // Automatic uses the software encoder. Hardware encoders are faster, need a
-  // matching GPU and driver, and report mecUnsupported without them.
-  TMediaEncoderBackend = (mebAutomatic, mebNVENC, mebQuickSync, mebAMF, mebMediaFoundation);
+  // matching GPU and driver, and report mecUnsupported without them. mebHardware
+  // tries them and falls back to software. Media Foundation is Windows' own
+  // encoder, which FFmpeg by default runs in software.
+  TMediaEncoderBackend = (mebAutomatic, mebNVENC, mebQuickSync, mebAMF, mebMediaFoundation, mebHardware);
   // Constant quality gives each picture the bits it needs. Equal levels look
   // similar across codecs; newer codecs usually need fewer bits for them.
   // mvqBitRate targets BitRate instead.
@@ -50,7 +52,8 @@ type
     procedure SetIntraFrames(const AValue: TMediaFrameIndices);
   public
     // High constant quality where the encoder has quality levels, otherwise a
-    // bitrate derived from the picture size and rate.
+    // bitrate derived from the picture size and rate. mebHardware encodes a test
+    // picture the first time it is used for a codec.
     class function Create(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate;
       ABackend: TMediaEncoderBackend = mebAutomatic): TMediaVideoEncoding; static;
     class function H264(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
@@ -65,9 +68,11 @@ type
     property FrameRate: TMediaRate read FFrameRate write FFrameRate;
     // Unknown retains square pixels, preserving existing writer behavior.
     property PixelAspect: TMediaRate read FPixelAspect write FPixelAspect;
+    // Zero derives it from the picture size and rate.
     property BitRate: Int64 read FBitRate write FBitRate;
-    // Supported by libx264, libx265, libsvtav1, libaom-av1 and libvpx-vp9. An
-    // explicit crf or qp encoder option takes precedence over the level.
+    // Supported by libx264, libx265, libsvtav1, libaom-av1, libvpx-vp9 and, for
+    // H.264 and HEVC, by NVENC, Quick Sync and AMF. Explicit encoder options for
+    // the rate control, such as crf or qp, take precedence over the level.
     property Quality: TMediaVideoQuality read FQuality write FQuality;
     // Zero uses one encoder thread, MEDIA_AUTO_THREADS lets the encoder choose.
     property Threads: Integer read FThreads write FThreads;
@@ -241,8 +246,10 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  TFFmpeg.Media.Capabilities,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Internal.Chapters,
+  TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Writer;
 
@@ -277,10 +284,10 @@ class function TMediaVideoEncoding.Create(ACodec: TMediaVideoCodec; AWidth, AHei
 const
   SOFTWARE: Array[TMediaVideoCodec] of String = ('libx264', 'libx265', 'libsvtav1', 'libvpx-vp9', 'libvpx', 'mpeg2video', 'mpeg4');
   FAMILY: Array[TMediaVideoCodec] of String = ('h264', 'hevc', 'av1', 'vp9', 'vp8', 'mpeg2', 'mpeg4');
-  SUFFIX: Array[TMediaEncoderBackend] of String = ('', '_nvenc', '_qsv', '_amf', '_mf');
-var
-  Rate: Double;
+  SUFFIX: Array[TMediaEncoderBackend] of String = ('', '_nvenc', '_qsv', '_amf', '_mf', '');
 begin
+  if ABackend = mebHardware then
+    ABackend:=TMediaCapabilities.HardwareBackend(ACodec);
   if ABackend = mebAutomatic then
     case ACodec of
       mvcAV1: Exit(AV1(AWidth, AHeight, AFrameRate));
@@ -290,24 +297,15 @@ begin
   Result.FEncoderName:=SOFTWARE[ACodec];
   if ABackend <> mebAutomatic then
     Result.FEncoderName:=FAMILY[ACodec] + SUFFIX[ABackend];
-  if (ABackend = mebAutomatic) AND (ACodec IN [mvcH264, mvcHEVC]) then
+  if HasQualityLevels(Result.FEncoderName) then
     Exit;
   // These old encoders thread by cutting pictures into slices, at a quality cost.
   if ACodec IN [mvcMPEG2, mvcMPEG4] then
     Result.FThreads:=0;
-  // Bits per pixel: the older codecs need roughly twice as many.
   Result.FQuality:=mvqBitRate;
-  Rate:=25;
-  if AFrameRate.Known then
-    Rate:=AFrameRate.Value;
-  Rate:=Rate * AWidth * AHeight * 0.1;
-  if ACodec IN [mvcMPEG2, mvcMPEG4, mvcVP8] then
-    Rate:=Rate * 2;
-  if Rate < 200000 then
-    Rate:=200000;
-  if Rate > 200000000 then
-    Rate:=200000000;
-  Result.FBitRate:=Round(Rate);
+  Result.FBitRate:=0;
+  if (AWidth > 0) AND (AHeight > 0) then
+    Result.FBitRate:=DefaultVideoBitRate(Result.FEncoderName, AWidth, AHeight, AFrameRate);
 end;
 
 class function TMediaVideoEncoding.H264(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding;
@@ -509,8 +507,8 @@ begin
       ((FVideo.Width MOD 2) <> 0) OR ((FVideo.Height MOD 2) <> 0) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'YUV420 output requires positive even dimensions within 64 million pixels');
     if NOT FVideo.FrameRate.Known OR (FVideo.FrameRate.Value > 240) OR
-      ((FVideo.Quality = mvqBitRate) AND ((FVideo.BitRate < 1) OR (FVideo.BitRate > 1000000000))) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate of 1-1000000000 bits/s');
+      ((FVideo.Quality = mvqBitRate) AND ((FVideo.BitRate < 0) OR (FVideo.BitRate > 1000000000))) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate up to 1000000000 bits/s');
     if (FVideo.Quality < Low(TMediaVideoQuality)) OR (FVideo.Quality > High(TMediaVideoQuality)) OR
       (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) OR
       (FVideo.KeyframeInterval < 0) OR (FVideo.BFrames < MEDIA_NO_BFRAMES) OR (FVideo.BFrames > 16) then

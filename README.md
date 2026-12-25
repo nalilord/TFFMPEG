@@ -202,7 +202,7 @@ keeps the aspect ratio.
 | Preset | Encoders | Use |
 | --- | --- | --- |
 | `H264AACMP4` | `libx264`, `aac` | Plays almost everywhere |
-| `H264OpusMatroska` | `libx264`, `libopus` | Fast; tolerates delayed audio |
+| `H264OpusMatroska` | `libx264`, `libopus` | Fast; keeps a late audio start |
 | `HEVCAACMP4` | `libx265`, `aac` | Usually smaller files; tagged `hvc1` for Apple players |
 | `AV1OpusWebM` | `libsvtav1`, `libopus` | Usually smaller files; current browsers |
 | `VP9OpusWebM` | `libvpx-vp9`, `libopus` | Browsers without AV1; slowest |
@@ -223,6 +223,20 @@ Settings.Output:=Output;
 
 Encoders depend on the FFmpeg build. Check `TMediaCapabilities.HasEncoder` before
 offering a preset; a missing encoder raises `mecUnsupported`.
+
+`mebHardware` encodes on the graphics card if it can, otherwise in software:
+
+```pascal
+Output.Video:=TMediaVideoEncoding.Create(mvcHEVC, 0, 0, TMediaRate.Unknown, mebHardware);
+```
+
+It tries NVENC, AMF and Quick Sync with a test picture, once per codec and process;
+`TMediaCapabilities.EncoderWorks` and `HardwareBackend` tell the result, and
+`VideoEncoderName` what a conversion used. Hardware is much faster for HEVC, less so
+for H.264, and usually needs more bits for the same picture. The quality levels for
+H.264 and HEVC are measured for AMF on a Radeon RX 6950 XT only; NVENC and Quick
+Sync use common values and are untested. Other hardware codecs target a bitrate.
+`mebMediaFoundation` normally runs Windows' software encoder.
 
 Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
@@ -319,8 +333,8 @@ Settings.Input:=Input;
 
 It belongs to the input settings and so works for reading, converting, joining and
 waveforms. The first gap is reported as a warning message. Deviations up to 20 ms
-are left alone. A late start or early end of the sound is not filled, and sound
-whose timestamps jump back still fails.
+are left alone. A late start of the sound is only filled where the container needs
+it, as in MP4, and an early end is kept. Sound whose timestamps jump back still fails.
 
 ### Join files, edit chapters and draw previews
 
@@ -572,9 +586,8 @@ see the lower-level example before mixing APIs.
 
 The high-level capture backend requires Delphi on Windows. Device stop latency
 and timestamp behavior depend on the driver. There is no automatic reconnect or
-long-term clock-rate correction. H.264/AAC MP4 conversion rejects delayed audio
-starts that the current preset cannot preserve; H.264/Opus Matroska supports
-relative AV offsets. HDR tone mapping and hardware-accelerated decoding are outside
+long-term clock-rate correction. AAC in MP4 cannot begin later than the picture, so
+silence fills a late start; H.264/Opus Matroska keeps relative AV offsets. HDR tone mapping and hardware-accelerated decoding are outside
 the high-level API's current scope.
 
 ## Build and test

@@ -5,9 +5,11 @@ program MediaAVConvertSmoke;
 uses
 {$IFDEF FPC}
   SysUtils,
+  Math,
   Classes,
 {$ELSE}
   System.SysUtils,
+  System.Math,
   System.Classes,
 {$ENDIF}
   TFFmpeg.Media.Types,
@@ -429,6 +431,44 @@ begin
   end;
 end;
 
+// Sound begins 250 ms after the picture, which AAC in MP4 stores as silence.
+procedure CheckPaddedOffset(const AFilename: String);
+var
+  Settings: TMediaReaderSettings;
+  Reader: IMediaReader;
+  Sample: IMediaSample;
+  Buffer: IMediaAudioBuffer;
+  Bytes: TBytes;
+  Value: SmallInt;
+  I, Count, Early, Later: Integer;
+begin
+  Settings:=TMediaReaderSettings.Default;
+  Settings.VideoStreamIndex:=-2;
+  Settings.SampleRate:=48000;
+  Settings.Channels:=1;
+  Reader:=TMediaReader.OpenFile(AFilename, Settings);
+  Count:=0;
+  Early:=0;
+  Later:=0;
+  while Reader.ReadSample(Sample) = mrsSample do
+  begin
+    Buffer:=Sample AS IMediaAudioBuffer;
+    Bytes:=Buffer.CopyBytes;
+    for I:=0 to Buffer.SampleCount - 1 do
+    begin
+      Move(Bytes[I * 2], Value, 2);
+      // One AAC frame may smear the beginning.
+      if Count + I < 12000 - 1024 then
+        Early:=Max(Early, Abs(Integer(Value)))
+      else
+        Later:=Max(Later, Abs(Integer(Value)));
+    end;
+    Inc(Count, Buffer.SampleCount);
+  end;
+  Check(Abs(Count - 16800) <= 100, 'Padded offset keeps the sound length: ' + IntToStr(Count));
+  Check((Early < 20) AND (Later > 1000), 'Padded offset keeps the sound position: ' + IntToStr(Early) + '/' + IntToStr(Later));
+end;
+
 procedure TestFailures(const AFilename: String);
 var
   Settings: TMediaAVConvertSettings;
@@ -511,14 +551,8 @@ begin
     Output:=Settings.Output;
     Output.Overwrite:=True;
     Settings.Output:=Output;
-    try
-      TMediaConvert.MediaFile(Fixture('offsets.mkv'), AFilename, Settings);
-      Check(False, 'Unsupported AAC/MP4 offset must fail rather than lose trim');
-    except
-      on E: EFFmpegMediaError do
-        Check((E.Category = mecUnsupported) AND (Pos('MP4/AAC', E.Message) > 0), 'Explicit AAC/MP4 offset limitation');
-    end;
-    Sentinel(AFilename, False);
+    TMediaConvert.MediaFile(Fixture('offsets.mkv'), AFilename, Settings);
+    CheckPaddedOffset(AFilename);
     CheckNoSibling(AFilename);
   finally
     Observer.Free;

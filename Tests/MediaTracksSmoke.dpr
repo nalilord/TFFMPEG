@@ -655,6 +655,14 @@ begin
   CheckHas(Subtitles(ADirectory, Name, 4), '00:00:06,500 --> 00:00:07,500'#10'Guten Tag', 'Copied');
   CheckHas(Subtitles(ADirectory, Name, 5), '00:00:07,000 --> 00:00:09,000', 'Copied');
 
+  // MP4 pads sound that begins late, like further tracks.
+  Filled:=Preset;
+  Filled.AudioStreamIndex:=3;
+  Plain:=ADirectory.FileName('padded.mp4');
+  TMediaConvert.MediaFile(Fixture('film.mkv'), Plain, Filled);
+  CheckContinuous(Plain, 1, 5);
+  CheckTones(Plain, 1, [0.5, 0.85, 1.2, 4.5], [0, 0, 1320, 1320]);
+
   // The French sound has a gap now, which a conversion can fill.
   Filled:=Preset(True);
   Filled.AudioStreamIndex:=3;

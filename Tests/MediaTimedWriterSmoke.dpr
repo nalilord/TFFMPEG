@@ -179,19 +179,54 @@ begin
       Check((E.Category = mecUnsupported) AND NOT Assigned(Writer), 'Reorder conflict fails before output reservation');
   end;
   Check(NOT FileExists(AFilename), 'Reorder conflict does not publish');
+end;
+
+// AAC in MP4 cannot begin later, so silence comes first.
+procedure TestLateAudio(const AFilename: String);
+const
+  // Between two samples; the following buffer continues exactly.
+  START = 250010;
+var
+  Settings: TMediaWriterSettings;
+  Writer: IMediaWriter;
+  Reader: IMediaReader;
+  ReaderSettings: TMediaReaderSettings;
+  Sample: IMediaSample;
+  Buffer: IMediaAudioBuffer;
+  Bytes: TBytes;
+  Value: SmallInt;
+  I, Count, First: Integer;
+begin
   Settings:=TMediaWriterSettings.H264MP4(32, 24, TMediaRate.Create(10, 1));
   Settings.Timing:=mwtPreserve;
   Settings.Audio:=TMediaAudioEncoding.AAC(48000, 1);
   Writer:=TMediaWriter.OpenFile(AFilename, Settings);
-  try
-    Writer.SubmitAudio(Audio(2400, 250000));
-    Check(False, 'Delayed AAC/MP4 without valid trim must fail explicitly');
-  except
-    on E: EFFmpegMediaError do
-      Check((E.Category = mecUnsupported) AND (Writer.State = mwsConfiguring), 'Delayed AAC capability guard precedes header/submission');
+  for I:=0 to 9 do
+    Writer.SubmitVideoAt(Video(I), TMediaTime.FromMicroseconds(I * 100000), TMediaTime.FromMicroseconds(100000));
+  Writer.SubmitAudio(Audio(2400, START));
+  Writer.SubmitAudio(Audio(2400, START + 50000));
+  Writer.Finish;
+  ReaderSettings:=TMediaReaderSettings.Default;
+  ReaderSettings.VideoStreamIndex:=-2;
+  ReaderSettings.Channels:=1;
+  Reader:=TMediaReader.OpenFile(AFilename, ReaderSettings);
+  Count:=0;
+  First:=-1;
+  while Reader.ReadSample(Sample) = mrsSample do
+  begin
+    Buffer:=Sample AS IMediaAudioBuffer;
+    Bytes:=Buffer.CopyBytes;
+    for I:=0 to Buffer.SampleCount - 1 do
+    begin
+      Move(Bytes[I * 2], Value, 2);
+      if (First < 0) AND (Abs(Value) > 3000) then
+        First:=Count + I;
+    end;
+    Inc(Count, Buffer.SampleCount);
   end;
-  Writer.Abort;
-  Check(NOT FileExists(AFilename), 'Rejected delayed AAC does not publish incomplete output');
+  Reader.Close;
+  Check(Abs(Count - 16800) <= 48, 'Late sound keeps its length: ' + IntToStr(Count));
+  Check(Abs(First - 12000) < 100, 'Late sound begins on time: ' + IntToStr(First));
 end;
 
 procedure Run;
@@ -210,7 +245,8 @@ begin
     TestOffset(Directory.FileName('offset-opus.mkv'), 1);
     TestOffset(Directory.FileName('zero-offset-aac.mp4'), 2, 0);
     TestUnsupported(Directory.FileName('unsupported.mp4'));
-    WriteLn('PASS: preserved VFR/durations, shared AV origin, PCM/Opus offsets, zero-offset AAC and explicit capability/discontinuity guards');
+    TestLateAudio(Directory.FileName('late-aac.mp4'));
+    WriteLn('PASS: preserved VFR/durations, shared AV origin, PCM/Opus offsets, padded AAC and explicit capability/discontinuity guards');
   finally
     Directory.Free;
   end;
