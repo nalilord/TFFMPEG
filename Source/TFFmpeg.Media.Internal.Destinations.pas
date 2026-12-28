@@ -155,6 +155,7 @@ type
     FOperation: TMediaOperation;
     FTimeout: Cardinal;
     FRealtime: Boolean;
+    FLiveSource: Boolean;
     FBranches: Array of TDestinationBranch;
     FRelay: TMediaMessageRelay;
     FStarted: Boolean;
@@ -450,6 +451,7 @@ begin
   begin
     Network:=FItem.Network;
     Network.Realtime:=FOwner.FRealtime;
+    Network.LiveSource:=FOwner.FLiveSource;
     AllocateNetwork(FOutput, FMuxer, FItem.Address, Network);
     FPacer:=TMediaPacer.Create(FOperation, FItem.Address, Network);
     FOutput.Connection:=FPacer;
@@ -700,6 +702,7 @@ begin
   FOperation:=AOperation;
   FTimeout:=ATimeoutMilliseconds;
   FRealtime:=ASettings.Realtime;
+  FLiveSource:=ASettings.LiveSource;
   FList:=ASettings.Destinations;
   FRelay:=TMediaMessageRelay.Create;
   if NOT Supports(FList, IMediaDestinationReport, Report) then

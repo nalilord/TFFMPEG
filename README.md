@@ -241,7 +241,7 @@ Sync use common values and are untested. Other hardware codecs target a bitrate.
 
 Video conversion preserves source timing by default. Set
 `Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
-`ConvertURL` for explicit HTTP/HTTPS input.
+`ConvertURL` for HTTP/HTTPS input or a [live source](#receive-from-the-network).
 
 Pictures stay in the decoder's YUV format from source to encoder and keep the
 source's color. Output is 8 bit 4:2:0 unless you ask for more:
@@ -411,8 +411,64 @@ Every container must hold the codecs, otherwise the files are encoded.
 
 `TMediaMultiplexerSettings.Network` does the same for your own tracks with
 `CreateURL`, where `Connected` tells the current state, and the `Network` property of the remux and writer settings makes their
-destination an address; `Network.Destinations` sends to several there too. Set `Network.Realtime` to `False` for sources that are live
-already, such as a camera.
+destination an address; `Network.Destinations` sends to several there too. Set `Network.LiveSource` for sources that are live
+already, such as a camera: nothing is held back then, but an outage is still skipped.
+
+### Receive from the network
+
+```pascal
+uses
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Network,
+  TFFmpeg.Media.Remux,
+  TFFmpeg.Media.Live;
+
+var
+  Settings: TMediaRemuxSettings;
+...
+// Record ten minutes without encoding
+Settings:=TMediaRemuxSettings.Default;
+Settings.Input:=TMediaInputSettings.Live;
+Settings.Duration:=TMediaTime.FromSeconds(600);
+TMediaRemux.CopyURL('udp://239.1.1.1:5000', 'recording.mkv', Settings);
+
+// Pass a stream on to two servers and record it
+TMediaLive.Relay('srt://source.example.com:9000', TMediaDestinations.Create([
+  TMediaDestination.ToAddress('rtmp://example.com/live/stream-key'),
+  TMediaDestination.ToAddress('srt://backup.example.com:9000'),
+  TMediaDestination.ToFile('relay.mkv')]), TMediaLive.RelaySettings);
+```
+
+`udp`, `rtp` with MPEG-TS, `srt`, `tcp`, `rtmp`, `rtmps` and `rtsp` addresses work wherever
+`http` and `https` do: `TMediaReader.OpenURL` for decoded pictures and sound,
+`TMediaPacketReader.OpenURL` for packets, `TMediaProbe.ProbeURL`, and `TMediaConvert.MediaURL`
+to encode. The time begins at zero with the first keyframe, so joining a running
+stream may take as long as the distance between two keyframes, plus about a second
+to recognize the tracks. There is no seeking, and converting is limited to one sound
+track without the source's subtitles; copying keeps all tracks.
+
+`Input.Network` holds the connection settings:
+
+```pascal
+Input:=TMediaInputSettings.Live;
+Network:=Input.Network;
+Network.Listen:=True;                   // wait for the sender to call
+Network.Passphrase:='at least ten characters';
+Network.StopToken:=Stop.Token;          // Stop:=TMediaCancellation.CreateSource
+Network.EndAfterMilliseconds:=5000;
+Input.Network:=Network;
+Settings.Input:=Input;
+```
+
+Cancelling the `StopToken` ends the input, and the recording is completed as usual.
+Cancelling the operation's own token discards it. The input also ends when the sender
+hangs up or, with `TMediaInputSettings.Live`, when nothing has arrived for ten
+seconds; a warning message tells which. `TimeoutMilliseconds` is an error instead. A lost
+connection to a sender is not restored; call again and record to a new file.
+
+Lost data does not stop a conversion: damaged pictures are left out and missing sound
+becomes silence, with a warning each. Copying passes the damage on.
+`TMediaCapabilities.HasInputProtocol` tells what the runtime can receive.
 
 ### Join files, edit chapters and draw previews
 
@@ -590,6 +646,7 @@ Every high-level example is a complete console program using public units.
 | [FilterVideo](Examples/FilterVideo.dpr) | Deinterlace, change speed, add text, a logo, fades and loudness |
 | [JoinFiles](Examples/JoinFiles.dpr) | Join files, copying if their formats match |
 | [SendLive](Examples/SendLive.dpr) | Send files in real time over UDP, SRT or RTMP |
+| [ReceiveLive](Examples/ReceiveLive.dpr) | Record a live stream or pass it on to several destinations |
 | [ConvertTracks](Examples/ConvertTracks.dpr) | Keep all sound and subtitle tracks, add or burn in a subtitle file |
 | [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |
 | [ConvertAudio](Examples/ConvertAudio.dpr) | Convert audio with progress and cancellation |

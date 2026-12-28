@@ -29,7 +29,6 @@ function OpenMediaDevice(const ADeviceName, AFormatName: String; const ASettings
 // Shared native helpers. The caller owns the returned dictionary.
 function Snapshot(AContext: PAVFormatContext): TMediaInfo;
 function InputOptions(const ASettings: TMediaInputSettings): PAVDictionary;
-procedure ValidateHTTPURL(const AURL: String);
 // Replaces zero with the source's own rate or channel count, within output limits.
 procedure ResolveAudioFormat(const AStream: TMediaStreamInfo; var ASampleRate, AChannels: Integer);
 
@@ -69,7 +68,8 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Internal.Frames,
-  TFFmpeg.Media.Internal.Native;
+  TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Network;
 
 const
   // Smaller deviations are inaudible, and coarse timestamps cause them all the time.
@@ -97,6 +97,8 @@ type
     FOpened: Boolean;
     FFailed: Boolean;
     FDeviceInput: Boolean;
+    FLive: Boolean;
+    FDamaged: Boolean;
     FTerminal: TMediaReadStatus;
     FResampler: TFFmpegAudioResampler;
     FResamplerOpen: Boolean;
@@ -129,6 +131,7 @@ type
     procedure HoldGap(ALength: Int64; const APosition: TMediaTime);
     procedure NextGapFrame;
     procedure ResetPump;
+    function SkipDamage(ACode: Integer): Boolean;
     function Pump(out ASample: IMediaSample): TMediaReadStatus;
   public
     constructor Create(const AFilename: String; const ABytes: TBytes; AUseBytes: Boolean;
@@ -396,14 +399,6 @@ begin
   end;
 end;
 
-procedure ValidateHTTPURL(const AURL: String);
-begin
-  if (AURL = '') OR (Pos(#0, AURL) > 0) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open URL', 'An HTTP/HTTPS URL without NUL is required');
-  if NOT SameText(Copy(AURL, 1, 7), 'http://') AND NOT SameText(Copy(AURL, 1, 8), 'https://') then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Open URL', 'Only HTTP and HTTPS URL input is supported');
-end;
-
 function ProbeInput(const AFilename: String; const ABytes: TBytes; AUseBytes: Boolean;
   const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken; AUseURL: Boolean = False): TMediaInfo;
 var
@@ -419,7 +414,7 @@ begin
   if AUseURL then
   begin
     OperationName:='Probe URL';
-    ValidateHTTPURL(AFilename);
+    ValidateSourceURL(AFilename);
   end else
   if AUseBytes then
   begin
@@ -441,7 +436,7 @@ begin
       Options:=InputOptions(ASettings);
       try
         if AUseURL then
-          Code:=Input.ProbeURL(AFilename, Options, Operation.Interrupt)
+          Code:=ProbeSource(Input, AFilename, True, Options, ASettings, Operation)
         else
         if AUseBytes then
           Code:=Input.ProbeBytes(ABytes, Options, Operation.Interrupt)
@@ -515,7 +510,7 @@ begin
   begin
     if AStream.Size <= 0 then raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open reader', 'A nonempty seekable stream is required');
   end else if AUseURL then
-    ValidateHTTPURL(AFilename)
+    ValidateSourceURL(AFilename)
   else
   if AUseBytes then
   begin
@@ -527,6 +522,7 @@ begin
 
   FSettings:=ASettings;
   FDeviceInput:=ADeviceFormat <> '';
+  FLive:=AUseURL AND IsLiveAddress(AFilename);
   FOperation:=TMediaOperation.Create(AToken, ASettings.Input.TimeoutMilliseconds);
   FOperation.Check('Open reader');
   FInput:=TFFmpegInput.Create;
@@ -538,7 +534,7 @@ begin
       Code:=FInput.ProbeDevice(AFilename, ADeviceFormat, Options, FOperation.Interrupt)
     else
     if AUseURL then
-      Code:=FInput.ProbeURL(AFilename, Options, FOperation.Interrupt)
+      Code:=ProbeSource(FInput, AFilename, True, Options, ASettings.Input, FOperation)
     else
     if AUseBytes then
       Code:=FInput.ProbeBytes(ABytes, Options, FOperation.Interrupt)
@@ -1019,6 +1015,15 @@ begin
   Result:=CreateAudioCopy(Bytes, Count, FSettings.SampleRate, FSettings.SampleFormat, Layout, Timestamp, FStreamIndexes[1], False);
 end;
 
+// Live sources lose data on their way, which must not end the reception.
+function TMediaReaderSession.SkipDamage(ACode: Integer): Boolean;
+begin
+  Result:=FLive AND (ACode = AVERROR_INVALIDDATA);
+  if Result AND NOT FDamaged then
+    PostMediaMessage(mmlWarning, 'Damaged pictures or sound were received and are left out');
+  FDamaged:=FDamaged OR Result;
+end;
+
 function TMediaReaderSession.Pump(out ASample: IMediaSample): TMediaReadStatus;
 var
   I, Code: Integer;
@@ -1056,8 +1061,16 @@ begin
         else
         if Code <> AVERROR_EAGAIN then
         begin
+          if SkipDamage(Code) then
+            Continue;
           if Code < 0 then
             raise EFFmpegMediaError.Create(mecDecode, 'Receive sample', FFmpegErrorText(Code), Code);
+          if (FFrame.decode_error_flags <> 0) AND SkipDamage(AVERROR_INVALIDDATA) then
+          begin
+            av_frame_unref(FFrame);
+            ReceivedFrame:=True;
+            Continue;
+          end;
           if FFrame.decode_error_flags <> 0 then
             raise EFFmpegMediaError.Create(mecDecode, 'Receive sample', 'Decoder reported damaged frame data');
           ReceivedFrame:=True;
@@ -1097,7 +1110,7 @@ begin
           raise EFFmpegMediaError.Create(mecDecode, 'Send sample packet', 'Decoder send/receive made no progress');
         Continue;
       end;
-      if Code < 0 then
+      if (Code < 0) AND NOT SkipDamage(Code) then
         raise EFFmpegMediaError.Create(mecDecode, 'Send sample packet', FFmpegErrorText(Code), Code);
       av_packet_unref(FPacket);
       FPendingDecoder:=-1;

@@ -267,10 +267,7 @@ begin
   FInput:=TFFmpegInput.Create;
   Options:=InputOptions(FSettings.Input);
   try
-    if AUseURL then
-      Code:=FInput.ProbeURL(ASource, Options, FOperation.Interrupt)
-    else
-      Code:=FInput.ProbeFile(ASource, Options, FOperation.Interrupt);
+    Code:=ProbeSource(FInput, ASource, AUseURL, Options, FSettings.Input, FOperation);
     CheckNative(Code, mecInputOutput, 'Open source');
     Entry:=av_dict_iterate(Options, nil);
     if Assigned(Entry) then
@@ -1302,7 +1299,7 @@ var
 begin
   ASettings.Validate;
   if AUseURL then
-    ValidateHTTPURL(ASource)
+    ValidateSourceURL(ASource)
   else
     RequireOtherDestinations(ASource, ADestination, ASettings.Network);
   Session:=TRemuxSession.Create(ASettings, AProgress, AToken);

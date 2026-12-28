@@ -134,6 +134,8 @@ type
     class function CopyFile(const ASource, ADestination: String; const ASettings: TMediaRemuxSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaRemuxResult; static;
+    // From any address that TMediaReader.OpenURL takes. A live source is recorded
+    // until it ends, Duration is reached or Input.Network.StopToken stops it.
     class function CopyURL(const AURL, ADestination: String; const ASettings: TMediaRemuxSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaRemuxResult; static;

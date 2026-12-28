@@ -21,6 +21,8 @@ type
     class function HasFilter(const AName: String): Boolean; static;
     // Whether the runtime can send to such addresses, for example srt.
     class function HasOutputProtocol(const AName: String): Boolean; static;
+    // Whether the runtime can receive from such addresses.
+    class function HasInputProtocol(const AName: String): Boolean; static;
     class function RuntimeVersion: String; static;
   end;
 
@@ -127,6 +129,11 @@ end;
 class function TMediaCapabilities.HasOutputProtocol(const AName: String): Boolean;
 begin
   Result:=HasNetworkProtocol(UTF8PtrToString(PAnsiChar(CapabilityName(AName))));
+end;
+
+class function TMediaCapabilities.HasInputProtocol(const AName: String): Boolean;
+begin
+  Result:=HasNetworkProtocol(UTF8PtrToString(PAnsiChar(CapabilityName(AName))), False);
 end;
 
 class function TMediaCapabilities.RuntimeVersion: String;

@@ -160,6 +160,7 @@ uses
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Filters,
+  TFFmpeg.Media.Internal.Network,
   TFFmpeg.Media.Internal.Ranges,
   TFFmpeg.Media.Internal.Reader;
 
@@ -483,8 +484,10 @@ begin
     FReader:=APlan.Joined.OpenExtraSound(AJoined, Rate, Channels)
   else
   if APlan.UseURL then
-    FReader:=TMediaReader.OpenURL(APlan.Source, Settings, AToken)
-  else
+  begin
+    RequireRepeatable(APlan.Source);
+    FReader:=TMediaReader.OpenURL(APlan.Source, Settings, AToken);
+  end else
     FReader:=TMediaReader.OpenFile(APlan.Source, Settings, AToken);
   // This reader's time starts with its own track. A track that begins after the
   // others gets a negative start, one that begins earlier is cut.

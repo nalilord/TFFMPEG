@@ -162,6 +162,8 @@ type
     class function MediaFile(const ASource, ADestination: String; const ASettings: TMediaAVConvertSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaConversionResult; static;
+    // A live source is converted as TMediaRemux.CopyURL records it, but with one
+    // sound track and without its own subtitles.
     class function MediaURL(const AURL, ADestination: String; const ASettings: TMediaAVConvertSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaConversionResult; static;

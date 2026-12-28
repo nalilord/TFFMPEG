@@ -20,6 +20,16 @@ uses
   TFFmpeg.Media.Streams;
 
 type
+  // Decides from outside when an input ends early.
+  TInputWatch = class
+  public
+    // Called while the library waits; AWaited is the time since the last packet.
+    function Ends(AWaited: UInt64): Boolean; virtual; abstract;
+    function Clock: UInt64; virtual; abstract;
+    // The input is over, with zero because of this watch or else by an error.
+    procedure Closed(ACode: Integer); virtual; abstract;
+  end;
+
   { Owns the format context; stream and codec pointers are borrowed.
     Options remain caller-owned (FFmpeg consumes recognized entries).
     One instance per worker; do not read/close it concurrently. }
@@ -34,6 +44,25 @@ type
     FBytePosition: Int64;
     FMemoryInterrupt: TAVIOInterruptCB;
     FInputStream: IMediaInputStream;
+    FWatch: TInputWatch;
+    FInterrupt: TAVIOInterruptCB;
+    FLastPacket: UInt64;
+    FEnded: Boolean;
+    FKeepWatch: Boolean;
+    FOpening: Boolean;
+    FLive: Boolean;
+    FWaiting: Boolean;
+    FAnnounced: Boolean;
+    // Packets read ahead while looking for the first keyframe of a live source.
+    FHeld: Array of PAVPacket;
+    // Its time in microseconds, until every stream has reached it.
+    FLiveStart: Int64;
+    FReached: Array of Boolean;
+    function Interrupted: Boolean;
+    function PacketTime(APacket: PAVPacket; ATicks: Int64): Int64;
+    function FindLiveStart: Integer;
+    function ReadLive(APacket: PAVPacket): Integer;
+    function EndLive(ACode: Integer): Integer;
     function OpenFileInput(const AFilename: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
       AMediaType: TAVMediaType; ASelectStream: Boolean): Integer;
     function OpenBytesInput(const ABytes: TBytes; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
@@ -59,6 +88,10 @@ type
     // verification defaults on; an explicit tls_verify option must be 0 or 1.
     function ProbeURL(const AURL: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
       const AProtocols: String = 'http,https,tcp,tls'): Integer;
+    // A source that is running already. Begins at the next keyframe and sets the
+    // start times accordingly. Takes ownership of AWatch.
+    function ProbeLive(const AURL: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
+      const AProtocols: String; ALive: Boolean; AWatch: TInputWatch): Integer;
     // The caller registers its device backend and owns the COM apartment.
     // NONBLOCK avoids DirectShow's uninterruptible empty-packet wait; callers
     // must retry EAGAIN while checking their cancellation/deadline state.
@@ -68,6 +101,8 @@ type
     function ReadPacket(Packet: PAVPacket): Integer;
     function SelectedStream: PAVStream;
     function CodecParameters: PAVCodecParameters;
+    // The watch ended the input; reads then report the end of the file.
+    property Ended: Boolean read FEnded;
     property FormatContext: PAVFormatContext read FFormatContext;
     property StreamIndex: Integer read FStreamIndex;
     property Codec: PAVCodec read FCodec;
@@ -76,7 +111,10 @@ type
 implementation
 
 uses
+  FFTypes,
   libavutil_error,
+  libavutil_mathematics,
+  libavutil_rational,
   libavutil_mem,
   TFFmpeg.Api,
   TFFmpeg.Utils;
@@ -94,7 +132,17 @@ begin
 end;
 
 procedure TFFmpegInput.Close;
+var
+  I: Integer;
 begin
+  for I:=0 to Length(FHeld) - 1 do
+    av_packet_free(@FHeld[I]);
+  FHeld:=nil;
+  FReached:=nil;
+  FLive:=False;
+  FWaiting:=False;
+  FAnnounced:=False;
+  FLiveStart:=AV_NOPTS_VALUE;
   if Assigned(FFormatContext) then
     TFFmpegApi.CloseInput(FFormatContext);
   avio_closep(@FFileIO);
@@ -105,6 +153,11 @@ begin
     avio_context_free(@FMemoryIO);
   end;
 
+  if NOT FKeepWatch then
+  begin
+    FreeAndNil(FWatch);
+    FEnded:=False;
+  end;
   FBytes:=nil;
   FInputStream:=nil;
   FBytePosition:=0;
@@ -401,6 +454,203 @@ begin
     Result:=0;
 end;
 
+function InterruptInput(AOpaque: Pointer): Integer; cdecl;
+begin
+  Result:=1;
+  try
+    Result:=Ord(TFFmpegInput(AOpaque).Interrupted);
+  except
+    // Exceptions must never cross FFmpeg's C callback boundary.
+  end;
+end;
+
+function TFFmpegInput.Interrupted: Boolean;
+begin
+  // Silence only counts once something has arrived.
+  if Assigned(FWatch) AND NOT FEnded then
+    if FOpening then
+      FEnded:=FWatch.Ends(0)
+    else
+      FEnded:=FWatch.Ends(FWatch.Clock - FLastPacket);
+  Result:=FEnded OR (Assigned(FInterrupt.callback) AND (FInterrupt.callback(FInterrupt.opaque) <> 0));
+end;
+
+function TFFmpegInput.ProbeLive(const AURL: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
+  const AProtocols: String; ALive: Boolean; AWatch: TInputWatch): Integer;
+var
+  Bridge: TAVIOInterruptCB;
+begin
+  Close;
+  FInterrupt:=AInterrupt;
+  FWatch:=AWatch;
+  FLastPacket:=AWatch.Clock;
+  FOpening:=True;
+  Bridge.callback:=InterruptInput;
+  Bridge.opaque:=Self;
+  // Closing keeps the watch meanwhile; it can also stop the opening.
+  FKeepWatch:=True;
+  Result:=ProbeURL(AURL, AOptions, Bridge, AProtocols);
+  FKeepWatch:=False;
+  av_dict_set(@AOptions, 'protocol_whitelist', nil, 0);
+  FLastPacket:=FWatch.Clock;
+  FLive:=ALive;
+  if (Result >= 0) AND ALive then
+    Result:=FindLiveStart;
+  FOpening:=False;
+end;
+
+function TFFmpegInput.PacketTime(APacket: PAVPacket; ATicks: Int64): Int64;
+var
+  Microseconds: TAVRational;
+begin
+  Result:=ATicks;
+  if ATicks = AV_NOPTS_VALUE then
+    Exit;
+  Microseconds.num:=1;
+  Microseconds.den:=1000000;
+  Result:=av_rescale_q(ATicks, PPtrIdx(FFormatContext.streams, APacket.stream_index).time_base, Microseconds);
+end;
+
+// Nothing before the first keyframe can be decoded, and sound alone would only
+// make the output begin with a hole in the picture.
+function TFFmpegInput.FindLiveStart: Integer;
+const
+  MAX_HELD = 4096;
+var
+  Packet: PAVPacket;
+  Stream: PAVStream;
+  Microseconds: TAVRational;
+  I, Kept: Integer;
+  HasVideo: Boolean;
+  Time: Int64;
+begin
+  HasVideo:=False;
+  for I:=0 to Integer(FFormatContext.nb_streams) - 1 do
+  begin
+    Stream:=PPtrIdx(FFormatContext.streams, I);
+    HasVideo:=HasVideo OR ((Stream.codecpar.codec_type = AVMEDIA_TYPE_VIDEO) AND
+      ((Stream.disposition AND AV_DISPOSITION_ATTACHED_PIC) = 0));
+  end;
+  Result:=0;
+  if NOT HasVideo then
+    Exit;
+  repeat
+    Packet:=av_packet_alloc;
+    if NOT Assigned(Packet) then
+      Exit(AVERROR_ENOMEM);
+    repeat
+      Result:=TFFmpegApi.ReadFrame(FFormatContext, Packet);
+    until Result <> AVERROR_EAGAIN;
+    if Result < 0 then
+    begin
+      av_packet_free(@Packet);
+      Exit;
+    end;
+    Stream:=PPtrIdx(FFormatContext.streams, Packet.stream_index);
+    if (Stream.codecpar.codec_type = AVMEDIA_TYPE_VIDEO) AND
+      (((Packet.flags AND AV_PKT_FLAG_KEY) = 0) OR (Packet.pts = AV_NOPTS_VALUE)) then
+    begin
+      av_packet_free(@Packet);
+      Continue;
+    end;
+    if Length(FHeld) = MAX_HELD then
+    begin
+      av_packet_free(@FHeld[0]);
+      for I:=1 to MAX_HELD - 1 do
+        FHeld[I - 1]:=FHeld[I];
+    end else
+      SetLength(FHeld, Length(FHeld) + 1);
+    FHeld[High(FHeld)]:=Packet;
+    if Stream.codecpar.codec_type = AVMEDIA_TYPE_VIDEO then
+      FLiveStart:=PacketTime(Packet, Packet.pts);
+  until FLiveStart <> AV_NOPTS_VALUE;
+  // Sound may precede its picture in the stream.
+  Kept:=0;
+  for I:=0 to Length(FHeld) - 1 do
+  begin
+    Time:=PacketTime(FHeld[I], FHeld[I].pts);
+    if (Time <> AV_NOPTS_VALUE) AND (Time < FLiveStart) then
+      av_packet_free(@FHeld[I])
+    else
+    begin
+      FHeld[Kept]:=FHeld[I];
+      Inc(Kept);
+    end;
+  end;
+  SetLength(FHeld, Kept);
+  SetLength(FReached, FFormatContext.nb_streams);
+  FFormatContext.start_time:=FLiveStart;
+  Microseconds.num:=1;
+  Microseconds.den:=1000000;
+  for I:=0 to Integer(FFormatContext.nb_streams) - 1 do
+  begin
+    Stream:=PPtrIdx(FFormatContext.streams, I);
+    if Stream.start_time <> AV_NOPTS_VALUE then
+      Stream.start_time:=av_rescale_q(FLiveStart, Microseconds, Stream.time_base);
+  end;
+  Result:=0;
+end;
+
+function TFFmpegInput.EndLive(ACode: Integer): Integer;
+begin
+  FEnded:=True;
+  if NOT FAnnounced then
+    FWatch.Closed(ACode);
+  FAnnounced:=True;
+  Result:=AVERROR_EOF;
+end;
+
+function TFFmpegInput.ReadLive(APacket: PAVPacket): Integer;
+var
+  I: Integer;
+  Time: Int64;
+begin
+  if Length(FHeld) > 0 then
+  begin
+    av_packet_move_ref(APacket, FHeld[0]);
+    av_packet_free(@FHeld[0]);
+    for I:=1 to Length(FHeld) - 1 do
+      FHeld[I - 1]:=FHeld[I];
+    SetLength(FHeld, Length(FHeld) - 1);
+    Exit(0);
+  end;
+  // Time that the application spent elsewhere is no silence.
+  if NOT FWaiting then
+    FLastPacket:=FWatch.Clock;
+  FWaiting:=False;
+  while True do
+  begin
+    if FEnded OR (Interrupted AND FEnded) then
+      Exit(EndLive(0));
+    Result:=TFFmpegApi.ReadFrame(FFormatContext, APacket);
+    if FEnded then
+    begin
+      if Result >= 0 then
+        av_packet_unref(APacket);
+      Exit(EndLive(0));
+    end;
+    if Result < 0 then
+    begin
+      FWaiting:=Result = AVERROR_EAGAIN;
+      // Hanging up is how a sender finishes; what arrived so far is complete.
+      if FLive AND NOT FWaiting AND (Result <> AVERROR_EOF) AND (Result <> AVERROR_INVALIDDATA) AND NOT Interrupted then
+        Result:=EndLive(Result);
+      Exit;
+    end;
+    FLastPacket:=FWatch.Clock;
+    I:=APacket.stream_index;
+    if (I >= Length(FReached)) OR FReached[I] then
+      Exit;
+    // Pictures displayed before the first keyframe need earlier ones.
+    Time:=PacketTime(APacket, APacket.dts);
+    FReached[I]:=(Time <> AV_NOPTS_VALUE) AND (Time >= FLiveStart);
+    Time:=PacketTime(APacket, APacket.pts);
+    if (Time = AV_NOPTS_VALUE) OR (Time >= FLiveStart) then
+      Exit;
+    av_packet_unref(APacket);
+  end;
+end;
+
 function TFFmpegInput.ProbeDevice(const ADeviceName, AFormatName: String; var AOptions: PAVDictionary;
   const AInterrupt: TAVIOInterruptCB): Integer;
 var
@@ -439,6 +689,8 @@ begin
   if NOT Assigned(FFormatContext) then
     Exit(AVERROR_EINVAL);
 
+  if Assigned(FWatch) then
+    Exit(ReadLive(Packet));
   Result:=TFFmpegApi.ReadFrame(FFormatContext, Packet);
 end;
 

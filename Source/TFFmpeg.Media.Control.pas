@@ -6,11 +6,7 @@ uses
   TFFmpeg.Media.Types;
 
 type
-  IMediaCancellationToken = interface
-    ['{E86DDA1C-1A94-4F35-BCF1-2B91E2D610B7}']
-    function IsCancellationRequested: Boolean;
-    procedure ThrowIfCancellationRequested(const AOperation: String);
-  end;
+  IMediaCancellationToken = TFFmpeg.Media.Types.IMediaCancellationToken;
 
   IMediaCancellationSource = interface
     ['{7EA14A2E-421A-45CB-81F0-DBBCB7151DA8}']

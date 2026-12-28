@@ -146,6 +146,7 @@ uses
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.FilterGraph,
+  TFFmpeg.Media.Internal.Network,
   TFFmpeg.Media.Internal.Reader;
 
 const
@@ -608,15 +609,14 @@ var
   Options: PAVDictionary;
   Code: Integer;
 begin
+  if AUseURL then
+    RequireRepeatable(AFilename);
   AOperation.RestartTimeout;
   Options:=InputOptions(ASettings);
   try
     Result:=TFFmpegInput.Create;
     try
-      if AUseURL then
-        Code:=Result.ProbeURL(AFilename, Options, AOperation.Interrupt)
-      else
-        Code:=Result.ProbeFile(AFilename, Options, AOperation.Interrupt);
+      Code:=ProbeSource(Result, AFilename, AUseURL, Options, ASettings, AOperation);
       RequireProbed(Result, Code, Options, ASettings, AOperation);
     except
       Result.Free;

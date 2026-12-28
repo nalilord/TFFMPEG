@@ -65,6 +65,9 @@ type
     // disables secondary protocol I/O. Separate readers need separate cursors.
     class function OpenStream(const AStream: IMediaInputStream; const ASettings: TMediaReaderSettings;
       const AToken: IMediaCancellationToken = nil): IMediaReader; static;
+    // http, https, udp, rtp, srt, tcp, rtmp, rtmps or rtsp. All but the first two
+    // are live: time begins at the first keyframe and there is no seeking. See
+    // TMediaInputSettings.Live and its Network property.
     class function OpenURL(const AURL: String; const ASettings: TMediaReaderSettings;
       const AToken: IMediaCancellationToken = nil): IMediaReader; static;
   end;

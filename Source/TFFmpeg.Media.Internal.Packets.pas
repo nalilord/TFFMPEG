@@ -55,6 +55,7 @@ uses
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Network,
   TFFmpeg.Media.Internal.Reader;
 
 type
@@ -494,7 +495,7 @@ begin
   FStatus:=mrsSample;
   ASettings.Validate;
   if AUseURL then
-    ValidateHTTPURL(ASource)
+    ValidateSourceURL(ASource)
   else
   if (ASource = '') OR (Pos(#0, ASource) > 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open packets', 'A literal local filename without NUL is required');
@@ -534,10 +535,7 @@ begin
   FInput:=TFFmpegInput.Create;
   Options:=InputOptions(ASettings);
   try
-    if AUseURL then
-      Code:=FInput.ProbeURL(ASource, Options, FOperation.Interrupt)
-    else
-      Code:=FInput.ProbeFile(ASource, Options, FOperation.Interrupt);
+    Code:=ProbeSource(FInput, ASource, AUseURL, Options, ASettings, FOperation);
     CheckNative(Code, 'Open packets');
     Entry:=av_dict_iterate(Options, nil);
     if Assigned(Entry) then

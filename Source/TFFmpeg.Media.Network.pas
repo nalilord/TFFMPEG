@@ -18,6 +18,7 @@ type
   private
     FEnabled: Boolean;
     FRealtime: Boolean;
+    FLiveSource: Boolean;
     FListen: Boolean;
     FPacketBytes: Integer;
     FLatencyMilliseconds: Integer;
@@ -39,6 +40,9 @@ type
     property Enabled: Boolean read FEnabled write FEnabled;
     // Waits until packets are due. Otherwise they are sent as fast as they come.
     property Realtime: Boolean read FRealtime write FRealtime;
+    // With Realtime: the source delivers at playback speed itself, as cameras and
+    // received streams do. Nothing is held back, but an outage is still skipped.
+    property LiveSource: Boolean read FLiveSource write FLiveSource;
     // Waits for one receiver instead of calling one: srt, tcp, rtmp and http.
     property Listen: Boolean read FListen write FListen;
     // For udp, rtp and srt. Zero means 1316, seven MPEG-TS packets; rtp chooses itself.
@@ -65,7 +69,7 @@ type
     // Raw protocol options with the scope mosProtocol, for everything else.
     property Options: TMediaOptions read GetOptions write SetOptions;
     // Sends to all of these instead of the destination given elsewhere. Of the
-    // settings here only Enabled and Realtime then apply; use Realtime unless
+    // settings here only Enabled, Realtime and LiveSource then apply; use Realtime unless
     // the slowest destination shall set the pace.
     property Destinations: IMediaDestinations read FDestinations write FDestinations;
   end;

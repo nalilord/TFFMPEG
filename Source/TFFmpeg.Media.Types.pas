@@ -156,17 +156,68 @@ type
   end;
   TMediaOptions = Array of TMediaOption;
 
+  IMediaCancellationToken = interface
+    ['{E86DDA1C-1A94-4F35-BCF1-2B91E2D610B7}']
+    function IsCancellationRequested: Boolean;
+    procedure ThrowIfCancellationRequested(const AOperation: String);
+  end;
+
+  // How to receive from a udp, rtp, srt, tcp, rtmp, rtmps, rtsp, http or https
+  // address. Settings that the protocol does not know are refused.
+  TMediaReceiveSettings = record
+  private
+    FListen: Boolean;
+    FLatencyMilliseconds: Integer;
+    FPassphrase: String;
+    FStreamID: String;
+    FLocalAddress: String;
+    FBufferBytes: Integer;
+    FEndAfterMilliseconds: Cardinal;
+    FStopToken: IMediaCancellationToken;
+    FOptions: TMediaOptions;
+    function GetOptions: TMediaOptions;
+    procedure SetOptions(const AValue: TMediaOptions);
+  public
+    procedure Validate;
+    // Waits for the sender to call: srt, tcp, rtmp, rtsp and http.
+    property Listen: Boolean read FListen write FListen;
+    // SRT: time to repeat lost packets. Zero keeps the default of 120 ms.
+    property LatencyMilliseconds: Integer read FLatencyMilliseconds write FLatencyMilliseconds;
+    // SRT: 10 to 79 characters.
+    property Passphrase: String read FPassphrase write FPassphrase;
+    // SRT: names the stream for servers that need it.
+    property StreamID: String read FStreamID write FStreamID;
+    // Network interface to use with udp.
+    property LocalAddress: String read FLocalAddress write FLocalAddress;
+    // UDP: holds what arrives while the application is busy. Zero means 8 MiB.
+    // What does not fit is lost.
+    property BufferBytes: Integer read FBufferBytes write FBufferBytes;
+    // When nothing arrives for this long, the input ends as if the sender had
+    // closed it, which cannot be seen with UDP. Zero waits for the timeout, which
+    // is an error.
+    property EndAfterMilliseconds: Cardinal read FEndAfterMilliseconds write FEndAfterMilliseconds;
+    // Ends the input when cancelled, so that recording or converting completes
+    // normally. The token of the operation itself discards the output instead.
+    property StopToken: IMediaCancellationToken read FStopToken write FStopToken;
+    // Raw protocol options with the scope mosProtocol.
+    property Options: TMediaOptions read GetOptions write SetOptions;
+  end;
+
   TMediaInputSettings = record
   private
     FMaxStreams: Integer;
     FMaxProbeBytes: Int64;
     FTimeoutMilliseconds: Cardinal;
     FFillAudioGaps: Boolean;
+    FNetwork: TMediaReceiveSettings;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
     procedure SetOptions(const AValue: TMediaOptions);
   public
     class function Default: TMediaInputSettings; static;
+    // For live addresses: fills in sound that was lost, waits up to 15 seconds for
+    // the sender and ends when nothing has arrived for 10 seconds.
+    class function Live: TMediaInputSettings; static;
     procedure Validate;
     property MaxStreams: Integer read FMaxStreams write FMaxStreams;
     property MaxProbeBytes: Int64 read FMaxProbeBytes write FMaxProbeBytes;
@@ -175,6 +226,8 @@ type
     // it, reading fails at a gap. Deviations up to 20 ms are then left alone.
     // Only gaps between sound are filled, not a late start or an early end.
     property FillAudioGaps: Boolean read FFillAudioGaps write FFillAudioGaps;
+    // Only for addresses.
+    property Network: TMediaReceiveSettings read FNetwork write FNetwork;
     property Options: TMediaOptions read GetOptions write SetOptions;
   end;
 
@@ -667,10 +720,47 @@ begin
   Result.FMaxProbeBytes:=5000000;
 end;
 
+class function TMediaInputSettings.Live: TMediaInputSettings;
+begin
+  Result:=TMediaInputSettings.Default;
+  Result.FTimeoutMilliseconds:=15000;
+  Result.FFillAudioGaps:=True;
+  Result.FNetwork.FEndAfterMilliseconds:=10000;
+end;
+
+procedure TMediaReceiveSettings.Validate;
+var
+  I: Integer;
+begin
+  if (FLatencyMilliseconds < 0) OR (FLatencyMilliseconds > 60000) OR (FBufferBytes < 0) OR (FBufferBytes > MEDIA_MAX_BUFFER_BYTES) then
+    InvalidValue('Latency must be up to 60 s and the network buffer up to 256 MiB');
+  if (FPassphrase <> '') AND ((Length(FPassphrase) < 10) OR (Length(FPassphrase) > 79)) then
+    InvalidValue('An SRT passphrase needs 10 to 79 characters');
+  if Pos(#0, FPassphrase + FStreamID + FLocalAddress) > 0 then
+    InvalidValue('Network texts must not contain NUL');
+  for I:=0 to Length(FOptions) - 1 do
+    if (FOptions[I].Scope <> mosProtocol) OR (FOptions[I].Key = '') OR (Pos(#0, FOptions[I].Key + FOptions[I].Value) > 0) OR
+      SameText(FOptions[I].Key, 'protocol_whitelist') then
+      InvalidValue('Network options require protocol scope and names without NUL');
+end;
+
+function TMediaReceiveSettings.GetOptions: TMediaOptions;
+begin
+  Result:=Copy(FOptions);
+end;
+
+procedure TMediaReceiveSettings.SetOptions(const AValue: TMediaOptions);
+begin
+  FOptions:=Copy(AValue);
+end;
+
 procedure TMediaInputSettings.Validate;
 var
   I, J: Integer;
 begin
+  FNetwork.Validate;
+  if (FNetwork.EndAfterMilliseconds > 0) AND (FTimeoutMilliseconds > 0) AND (FNetwork.EndAfterMilliseconds >= FTimeoutMilliseconds) then
+    InvalidValue('EndAfterMilliseconds must be shorter than the timeout');
   if (FMaxStreams < 1) OR (FMaxStreams > 256) then
     InvalidValue('MaxStreams must be between 1 and 256; use Default settings');
   if (FMaxProbeBytes < 2048) OR (FMaxProbeBytes > MEDIA_MAX_BUFFER_BYTES) then

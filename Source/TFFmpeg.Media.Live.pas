@@ -7,7 +7,8 @@ uses
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Network,
-  TFFmpeg.Media.Join;
+  TFFmpeg.Media.Join,
+  TFFmpeg.Media.Remux;
 
 type
   // Sends files to a udp, rtp, srt, tcp, rtmp, rtmps, http or https address in real
@@ -34,6 +35,14 @@ type
     class function SendTo(const AParts: Array of TMediaJoinPart; const ADestinations: IMediaDestinations; const ASettings: TMediaJoinSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaJoinResult; static;
+    // Copies all tracks and waits up to 15 seconds for the source.
+    class function RelaySettings: TMediaRemuxSettings; static;
+    // Passes a received stream on without encoding, until it ends or the StopToken
+    // in ASettings.Input.Network stops it. To encode, use TMediaConvert.MediaURL
+    // with Output.Network, where LiveSource should be set.
+    class function Relay(const ASourceURL: String; const ADestinations: IMediaDestinations; const ASettings: TMediaRemuxSettings;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaRemuxResult; static;
   end;
 
 implementation
@@ -137,6 +146,34 @@ begin
   Convert.Output:=Output;
   Settings.Convert:=Convert;
   Result:=TMediaJoin.Parts(AParts, '', Settings, AProgress, AToken, AEvents);
+end;
+
+class function TMediaLive.RelaySettings: TMediaRemuxSettings;
+var
+  Network: TMediaNetworkSettings;
+begin
+  Result:=TMediaRemuxSettings.Default;
+  Result.Input:=TMediaInputSettings.Live;
+  Network:=TMediaNetworkSettings.Live;
+  Network.LiveSource:=True;
+  Result.Network:=Network;
+end;
+
+class function TMediaLive.Relay(const ASourceURL: String; const ADestinations: IMediaDestinations; const ASettings: TMediaRemuxSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaRemuxResult;
+var
+  Settings: TMediaRemuxSettings;
+  Network: TMediaNetworkSettings;
+begin
+  if NOT Assigned(ADestinations) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Relay', 'Destinations are required');
+  Settings:=ASettings;
+  Network:=Settings.Network;
+  if NOT Network.Enabled then
+    Network:=RelaySettings.Network;
+  Network.Destinations:=ADestinations;
+  Settings.Network:=Network;
+  Result:=TMediaRemux.CopyURL(ASourceURL, '', Settings, AProgress, AToken, AEvents);
 end;
 
 end.
