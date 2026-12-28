@@ -54,6 +54,7 @@ type
     FVideoFrames: Int64;
     FIntraFrames: TMediaFrameIndices;
     FNextIntraFrame: Integer;
+    FKeyframeWanted: Boolean;
     FLastVideoPTS: Int64;
     // Pictures inside the encoder, bounded by its lookahead.
     FVideoIntervals: Array of TVideoInterval;
@@ -95,6 +96,10 @@ type
     procedure SubmitNextVideo(const AFrame: IMediaVideoFrame);
     procedure SubmitVideoAt(const AFrame: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
     procedure SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);
+    // In the encoder's time base.
+    procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; ATicks, ADuration: Int64);
+    procedure RequestKeyframe;
+    function ChangeBitRate(ABitRate: Int64): Boolean;
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
     // Call before the first buffer: silence from zero up to it, for containers
     // that cannot begin sound later.
@@ -148,11 +153,15 @@ uses
   libavutil_channel_layout,
   libavutil_error,
   libavutil_imgutils,
+  libavutil_mathematics,
+  libavutil_opt,
   libavutil_rational,
   libavutil_samplefmt,
   libswscale,
   TFFmpeg.Utils,
-  TFFmpeg.Media.Internal.Frames;
+  TFFmpeg.Media.Internal.FloatGuard,
+  TFFmpeg.Media.Internal.Frames,
+  TFFmpeg.Media.Internal.Packets;
 
 const
   MAX_AUDIO_SAMPLES = 1048576;
@@ -270,8 +279,15 @@ begin
 end;
 
 destructor TMediaEncoderCore.Destroy;
+var
+  Guard: TMediaFloatGuard;
 begin
-  FreeAndNil(FEncoder);
+  Guard.Enter;
+  try
+    FreeAndNil(FEncoder);
+  finally
+    Guard.Leave;
+  end;
   av_packet_free(@FPacket);
   FScaler.Free;
   swr_free(@FResampler);
@@ -305,13 +321,21 @@ end;
 procedure TMediaEncoderCore.OpenEncoder(const AOptions: TMediaOptions);
 var
   Options: PAVDictionary;
+  Guard: TMediaFloatGuard;
+  Code: Integer;
 begin
   Options:=nil;
   try
     MakeOptions(AOptions, Options);
     if FGlobalHeader then
       FEncoder.CodecContext.flags:=FEncoder.CodecContext.flags OR AV_CODEC_FLAG_GLOBAL_HEADER;
-    CheckNative(FEncoder.Open(@Options), mecUnsupported, 'Open encoder ' + FEncoderName);
+    Guard.Enter;
+    try
+      Code:=FEncoder.Open(@Options);
+    finally
+      Guard.Leave;
+    end;
+    CheckNative(Code, mecUnsupported, 'Open encoder ' + FEncoderName);
     RequireConsumed(Options, 'Open encoder');
     FCodecName:=UTF8PtrToString(avcodec_get_name(FEncoder.CodecContext.codec_id));
   finally
@@ -611,6 +635,8 @@ begin
     // MPEG-4 stores the clock in 16 bits. This one fits all common rates.
     if Context.codec_id = AV_CODEC_ID_MPEG4 then
       Context.time_base.den:=60000;
+    if FVideo.TimeBase.Known then
+      Context.time_base:=NativeRate(FVideo.TimeBase);
   end;
   Context.framerate.num:=FVideo.FrameRate.Numerator;
   Context.framerate.den:=FVideo.FrameRate.Denominator;
@@ -761,6 +787,7 @@ end;
 
 function TMediaEncoderCore.ReceivePackets(out ADone: Boolean): Integer;
 var
+  Guard: TMediaFloatGuard;
   Code: Integer;
 begin
   Result:=0;
@@ -768,7 +795,12 @@ begin
   while True do
   begin
     FOperation.Check('Receive encoded packet');
-    Code:=FEncoder.ReceivePacket(FPacket);
+    Guard.Enter;
+    try
+      Code:=FEncoder.ReceivePacket(FPacket);
+    finally
+      Guard.Leave;
+    end;
     if Code = AVERROR_EAGAIN then
       Exit;
     if Code = AVERROR_EOF then
@@ -792,13 +824,19 @@ end;
 
 procedure TMediaEncoderCore.SendFrame(AFrame: PAVFrame);
 var
+  Guard: TMediaFloatGuard;
   Code, Count: Integer;
   Done: Boolean;
 begin
   while True do
   begin
     FOperation.Check('Send encoder frame');
-    Code:=FEncoder.SendFrame(AFrame);
+    Guard.Enter;
+    try
+      Code:=FEncoder.SendFrame(AFrame);
+    finally
+      Guard.Leave;
+    end;
     if Code <> AVERROR_EAGAIN then
       Break;
     // Retain this exact frame until send accepts it. Receive must make progress.
@@ -812,13 +850,19 @@ end;
 
 procedure TMediaEncoderCore.Drain;
 var
+  Guard: TMediaFloatGuard;
   Code, Count: Integer;
   Done: Boolean;
 begin
   while True do
   begin
     FOperation.Check('Drain encoder');
-    Code:=FEncoder.SendFrame(nil);
+    Guard.Enter;
+    try
+      Code:=FEncoder.SendFrame(nil);
+    finally
+      Guard.Leave;
+    end;
     if Code <> AVERROR_EAGAIN then
       Break;
     Count:=ReceivePackets(Done);
@@ -834,10 +878,70 @@ begin
     raise EFFmpegMediaError.Create(mecEncode, 'Drain encoder', 'Encoder did not reach EOF after draining');
 end;
 
+procedure TMediaEncoderCore.SubmitVideoTicks(const AFrame: IMediaVideoFrame; ATicks, ADuration: Int64);
+begin
+  if FTiming = mwtGenerate then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Explicit timing requires the preserve or fixed rate policy');
+  if (ATicks < 0) OR (ADuration < 1) OR (ATicks > High(Int64) - ADuration) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Known nonnegative timestamp and positive duration are required');
+  if (FVideoFrames > 0) AND (ATicks <= FLastVideoPTS) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Video timestamps must increase strictly');
+  SubmitVideo(AFrame, ATicks, ADuration);
+end;
+
+procedure TMediaEncoderCore.RequestKeyframe;
+const
+  // The options have two spellings.
+  NAMES: Array[0..1] of PAnsiChar = ('forced-idr', 'forced_idr');
+var
+  I: Integer;
+begin
+  if EndsWith(FEncoderName, '_mf') then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Request keyframe', 'Encoder ' + FEncoderName + ' cannot place keyframes');
+  // Without this, several encoders only make an intra picture that later pictures
+  // may refer across.
+  for I:=0 to 1 do
+    if Assigned(FEncoder.CodecContext.priv_data) then
+      av_opt_set_int(FEncoder.CodecContext.priv_data, NAMES[I], 1, 0);
+  FKeyframeWanted:=True;
+end;
+
+function TMediaEncoderCore.ChangeBitRate(ABitRate: Int64): Boolean;
+var
+  Context: PAVCodecContext;
+begin
+  if (ABitRate < 1000) OR (ABitRate > 1000000000) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Change bit rate', 'A bit rate from 1000 to 1000000000 bits/s is required');
+  Context:=FEncoder.CodecContext;
+  Result:=(FEncoderName = 'libx264') OR EndsWith(FEncoderName, '_nvenc') OR EndsWith(FEncoderName, '_qsv');
+  // x264 ignores a new rate without saying so unless it began with both limits.
+  if (FEncoderName = 'libx264') AND ((Context.rc_max_rate <= 0) OR (Context.rc_buffer_size <= 0)) then
+    Exit(False);
+  // Constant quality has no rate to change.
+  if NOT Result OR (Context.bit_rate <= 0) OR (FVideo.Quality <> mvqBitRate) OR HasOption(FVideo.Options, 'crf') OR
+    HasOption(FVideo.Options, 'qp') OR HasOption(FVideo.Options, 'cq') then
+    Exit(False);
+  Context.rc_max_rate:=av_rescale(Context.rc_max_rate, ABitRate, Context.bit_rate);
+  Context.rc_buffer_size:=Min(av_rescale(Context.rc_buffer_size, ABitRate, Context.bit_rate), High(Integer));
+  Context.bit_rate:=ABitRate;
+end;
+
 procedure TMediaEncoderCore.SubmitNextVideo(const AFrame: IMediaVideoFrame);
+var
+  Picture: IMediaPicture;
+  Base: TAVRational;
+  First, Next: Int64;
 begin
   if NOT Assigned(AFrame) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'A video frame is required');
+  if FVideo.TimeBase.Known AND Supports(AFrame, IMediaPicture, Picture) AND Picture.PresentationTicks.Known AND (Picture.DurationTicks > 0) then
+  begin
+    // Both ends are rounded, so that neighbours stay neighbours.
+    Base:=NativeRate(Picture.TimeBase);
+    First:=av_rescale_q(Picture.PresentationTicks.Value, Base, FEncoder.CodecContext.time_base);
+    Next:=av_rescale_q(Picture.PresentationTicks.Value + Picture.DurationTicks, Base, FEncoder.CodecContext.time_base);
+    SubmitVideoTicks(AFrame, First, Max(Next - First, 1));
+  end else
   if FTiming <> mwtGenerate then
     SubmitVideoAt(AFrame, AFrame.Timestamp, AFrame.Duration)
   else
@@ -882,6 +986,8 @@ end;
 // A picture in the encoder's format: the source's own memory where possible.
 function TMediaEncoderCore.PrepareVideo(ASource: PAVFrame): PAVFrame;
 var
+  Guard: TMediaFloatGuard;
+  Code: Integer;
   FullRange: Boolean;
 begin
   if IsHDR(ASource.color_trc) AND (FColor.Transfer <> ASource.color_trc) then
@@ -903,8 +1009,14 @@ begin
   end;
   if NOT Assigned(FScaler) then
     FScaler:=TFFmpegScaleContext.Create;
-  CheckNative(FScaler.Scale(ASource, TFFmpegScaleContext.CreateTask(ASource, ASource.width, ASource.height, FPixelFormat, True, FColor.Matrix,
-    FColor.ColorRange, SWS_AREA), Result), mecEncode, 'Convert video');
+  Guard.Enter;
+  try
+    Code:=FScaler.Scale(ASource, TFFmpegScaleContext.CreateTask(ASource, ASource.width, ASource.height, FPixelFormat, True, FColor.Matrix,
+      FColor.ColorRange, SWS_AREA), Result);
+  finally
+    Guard.Leave;
+  end;
+  CheckNative(Code, mecEncode, 'Convert video');
 end;
 
 procedure TMediaEncoderCore.SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);
@@ -941,12 +1053,15 @@ begin
       if FNextIntraFrame < Length(FIntraFrames) then
         ForceIntra:=FIntraFrames[FNextIntraFrame] = FVideoFrames;
       Converted.pict_type:=AV_PICTURE_TYPE_NONE;
-      if ForceIntra then
+      if ForceIntra OR FKeyframeWanted then
         Converted.pict_type:=AV_PICTURE_TYPE_I;
+      if FKeyframeWanted then
+        Converted.flags:=Converted.flags OR AV_FRAME_FLAG_KEY;
       SetLength(FVideoIntervals, Length(FVideoIntervals) + 1);
       FVideoIntervals[High(FVideoIntervals)].PTS:=APTS;
       FVideoIntervals[High(FVideoIntervals)].Duration:=ADuration;
       SendFrame(Converted);
+      FKeyframeWanted:=False;
       if ForceIntra then
         Inc(FNextIntraFrame);
       FLastVideoPTS:=APTS;
@@ -1022,6 +1137,7 @@ end;
 
 procedure TMediaEncoderCore.ConvertAudio(AData: PByte; ASampleCount: Integer);
 var
+  Guard: TMediaFloatGuard;
   Frame: PAVFrame;
   Capacity, Count: Integer;
   Input: PPByte;
@@ -1035,7 +1151,12 @@ begin
     Capacity:=Max(Capacity, 1);
     Frame:=AudioFrame(Capacity);
     try
-      Count:=swr_convert(FResampler, Frame.extended_data, Capacity, Input, ASampleCount);
+      Guard.Enter;
+      try
+        Count:=swr_convert(FResampler, Frame.extended_data, Capacity, Input, ASampleCount);
+      finally
+        Guard.Leave;
+      end;
       CheckNative(Count, mecEncode, 'Convert audio');
       if av_audio_fifo_size(FFifo) > MAX_AUDIO_SAMPLES - Count then
         raise EFFmpegMediaError.Create(mecEncode, 'Convert audio', 'Pending audio exceeds FIFO bound');
@@ -1084,6 +1205,7 @@ end;
 
 procedure TMediaEncoderCore.SubmitAudio(const ABuffer: IMediaAudioBuffer);
 var
+  Guard: TMediaFloatGuard;
   Bytes: TBytes;
   Layout: TMediaChannelLayout;
   NativeLayout: TAVChannelLayout;
@@ -1143,7 +1265,13 @@ begin
       try
         CheckNative(swr_alloc_set_opts2(@FResampler, @Context.ch_layout, Context.sample_fmt, Context.sample_rate,
           @NativeLayout, Format, ABuffer.SampleRate, 0, nil), mecUnsupported, 'Allocate encoder resampler');
-        CheckNative(swr_init(FResampler), mecUnsupported, 'Initialize encoder resampler');
+        Guard.Enter;
+        try
+          Count:=swr_init(FResampler);
+        finally
+          Guard.Leave;
+        end;
+        CheckNative(Count, mecUnsupported, 'Initialize encoder resampler');
       finally
         av_channel_layout_uninit(@NativeLayout);
       end;

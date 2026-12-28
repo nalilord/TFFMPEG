@@ -52,16 +52,6 @@ uses
   TFFmpeg.Media.Internal.Packets,
   TFFmpeg.Media.Internal.Samples;
 
-function NativeRate(const ARate: TMediaRate): TAVRational;
-begin
-  Result:=Default(TAVRational);
-  if ARate.Known then
-  begin
-    Result.num:=ARate.Numerator;
-    Result.den:=ARate.Denominator;
-  end;
-end;
-
 function FrameTicks(AFrame: PAVFrame): TMediaOptionalInt64;
 begin
   Result:=TMediaOptionalInt64.Unknown;

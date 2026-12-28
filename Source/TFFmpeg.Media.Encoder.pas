@@ -32,16 +32,32 @@ type
     // False when no packet is ready.
     function Receive(out APacket: IMediaPacket): Boolean;
     procedure Finish;
+    // Receive that also tells whether more input can bring more packets. A packet
+    // that brings new codec headers has a new Format, as do those after it.
+    function ReceiveStep(out APacket: IMediaPacket): TMediaStepStatus;
     property Format: IMediaTrackFormat read GetFormat;
     property EncoderName: String read GetEncoderName;
     property Sink: IMediaPacketSink read GetSink write SetSink;
   end;
 
+  IMediaVideoEncoder = interface(IMediaEncoder)
+    ['{0B6E4D27-95A1-4C38-BF70-E2D8135A9C64}']
+    // The next submitted picture becomes a keyframe at which decoding can begin.
+    procedure RequestKeyframe;
+    // From the next picture on; limits given as maxrate and bufsize change in
+    // proportion. False when the encoder must be opened anew for it: only libx264
+    // with both limits, NVENC and Quick Sync can do this, and only in bitrate mode.
+    function ChangeBitRate(ABitRate: Int64): Boolean;
+    // Preserved or fixed timing; exact times in units of Format.TimeBase, which
+    // preserved timing takes from TMediaVideoEncoding.TimeBase.
+    procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
+  end;
+
   TMediaEncoder = class sealed
   public
-    class function CreateVideo(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): IMediaEncoder; overload; static;
+    class function CreateVideo(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): IMediaVideoEncoder; overload; static;
     class function CreateVideo(const ASettings: TMediaVideoEncoding; ATiming: TMediaWriterTiming = mwtGenerate;
-      AHeaders: TMediaCodecHeaders = mchTrackFormat; const AToken: IMediaCancellationToken = nil): IMediaEncoder; overload; static;
+      AHeaders: TMediaCodecHeaders = mchTrackFormat; const AToken: IMediaCancellationToken = nil): IMediaVideoEncoder; overload; static;
     class function CreateAudio(ACodec: TMediaAudioCodec; ASampleRate: Integer = 48000; AChannels: Integer = 2;
       ABitRate: Int64 = 0): IMediaEncoder; overload; static;
     class function CreateAudio(const ASettings: TMediaAudioEncoding; ATiming: TMediaWriterTiming = mwtGenerate;
@@ -59,6 +75,7 @@ uses
   libavcodec,
   libavcodec_codec_par,
   libavcodec_packet,
+  FFTypes,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Internal.Encoder,
@@ -70,7 +87,7 @@ const
   MAX_QUEUED_BYTES = 256 * 1024 * 1024;
 
 type
-  TMediaEncoderSession = class(TInterfacedObject, IMediaEncoder)
+  TMediaEncoderSession = class(TInterfacedObject, IMediaEncoder, IMediaVideoEncoder)
   private
     FOperation: TMediaOperation;
     FCore: TMediaEncoderCore;
@@ -94,7 +111,11 @@ type
     procedure SubmitVideoAt(const AFrame: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
     function Receive(out APacket: IMediaPacket): Boolean;
+    function ReceiveStep(out APacket: IMediaPacket): TMediaStepStatus;
     procedure Finish;
+    procedure RequestKeyframe;
+    function ChangeBitRate(ABitRate: Int64): Boolean;
+    procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
   end;
 
 constructor TMediaEncoderSession.Create(const AToken: IMediaCancellationToken);
@@ -137,7 +158,13 @@ end;
 procedure TMediaEncoderSession.AcceptPacket(APacket: PAVPacket);
 var
   Packet: IMediaPacket;
+  Headers: Pointer;
+  Size: Size_t;
 begin
+  Size:=0;
+  Headers:=av_packet_get_side_data(APacket, AV_PKT_DATA_NEW_EXTRADATA, @Size);
+  if Assigned(Headers) AND (Size > 0) AND (Size <= 1024 * 1024) then
+    FFormat:=ReplaceHeaders(FFormat, Headers, Size);
   Packet:=WrapPacket(APacket, FFormat, -1);
   if Assigned(FSink) then
   begin
@@ -209,6 +236,36 @@ begin
   end;
 end;
 
+function TMediaEncoderSession.ReceiveStep(out APacket: IMediaPacket): TMediaStepStatus;
+begin
+  if Assigned(FSink) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Receive packet', 'The packets go to the assigned sink');
+  if Receive(APacket) then
+    Exit(mssOutput);
+  if FFinished then
+    Exit(mssEnd);
+  RequireActive('Receive packet');
+  Result:=mssNeedsInput;
+end;
+
+procedure TMediaEncoderSession.RequestKeyframe;
+begin
+  RequireActive('Request keyframe');
+  FCore.RequestKeyframe;
+end;
+
+function TMediaEncoderSession.ChangeBitRate(ABitRate: Int64): Boolean;
+begin
+  RequireActive('Change bit rate');
+  Result:=FCore.ChangeBitRate(ABitRate);
+end;
+
+procedure TMediaEncoderSession.SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
+begin
+  RequireActive('Submit timed video');
+  FCore.SubmitVideoTicks(AFrame, APresentationTicks, ADurationTicks);
+end;
+
 procedure TMediaEncoderSession.Finish;
 begin
   if FFinished then
@@ -236,13 +293,13 @@ begin
   Settings.Validate;
 end;
 
-class function TMediaEncoder.CreateVideo(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): IMediaEncoder;
+class function TMediaEncoder.CreateVideo(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): IMediaVideoEncoder;
 begin
   Result:=CreateVideo(TMediaVideoEncoding.Create(ACodec, AWidth, AHeight, AFrameRate));
 end;
 
 class function TMediaEncoder.CreateVideo(const ASettings: TMediaVideoEncoding; ATiming: TMediaWriterTiming;
-  AHeaders: TMediaCodecHeaders; const AToken: IMediaCancellationToken): IMediaEncoder;
+  AHeaders: TMediaCodecHeaders; const AToken: IMediaCancellationToken): IMediaVideoEncoder;
 var
   Session: TMediaEncoderSession;
 begin

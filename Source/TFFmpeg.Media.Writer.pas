@@ -39,6 +39,7 @@ type
     FWidth: Integer;
     FHeight: Integer;
     FFrameRate: TMediaRate;
+    FTimeBase: TMediaRate;
     FScan: TMediaScan;
     FPixelAspect: TMediaRate;
     FBitRate: Int64;
@@ -71,6 +72,10 @@ type
     property Width: Integer read FWidth write FWidth;
     property Height: Integer read FHeight write FHeight;
     property FrameRate: TMediaRate read FFrameRate write FFrameRate;
+    // Unit of the encoded picture times with preserved timing, such as 1/90000.
+    // Pictures with ticks of their own then keep them exactly. Unknown is one
+    // microsecond, or 1/60000 for MPEG-4 Part 2.
+    property TimeBase: TMediaRate read FTimeBase write FTimeBase;
     // Interlaced video for broadcast: libx264, mpeg2video and prores_ks, in heights
     // that are multiples of 4. FrameRate counts frames of two fields. A conversion
     // builds the fields itself and shows motion at twice FrameRate where the source
@@ -530,6 +535,8 @@ begin
     if (FVideo.Scan < Low(TMediaScan)) OR (FVideo.Scan > High(TMediaScan)) OR
       ((FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst]) AND ((FVideo.Height MOD 4) <> 0)) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Interlaced video requires a height that is a multiple of 4');
+    if FVideo.TimeBase.Known AND ((FTiming <> mwtPreserve) OR (FVideo.TimeBase.Numerator < 1) OR (FVideo.TimeBase.Value > 1)) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'A time base of at most one second belongs to preserved timing');
     if FVideo.PixelFormat IN [mpfRGB24, mpfBGRA32] then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video is encoded in a YUV pixel format');
     NativeColor(FVideo.Color);

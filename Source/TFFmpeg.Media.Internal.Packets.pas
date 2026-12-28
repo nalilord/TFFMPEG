@@ -15,6 +15,8 @@ uses
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Packets;
 
+// Unknown rates become 0/1.
+function NativeRate(const ARate: TMediaRate): TAVRational;
 function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
   const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
 // Copies the native parameters.
@@ -24,6 +26,11 @@ function CopyParameters(const AFormat: IMediaTrackFormat): PAVCodecParameters;
 
 function CreatePacketCopy(const AFormat: IMediaTrackFormat; const ABytes: TBytes; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
   ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+function CreatePacketMemory(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+  ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+function OpenPacketData(const APacket: IMediaPacket): IMediaPacketData;
+// The same track with other codec headers.
+function ReplaceHeaders(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer): IMediaTrackFormat;
 // Shares the reference-counted payload; the caller keeps its own reference.
 function WrapPacket(APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStreamIndex: Integer): IMediaPacket;
 // Caller frees the result with av_packet_free.
@@ -91,7 +98,7 @@ type
     function BorrowParameters: PAVCodecParameters;
   end;
 
-  TMediaPacketData = class(TInterfacedObject, IMediaPacket, IMediaNativePacket)
+  TMediaPacketData = class(TInterfacedObject, IMediaPacket, IMediaPacketData, IMediaNativePacket)
   private
     FPacket: PAVPacket;
     FFormat: IMediaTrackFormat;
@@ -112,6 +119,7 @@ type
     function DecodeTime: TMediaTime;
     function Duration: TMediaTime;
     function CopyBytes: TBytes;
+    function GetData: Pointer;
     function BorrowPacket: PAVPacket;
   end;
 
@@ -141,6 +149,17 @@ type
     procedure Seek(const APosition: TMediaTime);
     procedure Close;
   end;
+
+function NativeRate(const ARate: TMediaRate): TAVRational;
+begin
+  Result.num:=0;
+  Result.den:=1;
+  if ARate.Known then
+  begin
+    Result.num:=ARate.Numerator;
+    Result.den:=ARate.Denominator;
+  end;
+end;
 
 function PublicRational(const AValue: TAVRational): TMediaRate;
 begin
@@ -399,6 +418,13 @@ begin
   Result:=FPacket.size;
 end;
 
+function TMediaPacketData.GetData: Pointer;
+begin
+  Result:=nil;
+  if FPacket.size > 0 then
+    Result:=FPacket.data;
+end;
+
 function TMediaPacketData.TicksToTime(ATicks: Int64): TMediaTime;
 begin
   Result:=TMediaTime.Unknown;
@@ -435,16 +461,51 @@ end;
 
 function CreatePacketCopy(const AFormat: IMediaTrackFormat; const ABytes: TBytes; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
   ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+begin
+  Result:=CreatePacketMemory(AFormat, Pointer(ABytes), Length(ABytes), APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe);
+end;
+
+function OpenPacketData(const APacket: IMediaPacket): IMediaPacketData;
+begin
+  if NOT Assigned(APacket) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open packet', 'A packet is required');
+  if NOT Supports(APacket, IMediaPacketData, Result) then
+    Result:=CreatePacketCopy(APacket.Format, APacket.CopyBytes, APacket.PresentationTicks, APacket.DecodeTicks, APacket.DurationTicks,
+      APacket.Keyframe) AS IMediaPacketData;
+end;
+
+function ReplaceHeaders(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer): IMediaTrackFormat;
+var
+  Parameters: PAVCodecParameters;
+  Bytes: TBytes;
+begin
+  Bytes:=nil;
+  SetLength(Bytes, ASize);
+  if ASize > 0 then
+    Move(AData^, Bytes[0], ASize);
+  Parameters:=CopyParameters(AFormat);
+  try
+    av_freep(@Parameters.extradata);
+    Parameters.extradata_size:=0;
+    SetExtraData(Parameters, Bytes);
+    Result:=WrapTrackFormat(Parameters, NativeRate(AFormat.TimeBase), NativeRate(AFormat.FrameRate));
+  finally
+    avcodec_parameters_free(@Parameters);
+  end;
+end;
+
+function CreatePacketMemory(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+  ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
 var
   Packet: PAVPacket;
 begin
-  if NOT Assigned(AFormat) OR (Length(ABytes) = 0) OR (Length(ABytes) > MEDIA_MAX_PACKET_BYTES) OR (ADurationTicks < 0) then
+  if NOT Assigned(AFormat) OR NOT Assigned(AData) OR (ASize < 1) OR (ASize > MEDIA_MAX_PACKET_BYTES) OR (ADurationTicks < 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Create packet', 'A format, 1 byte to 64 MiB and a nonnegative duration are required');
   Packet:=av_packet_alloc;
   try
-    if NOT Assigned(Packet) OR (av_new_packet(Packet, Length(ABytes)) < 0) then
+    if NOT Assigned(Packet) OR (av_new_packet(Packet, ASize) < 0) then
       raise EFFmpegMediaError.Create(mecEncode, 'Create packet', 'Cannot allocate packet');
-    Move(ABytes[0], Packet.data^, Length(ABytes));
+    Move(AData^, Packet.data^, ASize);
     Packet.pts:=AV_NOPTS_VALUE;
     Packet.dts:=AV_NOPTS_VALUE;
     if APresentationTicks.Known then

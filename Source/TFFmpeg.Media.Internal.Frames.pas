@@ -28,6 +28,8 @@ function TakeVideoFrame(var AFrame: PAVFrame; const ATimestamp, ADuration: TMedi
 function TakePicture(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; ADurationTicks: Int64; const ATimeBase: TMediaRate;
   AStreamIndex: Integer; AFormatChanged: Boolean): IMediaPicture;
 function OpenPicture(const AFrame: IMediaVideoFrame): IMediaPicture;
+function BorrowPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
 function LayOutPlanes(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer; ARowAlignment: Integer): TMediaPicturePlanes;
 // Count, rows and bytes per row, without addresses and strides.
 function DescribePlanes(AFormat: TAVPixelFormat; AWidth, AHeight: Integer): TMediaPicturePlanes;
@@ -51,6 +53,10 @@ function ShiftSample(const ASample: IMediaSample; const ATime: TMediaTime): IMed
 implementation
 
 uses
+{$IFNDEF FPC}
+  System.SyncObjs,
+{$ENDIF}
+  libavutil_buffer,
   libavutil_imgutils,
   libavutil_pixdesc,
   TFFmpeg.Utils,
@@ -248,6 +254,167 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open picture', 'A video frame is required');
   if NOT Supports(AFrame, IMediaPicture, Result) then
     Result:=RetimeVideo(AFrame, AFrame.Timestamp, AFrame.Duration, AFrame.StreamIndex) AS IMediaPicture;
+end;
+
+type
+  // Shared by the planes of a lent picture; the last one gives it back.
+  PLentMemory = ^TLentMemory;
+  TLentMemory = record
+    Holders: Integer;
+    Release: TMediaReleaseProc;
+    UserData: Pointer;
+  end;
+
+procedure DropLentMemory(ALent: PLentMemory);
+begin
+{$IFDEF FPC}
+  if InterlockedDecrement(ALent.Holders) > 0 then
+{$ELSE}
+  if TInterlocked.Decrement(ALent.Holders) > 0 then
+{$ENDIF}
+    Exit;
+  try
+    if Assigned(ALent.Release) then
+      ALent.Release(ALent.UserData);
+  except
+    // Nothing may pass through FFmpeg, which called this.
+  end;
+  Dispose(ALent);
+end;
+
+procedure ReleaseLentPlane(AOpaque: Pointer; AData: PByte); cdecl;
+begin
+  DropLentMemory(AOpaque);
+end;
+
+// The lowest address of a plane, whose rows may run upwards.
+function PlaneStart(const APlane: TMediaPlane; ARows: Integer): NativeUInt;
+begin
+  Result:=NativeUInt(APlane.Data);
+  if APlane.Stride < 0 then
+    Dec(Result, NativeUInt(Abs(NativeInt(APlane.Stride))) * NativeUInt(ARows - 1));
+end;
+
+function PlaneBytes(const APlane: TMediaPlane; const AKnown: TMediaPlane): NativeUInt;
+begin
+  Result:=NativeUInt(Abs(NativeInt(APlane.Stride))) * NativeUInt(AKnown.Rows - 1) + NativeUInt(AKnown.RowBytes);
+end;
+
+// Whether reading a little further stays in a memory page that belongs to a plane.
+function SafeToReadOn(const APlanes, AKnown: TMediaPicturePlanes): Boolean;
+const
+  PAGE = 4096;
+var
+  I, J: Integer;
+  Last, Beyond, Start: NativeUInt;
+  Safe: Boolean;
+begin
+  Result:=True;
+  if APlanes.SpareBytes >= MEDIA_SPARE_BYTES then
+    Exit;
+  for I:=0 to AKnown.Count - 1 do
+  begin
+    Last:=PlaneStart(APlanes.Planes[I], AKnown.Planes[I].Rows) + PlaneBytes(APlanes.Planes[I], AKnown.Planes[I]) - 1;
+    Beyond:=Last + MEDIA_SPARE_BYTES;
+    Safe:=Last DIV PAGE = Beyond DIV PAGE;
+    for J:=0 to AKnown.Count - 1 do
+    begin
+      Start:=PlaneStart(APlanes.Planes[J], AKnown.Planes[J].Rows);
+      Safe:=Safe OR ((Start DIV PAGE <= Beyond DIV PAGE) AND ((Start + PlaneBytes(APlanes.Planes[J], AKnown.Planes[J]) - 1) DIV PAGE >= Beyond DIV PAGE));
+    end;
+    Result:=Result AND Safe;
+  end;
+end;
+
+// Owns its pixels; the description of the source is kept.
+procedure DetachFrame(var AFrame: PAVFrame);
+var
+  Copied: PAVFrame;
+begin
+  Copied:=av_frame_alloc;
+  try
+    if Assigned(Copied) then
+    begin
+      Copied.width:=AFrame.width;
+      Copied.height:=AFrame.height;
+      Copied.format:=AFrame.format;
+    end;
+    if NOT Assigned(Copied) OR (av_frame_get_buffer(Copied, 0) < 0) OR (av_frame_copy(Copied, AFrame) < 0) OR (av_frame_copy_props(Copied, AFrame) < 0) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Borrow video', 'Cannot allocate picture');
+    av_frame_free(@AFrame);
+    AFrame:=Copied;
+    Copied:=nil;
+  finally
+    av_frame_free(@Copied);
+  end;
+end;
+
+function BorrowPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
+var
+  Format: TAVPixelFormat;
+  Known: TMediaPicturePlanes;
+  Lent: PLentMemory;
+  Frame: PAVFrame;
+  I: Integer;
+begin
+  Format:=NativePixelFormat(APlanes.PixelFormat);
+  if (Format = AV_PIX_FMT_NONE) OR (APlanes.Width < 1) OR (APlanes.Height < 1) OR (Int64(APlanes.Width) * APlanes.Height > MEDIA_MAX_PIXELS) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Borrow video', 'Valid dimensions and a named pixel format are required');
+  if NOT Assigned(ARelease) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Borrow video', 'A procedure that takes the memory back is required');
+  Known:=DescribePlanes(Format, APlanes.Width, APlanes.Height);
+  if APlanes.Count <> Known.Count then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Borrow video', 'The number of planes does not fit the pixel format');
+  for I:=0 to Known.Count - 1 do
+    if NOT Assigned(APlanes.Planes[I].Data) OR (Abs(Int64(APlanes.Planes[I].Stride)) < Known.Planes[I].RowBytes) OR
+      (Abs(Int64(APlanes.Planes[I].Stride)) * Known.Planes[I].Rows > MEDIA_MAX_BUFFER_BYTES) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Borrow video', 'Every plane needs an address and a stride of at least one row');
+
+  // The last reference may go on a thread that this program did not start.
+  IsMultiThread:=True;
+  New(Lent);
+  Lent.Holders:=1;
+  Lent.Release:=nil;
+  Lent.UserData:=AUserData;
+  Frame:=av_frame_alloc;
+  try
+    if NOT Assigned(Frame) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Borrow video', 'Cannot allocate picture');
+    Frame.width:=APlanes.Width;
+    Frame.height:=APlanes.Height;
+    Frame.format:=Ord(Format);
+    for I:=0 to Known.Count - 1 do
+    begin
+      Frame.data[I]:=APlanes.Planes[I].Data;
+      Frame.linesize[I]:=APlanes.Planes[I].Stride;
+      Frame.buf[I]:=av_buffer_create(PByte(PlaneStart(APlanes.Planes[I], Known.Planes[I].Rows)), PlaneBytes(APlanes.Planes[I], Known.Planes[I]),
+        ReleaseLentPlane, Lent, AV_BUFFER_FLAG_READONLY);
+      if NOT Assigned(Frame.buf[I]) then
+        raise EFFmpegMediaError.Create(mecDecode, 'Borrow video', 'Cannot allocate picture');
+{$IFDEF FPC}
+      InterlockedIncrement(Lent.Holders);
+{$ELSE}
+      TInterlocked.Increment(Lent.Holders);
+{$ENDIF}
+    end;
+    if APlanes.PixelFormat IN [mpfRGB24, mpfBGRA32] then
+    begin
+      Frame.colorspace:=AVCOL_SPC_RGB;
+      Frame.color_range:=AVCOL_RANGE_JPEG;
+      Frame.color_primaries:=AVCOL_PRI_BT709;
+      Frame.color_trc:=AVCOL_TRC_IEC61966_2_1;
+    end else
+      TagFrame(Frame, NativeColor(AColor));
+    if NOT SafeToReadOn(APlanes, Known) then
+      DetachFrame(Frame);
+    Result:=TMediaNativeVideo.Create(Frame, ATimestamp, ADuration, AStreamIndex, False);
+    // From here on nothing fails any more.
+    Lent.Release:=ARelease;
+  finally
+    av_frame_free(@Frame);
+    DropLentMemory(Lent);
+  end;
 end;
 
 constructor TMediaNativeVideo.Create(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime;

@@ -69,6 +69,15 @@ type
     property Size: Integer read GetSize;
   end;
 
+  // Encoded data that can be read in place. Every packet of this library is one.
+  IMediaPacketData = interface(IMediaPacket)
+    ['{A5D30C8E-7F42-4B19-93E6-4C1B8F2D7A08}']
+    function GetData: Pointer;
+    // Valid as long as the packet is referenced; Size bytes. Only for reading. Nil
+    // for an empty packet.
+    property Data: Pointer read GetData;
+  end;
+
   // Receives packets in decode order, for example from an encoder.
   IMediaPacketSink = interface
     ['{1D6F3E0A-2B0D-4B6C-A4B6-5C1B7E3D9F33}']
@@ -94,7 +103,11 @@ type
   public
     // Copies the bytes. Times are ticks of the format's time base.
     class function Create(const AFormat: IMediaTrackFormat; const ABytes: TBytes; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
-      ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket; static;
+      ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket; overload; static;
+    class function Create(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+      ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket; overload; static;
+    // Copies only packets of the application's own classes.
+    class function Data(const APacket: IMediaPacket): IMediaPacketData; static;
   end;
 
   // Reads encoded packets of every stream in file order, without decoding.
@@ -149,6 +162,17 @@ class function TMediaPackets.Create(const AFormat: IMediaTrackFormat; const AByt
   const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
 begin
   Result:=CreatePacketCopy(AFormat, ABytes, APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe);
+end;
+
+class function TMediaPackets.Create(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer;
+  const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
+begin
+  Result:=CreatePacketMemory(AFormat, AData, ASize, APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe);
+end;
+
+class function TMediaPackets.Data(const APacket: IMediaPacket): IMediaPacketData;
+begin
+  Result:=OpenPacketData(APacket);
 end;
 
 class function TMediaPacketReader.OpenFile(const AFilename: String; const AToken: IMediaCancellationToken): IMediaPacketReader;

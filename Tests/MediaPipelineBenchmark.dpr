@@ -184,6 +184,48 @@ begin
   end;
 end;
 
+procedure KeepMemory(AUserData: Pointer);
+begin
+end;
+
+// Hands the application's own BGRA pictures over and converts them for an encoder.
+procedure CompareLending;
+var
+  Converter: IMediaVideoConverter;
+  Planes: TMediaPicturePlanes;
+  Bytes: TBytes;
+  Source: IMediaVideoFrame;
+  Watch: TStopwatch;
+  Best: Array[0..3] of Double;
+  Round, Way, I: Integer;
+  Time: Double;
+begin
+  SetLength(Bytes, WIDTH * HEIGHT * 4 + MEDIA_SPARE_BYTES);
+  Planes:=TMediaFrames.Layout(mpfBGRA32, WIDTH, HEIGHT, @Bytes[0]);
+  Planes.SpareBytes:=MEDIA_SPARE_BYTES;
+  Converter:=TMediaTransform.CreateVideo(mpfNV12);
+  for Way:=0 to 3 do
+    Best[Way]:=1E9;
+  for Round:=0 to ROUNDS - 1 do
+    for Way:=0 to 3 do
+    begin
+      Watch:=TStopwatch.StartNew;
+      for I:=1 to 100 do
+      begin
+        if Odd(Way) then
+          Source:=TMediaFrames.BorrowVideo(Planes, KeepMemory, nil, TMediaTime.Unknown, TMediaTime.Unknown)
+        else
+          Source:=TMediaFrames.CopyVideo(Copy(Bytes, 0, WIDTH * HEIGHT * 4), WIDTH, HEIGHT, WIDTH * 4, mpfBGRA32, TMediaTime.Unknown);
+        if Way > 1 then
+          Converter.Convert(Source);
+      end;
+      Time:=Watch.Elapsed.TotalMilliseconds / 100;
+      if Time < Best[Way] then
+        Best[Way]:=Time;
+    end;
+  WriteLn(Format('own BGRA picture: copied %.3f ms, lent %.3f ms; with conversion to NV12 %.2f and %.2f ms', [Best[0], Best[1], Best[2], Best[3]]));
+end;
+
 function PrivateMegabytes: Double;
 var
   Counters: TProcessMemoryCountersEx;
@@ -260,6 +302,7 @@ begin
     Directory:=TMediaTestDirectory.Create;
     try
       Filename:=Directory.FileName('source.mp4');
+      CompareLending;
       Run;
     finally
       Packets:=nil;

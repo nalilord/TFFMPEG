@@ -717,6 +717,26 @@ and 64-bit samples, whole or float, are supported, packed or planar.
 [MediaFileCheck](Tests/MediaFileCheck.dpr) runs your own files through these blocks
 and the reader and compares every picture and sample.
 
+Encoders take your own memory without a copy, and can be steered while they run:
+
+```pascal
+Planes:=TMediaFrames.Layout(mpfBGRA32, 1920, 1080, Surface);
+Picture:=TMediaFrames.BorrowVideo(Planes, GiveBack, MySurface, TMediaTime.Unknown, TMediaTime.Unknown);
+Encoder.SubmitVideo(Picture);                          // GiveBack runs once, when nobody reads it any more
+
+Encoder.RequestKeyframe;                               // for the next picture
+if NOT Encoder.ChangeBitRate(3000000) then
+  ReopenEncoder;
+```
+
+`GiveBack` is a plain procedure and may run on another thread. FFmpeg reads up to
+`MEDIA_SPARE_BYTES` past the end of a picture; allocate that much more and say so in
+`Planes.SpareBytes`, or a picture that ends at a memory page is copied. A new bit
+rate works with NVENC, Quick Sync, and libx264 opened with `maxrate` and `bufsize`.
+`SubmitVideoTicks` takes exact times in the encoder's time base, which
+`TMediaVideoEncoding.TimeBase` sets for preserved timing. `ReceiveStep` tells "needs
+input" from "end", and `TMediaPackets.Data` reads encoded data in place.
+
 ### Read streams and select frames
 
 Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.
@@ -851,7 +871,7 @@ see the lower-level example before mixing APIs.
 | --- | --- |
 | **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
 | **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
-| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`) run; the others are only compiled |
+| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`, `MediaEncoderControlSmoke`) run; the others are only compiled |
 | **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
 | **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 

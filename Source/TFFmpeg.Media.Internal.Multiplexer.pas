@@ -360,17 +360,6 @@ begin
   Result:=NewTrack(AFormat, nil, ASettings, NO_PROGRAM);
 end;
 
-function NativeRate(const AValue: TMediaRate): TAVRational;
-begin
-  Result.num:=0;
-  Result.den:=1;
-  if AValue.Known then
-  begin
-    Result.num:=AValue.Numerator;
-    Result.den:=AValue.Denominator;
-  end;
-end;
-
 function TMuxSession.NewTrack(const AFormat: IMediaTrackFormat; const AEncoder: IMediaEncoder; const ASettings: TMediaTrackSettings;
   AProgram: Integer): IMediaTrack;
 const

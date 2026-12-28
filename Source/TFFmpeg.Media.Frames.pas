@@ -10,6 +10,9 @@ uses
 {$ENDIF}
   TFFmpeg.Media.Types;
 
+const
+  MEDIA_SPARE_BYTES = 64;
+
 type
   IMediaSample = interface
     ['{F2BCC3E5-A62A-4B53-9755-A678FC756864}']
@@ -67,6 +70,8 @@ type
     Height: Integer;
     Count: Integer;
     Planes: Array[0..3] of TMediaPlane;
+    // For BorrowVideo: bytes after the end of every plane that may be read as well.
+    SpareBytes: Integer;
     // Bytes of all rows including their padding.
     function Size: Int64;
   end;
@@ -139,8 +144,25 @@ type
     property PresentationTicks: TMediaOptionalInt64 read GetPresentationTicks;
   end;
 
+  // Gives lent memory back. May run on any thread, also one of a codec, and must
+  // neither raise nor wait for the encoder or converter that held the picture.
+  TMediaReleaseProc = procedure(AUserData: Pointer);
+
   TMediaFrames = class sealed
   public
+    // Lends memory of the application without copying it. ARelease is called exactly
+    // once, when nothing uses the picture any more; encoders hold pictures back, so
+    // that is often later than the submission. Until then the pixels must not
+    // change. Nothing is lent and ARelease not called when this raises. Rows may be
+    // stored bottom up with negative strides. ADuration may be unknown; an unnamed
+    // color is taken as CopyVideo does.
+    // FFmpeg reads up to MEDIA_SPARE_BYTES past the end of a plane. Where that would
+    // touch another memory page, the picture is copied after all and given back at
+    // once, unless SpareBytes promises that reading there is safe.
+    class function BorrowVideo(const APlanes: TMediaPicturePlanes; ARelease: TMediaReleaseProc; AUserData: Pointer;
+      const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer = -1): IMediaPicture; overload; static;
+    class function BorrowVideo(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc;
+      AUserData: Pointer; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer = -1): IMediaPicture; overload; static;
     // Copies only buffers of the application's own classes.
     class function Sound(const ABuffer: IMediaAudioBuffer): IMediaSound; static;
     // Copies only frames of the application's own classes.
@@ -184,6 +206,18 @@ end;
 class function TMediaFrames.Picture(const AFrame: IMediaVideoFrame): IMediaPicture;
 begin
   Result:=OpenPicture(AFrame);
+end;
+
+class function TMediaFrames.BorrowVideo(const APlanes: TMediaPicturePlanes; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
+begin
+  Result:=BorrowPicture(APlanes, Default(TMediaColorInfo), ARelease, AUserData, ATimestamp, ADuration, AStreamIndex);
+end;
+
+class function TMediaFrames.BorrowVideo(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc;
+  AUserData: Pointer; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
+begin
+  Result:=BorrowPicture(APlanes, AColor, ARelease, AUserData, ATimestamp, ADuration, AStreamIndex);
 end;
 
 class function TMediaFrames.Sound(const ABuffer: IMediaAudioBuffer): IMediaSound;
