@@ -43,7 +43,7 @@ type
     property Options: TMediaOptions read GetOptions write SetOptions;
   end;
 
-  // Decodes packets step by step. Thread-confined, though codec threads may work
+  // Decodes packets step by step; see its descendants for the output. Thread-confined, though codec threads may work
   // behind it. An error from Submit or Receive concerns the packet at fault:
   // decoding can go on with the next one.
   IMediaDecoder = interface
@@ -54,10 +54,7 @@ type
     // must be submitted again. Packets with a different format, such as new codec
     // headers, continue after the pictures before them.
     function Submit(const APacket: IMediaPacket): Boolean;
-    // Pictures in the decoder's own layout, in presentation order and with the
-    // times of the packets. Unlike a reader's, they are not moved to a start of zero.
-    function Receive(out APicture: IMediaPicture): TMediaStepStatus;
-    // The input ends: Receive delivers what is held back, and then mssEnd.
+    // The input ends: Receive then delivers what is held back, and then mssEnd.
     procedure Finish;
     // Drops everything held back, after a seek or to go on after Finish.
     procedure Reset;
@@ -66,10 +63,28 @@ type
     property DecoderName: String read GetDecoderName;
   end;
 
+  IMediaVideoDecoder = interface(IMediaDecoder)
+    ['{61E3F0B9-28C4-4D7A-B85F-9A1D0C7E4F26}']
+    // Pictures in the decoder's own layout, in presentation order and with the
+    // times of the packets. Unlike a reader's, they are not moved to a start of zero.
+    function Receive(out APicture: IMediaPicture): TMediaStepStatus;
+  end;
+
+  IMediaAudioDecoder = interface(IMediaDecoder)
+    ['{D94B27A6-0E5F-43C1-A7D8-51F6B3C08E72}']
+    // Sound as the codec makes it, often planar and in small buffers. Times are
+    // those of the packets, so coarse containers such as Matroska round them;
+    // IMediaAudioConverter evens that out.
+    function Receive(out ASound: IMediaSound): TMediaStepStatus;
+  end;
+
   TMediaDecoder = class sealed
   public
-    class function CreateVideo(const AFormat: IMediaTrackFormat): IMediaDecoder; overload; static;
-    class function CreateVideo(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaDecoder; overload; static;
+    class function CreateVideo(const AFormat: IMediaTrackFormat): IMediaVideoDecoder; overload; static;
+    class function CreateVideo(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaVideoDecoder; overload; static;
+    class function CreateAudio(const AFormat: IMediaTrackFormat): IMediaAudioDecoder; overload; static;
+    // Settings for pictures must keep their defaults.
+    class function CreateAudio(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaAudioDecoder; overload; static;
   end;
 
 implementation
@@ -109,14 +124,24 @@ begin
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate decoder', 'Options need a name and the scope mosDecoder');
 end;
 
-class function TMediaDecoder.CreateVideo(const AFormat: IMediaTrackFormat): IMediaDecoder;
+class function TMediaDecoder.CreateVideo(const AFormat: IMediaTrackFormat): IMediaVideoDecoder;
 begin
   Result:=CreateVideo(AFormat, TMediaDecoderSettings.Default);
 end;
 
-class function TMediaDecoder.CreateVideo(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaDecoder;
+class function TMediaDecoder.CreateVideo(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaVideoDecoder;
 begin
   Result:=OpenVideoDecoder(AFormat, ASettings);
+end;
+
+class function TMediaDecoder.CreateAudio(const AFormat: IMediaTrackFormat): IMediaAudioDecoder;
+begin
+  Result:=CreateAudio(AFormat, TMediaDecoderSettings.Default);
+end;
+
+class function TMediaDecoder.CreateAudio(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaAudioDecoder;
+begin
+  Result:=OpenAudioDecoder(AFormat, ASettings);
 end;
 
 end.

@@ -45,8 +45,53 @@ type
     procedure ConvertInto(const AFrame: IMediaVideoFrame; const ATarget: TMediaPicturePlanes);
   end;
 
+  TMediaAudioConverterSettings = record
+  private
+    FSampleFormat: TMediaSampleFormat;
+    FPlanar: Boolean;
+    FSampleRate: Integer;
+    FChannels: Integer;
+    FBlockSamples: Integer;
+    FTolerance: TMediaTime;
+  public
+    // Zero keeps the rate and channels of the input.
+    class function Create(ASampleFormat: TMediaSampleFormat; ASampleRate: Integer = 0; AChannels: Integer = 0): TMediaAudioConverterSettings; static;
+    procedure Validate;
+    property SampleFormat: TMediaSampleFormat read FSampleFormat write FSampleFormat;
+    property Planar: Boolean read FPlanar write FPlanar;
+    property SampleRate: Integer read FSampleRate write FSampleRate;
+    // Mixes to the usual layout with so many channels when it differs. More than two
+    // input channels must have known positions for that.
+    property Channels: Integer read FChannels write FChannels;
+    // Equal output buffers of so many samples, such as 1024 for AAC. Zero delivers
+    // what each input gives.
+    property BlockSamples: Integer read FBlockSamples write FBlockSamples;
+    // Input times that deviate less from the sample count are taken for rounding
+    // and ignored. 20 ms unless changed.
+    property Tolerance: TMediaTime read FTolerance write FTolerance;
+  end;
+
+  // Changes rate, channels, sample format and buffer length. Output times count
+  // samples from the first input time, in units of 1/rate, so they are exact and
+  // without gaps. Where the input time jumps, or its format changes, everything
+  // before is delivered first; the buffer after a jump has FollowsGap set. Only the
+  // last buffer before such a place or the end may be shorter than BlockSamples.
+  // Thread-confined.
+  IMediaAudioConverter = interface
+    ['{8F52C6D1-A03E-4B97-8C4D-E61B7F90A235}']
+    // False when output must be received first; the buffer is then not taken.
+    function Submit(const ABuffer: IMediaAudioBuffer): Boolean;
+    function Receive(out ASound: IMediaSound): TMediaStepStatus;
+    // The input ends: Receive delivers what is held back, and then mssEnd.
+    procedure Finish;
+    // Drops everything held back, after a seek or to go on after Finish.
+    procedure Reset;
+  end;
+
   TMediaTransform = class sealed
   public
+    class function CreateAudio(ASampleFormat: TMediaSampleFormat; ASampleRate: Integer = 0; AChannels: Integer = 0): IMediaAudioConverter; overload; static;
+    class function CreateAudio(const ASettings: TMediaAudioConverterSettings): IMediaAudioConverter; overload; static;
     class function CreateVideo(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): IMediaVideoConverter; overload; static;
     class function CreateVideo(const ASettings: TMediaVideoConverterSettings): IMediaVideoConverter; overload; static;
   end;
@@ -55,6 +100,7 @@ implementation
 
 uses
   TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.AudioTransform,
   TFFmpeg.Media.Internal.Transform;
 
 class function TMediaVideoConverterSettings.Create(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer): TMediaVideoConverterSettings;
@@ -72,6 +118,37 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'Width and height must both be given, within the pixel limit, or both be zero');
   if FPixelFormat = mpfUnknown then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'A pixel format is required');
+end;
+
+class function TMediaAudioConverterSettings.Create(ASampleFormat: TMediaSampleFormat; ASampleRate, AChannels: Integer): TMediaAudioConverterSettings;
+begin
+  Result.FSampleFormat:=ASampleFormat;
+  Result.FPlanar:=False;
+  Result.FSampleRate:=ASampleRate;
+  Result.FChannels:=AChannels;
+  Result.FBlockSamples:=0;
+  Result.FTolerance:=TMediaTime.FromMicroseconds(20000);
+end;
+
+procedure TMediaAudioConverterSettings.Validate;
+begin
+  if FSampleFormat = msfUnknown then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'A sample format is required');
+  if ((FSampleRate <> 0) AND ((FSampleRate < 1000) OR (FSampleRate > 768000))) OR (FChannels < 0) OR (FChannels > MEDIA_MAX_CHANNELS) OR
+    (FBlockSamples < 0) OR (FBlockSamples > 1048576) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', '1 to 768 kHz, up to 32 channels and blocks up to 1048576 samples are supported');
+  if NOT FTolerance.Valid OR (FTolerance.Microseconds < 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'The tolerance must be a time from zero');
+end;
+
+class function TMediaTransform.CreateAudio(ASampleFormat: TMediaSampleFormat; ASampleRate, AChannels: Integer): IMediaAudioConverter;
+begin
+  Result:=CreateAudio(TMediaAudioConverterSettings.Create(ASampleFormat, ASampleRate, AChannels));
+end;
+
+class function TMediaTransform.CreateAudio(const ASettings: TMediaAudioConverterSettings): IMediaAudioConverter;
+begin
+  Result:=OpenAudioConverter(ASettings);
 end;
 
 class function TMediaTransform.CreateVideo(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer): IMediaVideoConverter;

@@ -78,6 +78,7 @@ uses
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.FilterGraph,
   TFFmpeg.Media.Internal.Pixels,
+  TFFmpeg.Media.Internal.Samples,
   TFFmpeg.Input,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
@@ -89,6 +90,9 @@ uses
 const
   // Smaller deviations are inaudible, and coarse timestamps cause them all the time.
   GAP_TOLERANCE = 20000;
+  // Sound packed several frames to a block, as in Matroska, is numbered in rounded
+  // steps that deviate by up to 8 ms. A lost frame of any codec is longer.
+  ROUNDING_TOLERANCE = 10000;
   // More is a broken clock, such as a wrapped MPEG-TS one.
   MAX_GAP = Int64(12) * 3600 * 1000000;
 
@@ -216,41 +220,6 @@ begin
     Inc(I);
     Entry:=av_dict_iterate(ADictionary, Entry);
   end;
-end;
-
-function PublicLayout(const ALayout: TAVChannelLayout): TMediaChannelLayout;
-var
-  Buffer: Array[0..2047] of AnsiChar;
-  Names: TMediaStrings;
-  I, Required: Integer;
-  Description: UTF8String;
-begin
-  Result:=Default(TMediaChannelLayout);
-  if ALayout.nb_channels <= 0 then
-    Exit;
-  if (ALayout.order <> AV_CHANNEL_ORDER_UNSPEC) AND (ALayout.nb_channels <= MEDIA_MAX_CHANNELS) then
-  begin
-    SetLength(Names, ALayout.nb_channels);
-    for I:=0 to ALayout.nb_channels - 1 do
-    begin
-      FillChar(Buffer, SizeOf(Buffer), 0);
-      CheckNative(av_channel_name(@Buffer[0], SizeOf(Buffer), av_channel_layout_channel_from_index(@ALayout, I)), 'Describe channel');
-      Names[I]:=UTF8PtrToString(@Buffer[0]);
-    end;
-  end;
-  FillChar(Buffer, SizeOf(Buffer), 0);
-  Required:=av_channel_layout_describe(@ALayout, @Buffer[0], SizeOf(Buffer));
-  CheckNative(Required, 'Describe channel layout');
-  if Required < SizeOf(Buffer) then
-    Description:=UTF8String(PAnsiChar(@Buffer[0]))
-  else
-  begin
-    if Required > 1024 * 1024 then
-      raise EFFmpegMediaError.Create(mecUnsupported, 'Probe layout', 'Channel description exceeds the 1 MiB metadata limit');
-    SetLength(Description, Required + 1);
-    CheckNative(av_channel_layout_describe(@ALayout, PAnsiChar(Description), Length(Description)), 'Describe channel layout');
-  end;
-  Result:=TMediaChannelLayout.Described(ALayout.nb_channels, UTF8PtrToString(PAnsiChar(Description)), Names);
 end;
 
 function PublicKind(AKind: TAVMediaType): TMediaKind;
@@ -1146,6 +1115,8 @@ begin
     begin
       ExpectedTimestamp:=FAudioAnchor.Add(TMediaTime.FromTicks(FAudioInputSamples, TMediaRate.Create(1, FAudioInputRate)));
       Tolerance:=TMediaTime.FromTicks(1, FTimeBases[1]).Microseconds + 2 * (1000000 DIV FAudioInputRate + 1);
+      if NOT FDeviceInput then
+        Tolerance:=Max(Tolerance, ROUNDING_TOLERANCE);
       Difference:=InputTimestamp.Subtract(ExpectedTimestamp).Microseconds;
       if FDeviceInput then
       begin

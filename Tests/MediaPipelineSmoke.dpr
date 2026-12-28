@@ -189,7 +189,7 @@ begin
   Reader.Close;
 end;
 
-procedure Take(const ADecoder: IMediaDecoder; AExpected: TMediaStepStatus; var APictures: TPictures);
+procedure Take(const ADecoder: IMediaVideoDecoder; AExpected: TMediaStepStatus; var APictures: TPictures);
 var
   Picture: IMediaPicture;
   Status: TMediaStepStatus;
@@ -205,7 +205,7 @@ begin
   Check(Status = AExpected, 'Unexpected step status');
 end;
 
-procedure Feed(const ADecoder: IMediaDecoder; const APackets: TPackets; var APictures: TPictures);
+procedure Feed(const ADecoder: IMediaVideoDecoder; const APackets: TPackets; var APictures: TPictures);
 var
   I: Integer;
 begin
@@ -219,7 +219,7 @@ end;
 
 function DecodeAll(const APackets: TPackets; const ASettings: TMediaDecoderSettings): TPictures;
 var
-  Decoder: IMediaDecoder;
+  Decoder: IMediaVideoDecoder;
 begin
   Result:=nil;
   Decoder:=TMediaDecoder.CreateVideo(APackets[0].Format, ASettings);
@@ -261,7 +261,7 @@ end;
 
 procedure CheckSteps(const APackets, AOther: TPackets);
 var
-  Decoder: IMediaDecoder;
+  Decoder: IMediaVideoDecoder;
   Settings: TMediaDecoderSettings;
   Pictures, Again: TPictures;
   I: Integer;

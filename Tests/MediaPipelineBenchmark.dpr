@@ -127,7 +127,7 @@ end;
 
 function RunBlocks(AWay: Integer): Integer;
 var
-  Decoder: IMediaDecoder;
+  Decoder: IMediaVideoDecoder;
   Converter: IMediaVideoConverter;
   Picture: IMediaPicture;
   Target: TMediaPicturePlanes;

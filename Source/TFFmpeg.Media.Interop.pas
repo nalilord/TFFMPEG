@@ -23,6 +23,9 @@ type
     // Takes its own reference to a video frame, which stays the caller's. Pixels
     // that are not reference-counted are copied. ATimeBase is the unit of its times.
     class function ShareFrame(AFrame: PAVFrame; const ATimeBase: TMediaRate; AStreamIndex: Integer = -1): IMediaPicture; static;
+    // The same for sound. The time base of its times is the buffer's.
+    class function ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame; static;
+    class function ShareSound(AFrame: PAVFrame; const ATimeBase: TMediaRate; AStreamIndex: Integer = -1): IMediaSound; static;
     // A new reference; free it with av_packet_free. Times are in units of the
     // packet format's time base.
     class function ReferencePacket(const APacket: IMediaPacket): PAVPacket; static;
@@ -46,7 +49,8 @@ uses
   libavutil_rational,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Internal.Frames,
-  TFFmpeg.Media.Internal.Packets;
+  TFFmpeg.Media.Internal.Packets,
+  TFFmpeg.Media.Internal.Samples;
 
 function NativeRate(const ARate: TMediaRate): TAVRational;
 begin
@@ -56,6 +60,16 @@ begin
     Result.num:=ARate.Numerator;
     Result.den:=ARate.Denominator;
   end;
+end;
+
+function FrameTicks(AFrame: PAVFrame): TMediaOptionalInt64;
+begin
+  Result:=TMediaOptionalInt64.Unknown;
+  if AFrame.pts <> AV_NOPTS_VALUE then
+    Result:=TMediaOptionalInt64.Create(AFrame.pts)
+  else
+  if AFrame.best_effort_timestamp <> AV_NOPTS_VALUE then
+    Result:=TMediaOptionalInt64.Create(AFrame.best_effort_timestamp, True);
 end;
 
 class function TMediaInterop.ReferenceFrame(const AFrame: IMediaVideoFrame): PAVFrame;
@@ -85,21 +99,43 @@ end;
 class function TMediaInterop.ShareFrame(AFrame: PAVFrame; const ATimeBase: TMediaRate; AStreamIndex: Integer): IMediaPicture;
 var
   Frame: PAVFrame;
-  Ticks: TMediaOptionalInt64;
 begin
   if NOT Assigned(AFrame) OR (AFrame.width < 1) OR (AFrame.height < 1) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Share frame', 'A video frame is required');
-  Ticks:=TMediaOptionalInt64.Unknown;
-  if AFrame.pts <> AV_NOPTS_VALUE then
-    Ticks:=TMediaOptionalInt64.Create(AFrame.pts)
-  else
-  if AFrame.best_effort_timestamp <> AV_NOPTS_VALUE then
-    Ticks:=TMediaOptionalInt64.Create(AFrame.best_effort_timestamp, True);
   Frame:=av_frame_clone(AFrame);
   if NOT Assigned(Frame) then
     raise EFFmpegMediaError.Create(mecDecode, 'Share frame', 'Cannot retain picture');
   try
-    Result:=TakePicture(Frame, Ticks, AFrame.duration, ATimeBase, AStreamIndex, False);
+    Result:=TakePicture(Frame, FrameTicks(AFrame), AFrame.duration, ATimeBase, AStreamIndex, False);
+  finally
+    av_frame_free(@Frame);
+  end;
+end;
+
+class function TMediaInterop.ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame;
+var
+  Sound: IMediaSound;
+begin
+  Sound:=TMediaFrames.Sound(ABuffer);
+  Result:=TFFmpeg.Media.Internal.Frames.ReferenceSound(Sound);
+  Result.time_base:=NativeRate(Sound.TimeBase);
+  Result.pts:=AV_NOPTS_VALUE;
+  if Sound.PresentationTicks.Known then
+    Result.pts:=Sound.PresentationTicks.Value;
+  Result.best_effort_timestamp:=Result.pts;
+end;
+
+class function TMediaInterop.ShareSound(AFrame: PAVFrame; const ATimeBase: TMediaRate; AStreamIndex: Integer): IMediaSound;
+var
+  Frame: PAVFrame;
+begin
+  if NOT Assigned(AFrame) OR (AFrame.nb_samples < 1) OR (AFrame.sample_rate < 1) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Share sound', 'An audio frame is required');
+  Frame:=av_frame_clone(AFrame);
+  if NOT Assigned(Frame) then
+    raise EFFmpegMediaError.Create(mecDecode, 'Share sound', 'Cannot retain samples');
+  try
+    Result:=TakeSound(Frame, PublicLayout(AFrame.ch_layout), FrameTicks(AFrame), ATimeBase, AStreamIndex, False, False);
   finally
     av_frame_free(@Frame);
   end;

@@ -353,7 +353,8 @@ FFmpeg's `subtitles` filter.
 ### Read sound with gaps
 
 Recordings with lost packets, and some copied joins, have holes in their sound. By
-default reading fails there, so that nothing is lost unnoticed. `FillAudioGaps`
+default reading fails there, so that nothing is lost unnoticed; only up to 10 ms
+pass for rounded times, as Matroska files often have them. `FillAudioGaps`
 replaces them with silence and keeps sound and picture together:
 
 ```pascal
@@ -690,8 +691,31 @@ addresses and strides, valid for as long as you hold the picture, and
 its threads and pictures to skip.
 
 To mix this with your own FFmpeg calls, `TFFmpeg.Media.Interop` turns pictures,
-packets and track formats into `PAVFrame`, `PAVPacket` and `PAVCodecParameters`
-and back without copying the data. Only pictures can be decoded this way so far.
+sound, packets and track formats into `PAVFrame`, `PAVPacket` and
+`PAVCodecParameters` and back without copying the data.
+
+Sound works the same way, with `TMediaDecoder.CreateAudio` and a converter that you
+feed and empty step by step:
+
+```pascal
+Settings:=TMediaAudioConverterSettings.Create(msfFloat32, 48000, 2);
+Settings.BlockSamples:=1024;                           // equal blocks, only the last is shorter
+Converter:=TMediaTransform.CreateAudio(Settings);
+
+while Decoder.Receive(Sound) = mssOutput do            // often planar: Sound.Planes
+begin
+  Converter.Submit(Sound);
+  while Converter.Receive(Block) = mssOutput do
+    Play(Block.Planes.Planes[0], Block.Planes.PlaneBytes, Block.PresentationTicks);
+end;
+```
+
+`Finish` brings out the rest at the end, `Reset` drops it after a seek. Block times
+count samples, so they are exact even where the container rounds its own; where the
+sound really jumps, the next block says so with `FollowsGap`. 8-bit, 16-bit, 32-bit
+and 64-bit samples, whole or float, are supported, packed or planar.
+[MediaFileCheck](Tests/MediaFileCheck.dpr) runs your own files through these blocks
+and the reader and compares every picture and sample.
 
 ### Read streams and select frames
 
@@ -827,7 +851,7 @@ see the lower-level example before mixing APIs.
 | --- | --- |
 | **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
 | **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
-| **FPC 3.2.2 / Win64** | The pipeline test (`MediaPipelineSmoke`) runs; the others are only compiled |
+| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`) run; the others are only compiled |
 | **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
 | **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 

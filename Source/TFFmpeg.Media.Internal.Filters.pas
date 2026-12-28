@@ -406,10 +406,8 @@ begin
 end;
 
 procedure TAudioPipe.Open(const ABuffer: IMediaAudioBuffer);
-const
-  FORMATS: Array[TMediaSampleFormat] of String = ('', 's16', 'flt');
 var
-  Text: String;
+  Text, SampleFormat: String;
   Remaining, Step: Double;
   Format: PAVFrame;
   I: Integer;
@@ -419,6 +417,9 @@ begin
   FLayout:=ABuffer.ChannelLayout;
   if (FRate < 1) OR NOT (FFormat IN [msfS16, msfFloat32]) OR (FLayout.Channels < 1) OR (FLayout.Channels > 2) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Open filters', 'Filters need mono or stereo S16 or float sound');
+  SampleFormat:='s16';
+  if FFormat = msfFloat32 then
+    SampleFormat:='flt';
   Text:='[in]';
   Remaining:=FSpeed;
   while Abs(Remaining - 1) > 0.000001 do
@@ -434,7 +435,7 @@ begin
   end;
   for I:=0 to Length(FFilters) - 1 do
     Text:=Text + FFilters[I].Expression + FadeOutTimes(FFilters[I].OpenFadeOut, FTotal) + '[tffm_a' + IntToStr(I) + '];[tffm_a' + IntToStr(I) + ']';
-  Text:=Text + 'aformat=sample_fmts=' + FORMATS[FFormat] + ':sample_rates=' + IntToStr(FRate) + ':channel_layouts=';
+  Text:=Text + 'aformat=sample_fmts=' + SampleFormat + ':sample_rates=' + IntToStr(FRate) + ':channel_layouts=';
   if FLayout.Channels = 1 then
     Text:=Text + 'mono[out]'
   else

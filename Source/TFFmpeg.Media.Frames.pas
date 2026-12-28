@@ -103,8 +103,46 @@ type
     property DurationTicks: Int64 read GetDurationTicks;
   end;
 
+  // Where the samples of a buffer are. Packed samples are in one plane with the
+  // channels taking turns, planar samples in one plane per channel.
+  TMediaSoundPlanes = record
+    SampleFormat: TMediaSampleFormat;
+    Planar: Boolean;
+    Channels: Integer;
+    // Per channel.
+    SampleCount: Integer;
+    Count: Integer;
+    // Bytes of samples in each plane.
+    PlaneBytes: Integer;
+    Planes: Array[0..MEDIA_MAX_CHANNELS - 1] of Pointer;
+  end;
+
+  // Sound that can be read in place. Every buffer of this library is one.
+  // CopyBytes packs planar samples.
+  IMediaSound = interface(IMediaAudioBuffer)
+    ['{C7A0E3D4-51B8-4F29-96DE-08B3F47A2C15}']
+    function GetPlanes: TMediaSoundPlanes;
+    function GetPlanar: Boolean;
+    function GetFollowsGap: Boolean;
+    function GetDamaged: Boolean;
+    function GetTimeBase: TMediaRate;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    // Valid as long as the buffer is referenced. Only for reading.
+    property Planes: TMediaSoundPlanes read GetPlanes;
+    property Planar: Boolean read GetPlanar;
+    // A converter found that the time jumps before this buffer.
+    property FollowsGap: Boolean read GetFollowsGap;
+    property Damaged: Boolean read GetDamaged;
+    // Exact time in units of TimeBase; the length is SampleCount. Buffers without
+    // ticks of their own count microseconds.
+    property TimeBase: TMediaRate read GetTimeBase;
+    property PresentationTicks: TMediaOptionalInt64 read GetPresentationTicks;
+  end;
+
   TMediaFrames = class sealed
   public
+    // Copies only buffers of the application's own classes.
+    class function Sound(const ABuffer: IMediaAudioBuffer): IMediaSound; static;
     // Copies only frames of the application's own classes.
     class function Picture(const AFrame: IMediaVideoFrame): IMediaPicture; static;
     // The planes of a picture in one block of memory, one after another. AData may
@@ -121,7 +159,7 @@ type
     class function CopyVideo(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
       const AColor: TMediaColorInfo; const ATimestamp: TMediaTime; AStreamIndex: Integer = -1;
       AFormatChanged: Boolean = False): IMediaVideoFrame; overload; static;
-    // Interleaved native-endian PCM, SampleCount is per channel, not byte count.
+    // Packed native-endian PCM of any sample format, SampleCount is per channel, not byte count.
     class function CopyAudio(const ABytes: TBytes; ASampleCount, ASampleRate: Integer; ASampleFormat: TMediaSampleFormat;
       const AChannelLayout: TMediaChannelLayout; const ATimestamp: TMediaTime; AStreamIndex: Integer = -1;
       AFormatChanged: Boolean = False): IMediaAudioBuffer; static;
@@ -146,6 +184,11 @@ end;
 class function TMediaFrames.Picture(const AFrame: IMediaVideoFrame): IMediaPicture;
 begin
   Result:=OpenPicture(AFrame);
+end;
+
+class function TMediaFrames.Sound(const ABuffer: IMediaAudioBuffer): IMediaSound;
+begin
+  Result:=OpenSound(ABuffer);
 end;
 
 class function TMediaFrames.Layout(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer;

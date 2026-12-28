@@ -6,7 +6,8 @@ uses
   TFFmpeg.Media.Decoder,
   TFFmpeg.Media.Packets;
 
-function OpenVideoDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaDecoder;
+function OpenVideoDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaVideoDecoder;
+function OpenAudioDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaAudioDecoder;
 
 implementation
 
@@ -22,6 +23,7 @@ uses
   libavcodec_codec_defs,
   libavcodec_packet,
   libavutil,
+  libavutil_channel_layout,
   libavutil_dict,
   libavutil_error,
   libavutil_frame,
@@ -33,11 +35,13 @@ uses
   TFFmpeg.Media.Internal.FloatGuard,
   TFFmpeg.Media.Internal.Frames,
   TFFmpeg.Media.Internal.Packets,
-  TFFmpeg.Media.Internal.Pixels;
+  TFFmpeg.Media.Internal.Pixels,
+  TFFmpeg.Media.Internal.Samples;
 
 type
-  TVideoDecoderSession = class(TInterfacedObject, IMediaDecoder)
+  TDecoderSession = class(TInterfacedObject, IMediaDecoder)
   private
+    FKind: TMediaKind;
     FSettings: TMediaDecoderSettings;
     FContext: PAVCodecContext;
     // What the decoder was opened with, and the equal format seen last.
@@ -47,27 +51,53 @@ type
     FNext: IMediaTrackFormat;
     FFinished: Boolean;
     FStreamIndex: Integer;
-    FWidth: Integer;
-    FHeight: Integer;
-    FPixelFormat: Integer;
-    FColor: TMediaNativeColor;
     procedure Open(const AFormat: IMediaTrackFormat);
     procedure SendEnd;
-    function Deliver(var AFrame: PAVFrame): IMediaPicture;
+    // Returns a frame, which the caller frees, only with mssOutput.
+    function ReceiveFrame(out AFrame: PAVFrame): TMediaStepStatus;
+    function FrameTicks(AFrame: PAVFrame): TMediaOptionalInt64;
   public
-    constructor Create(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings);
+    constructor Create(AKind: TMediaKind; const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings);
     destructor Destroy; override;
     function GetFormat: IMediaTrackFormat;
     function GetDecoderName: String;
     function Submit(const APacket: IMediaPacket): Boolean;
-    function Receive(out APicture: IMediaPicture): TMediaStepStatus;
     procedure Finish;
     procedure Reset;
   end;
 
-function OpenVideoDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaDecoder;
+  TVideoDecoderSession = class(TDecoderSession, IMediaVideoDecoder)
+  private
+    FWidth: Integer;
+    FHeight: Integer;
+    FPixelFormat: Integer;
+    FColor: TMediaNativeColor;
+    function Deliver(var AFrame: PAVFrame): IMediaPicture;
+  public
+    function Receive(out APicture: IMediaPicture): TMediaStepStatus;
+  end;
+
+  TAudioDecoderSession = class(TDecoderSession, IMediaAudioDecoder)
+  private
+    FSampleRate: Integer;
+    FSampleFormat: Integer;
+    FNativeLayout: TAVChannelLayout;
+    FLayout: TMediaChannelLayout;
+  public
+    destructor Destroy; override;
+    function Receive(out ASound: IMediaSound): TMediaStepStatus;
+  end;
+
+function OpenVideoDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaVideoDecoder;
 begin
-  Result:=TVideoDecoderSession.Create(AFormat, ASettings);
+  Result:=TVideoDecoderSession.Create(mkVideo, AFormat, ASettings);
+end;
+
+function OpenAudioDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaAudioDecoder;
+begin
+  if (ASettings.SkipFrames <> mskNothing) OR (ASettings.SkipLoopFilter <> mskNothing) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open decoder', 'Only pictures can be skipped');
+  Result:=TAudioDecoderSession.Create(mkAudio, AFormat, ASettings);
 end;
 
 procedure Fail(ACode: Integer; const AOperation: String);
@@ -91,7 +121,7 @@ var
   Left, Right: TBytes;
 begin
   Result:=(ALeft.CodecName = ARight.CodecName) AND (ALeft.Width = ARight.Width) AND (ALeft.Height = ARight.Height) AND
-    (ALeft.TimeBase.Compare(ARight.TimeBase) = 0);
+    (ALeft.SampleRate = ARight.SampleRate) AND (ALeft.Channels = ARight.Channels) AND (ALeft.TimeBase.Compare(ARight.TimeBase) = 0);
   if NOT Result then
     Exit;
   Left:=ALeft.CopyExtraData;
@@ -99,24 +129,25 @@ begin
   Result:=(Length(Left) = Length(Right)) AND ((Length(Left) = 0) OR CompareMem(@Left[0], @Right[0], Length(Left)));
 end;
 
-constructor TVideoDecoderSession.Create(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings);
+constructor TDecoderSession.Create(AKind: TMediaKind; const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings);
 begin
   inherited Create;
   ASettings.Validate;
+  FKind:=AKind;
   FSettings:=ASettings;
   FStreamIndex:=-1;
-  if NOT Assigned(AFormat) OR (AFormat.Kind <> mkVideo) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open decoder', 'The format of a video track is required');
+  if NOT Assigned(AFormat) OR (AFormat.Kind <> FKind) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open decoder', 'The format of a track of the decoder''s kind is required');
   Open(AFormat);
 end;
 
-destructor TVideoDecoderSession.Destroy;
+destructor TDecoderSession.Destroy;
 begin
   avcodec_free_context(@FContext);
   inherited Destroy;
 end;
 
-procedure TVideoDecoderSession.Open(const AFormat: IMediaTrackFormat);
+procedure TDecoderSession.Open(const AFormat: IMediaTrackFormat);
 var
   Codec: PAVCodec;
   Context: PAVCodecContext;
@@ -147,6 +178,7 @@ begin
     Context.pkt_timebase.num:=AFormat.TimeBase.Numerator;
     Context.pkt_timebase.den:=AFormat.TimeBase.Denominator;
     Context.max_pixels:=FSettings.MaxPixels;
+    Context.max_samples:=MEDIA_MAX_BUFFER_BYTES DIV (MEDIA_MAX_CHANNELS * 8);
     Context.thread_count:=FSettings.Threads;
     Context.skip_frame:=NativeSkip(FSettings.SkipFrames);
     Context.skip_loop_filter:=NativeSkip(FSettings.SkipLoopFilter);
@@ -181,17 +213,17 @@ begin
   end;
 end;
 
-function TVideoDecoderSession.GetFormat: IMediaTrackFormat;
+function TDecoderSession.GetFormat: IMediaTrackFormat;
 begin
   Result:=FSeen;
 end;
 
-function TVideoDecoderSession.GetDecoderName: String;
+function TDecoderSession.GetDecoderName: String;
 begin
   Result:=UTF8PtrToString(FContext.codec.name);
 end;
 
-procedure TVideoDecoderSession.SendEnd;
+procedure TDecoderSession.SendEnd;
 var
   Guard: TMediaFloatGuard;
   Code: Integer;
@@ -206,14 +238,14 @@ begin
     Fail(Code, 'Finish decoder');
 end;
 
-function TVideoDecoderSession.Submit(const APacket: IMediaPacket): Boolean;
+function TDecoderSession.Submit(const APacket: IMediaPacket): Boolean;
 var
   Packet: PAVPacket;
   Guard: TMediaFloatGuard;
   Code: Integer;
 begin
-  if NOT Assigned(APacket) OR NOT Assigned(APacket.Format) OR (APacket.Format.Kind <> mkVideo) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit packet', 'A packet of a video track is required');
+  if NOT Assigned(APacket) OR NOT Assigned(APacket.Format) OR (APacket.Format.Kind <> FKind) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit packet', 'A packet of the decoder''s kind is required');
   if FFinished then
     raise EFFmpegMediaError.Create(mecInvalidState, 'Submit packet', 'The decoder is finished; Reset starts again');
   if Assigned(FNext) then
@@ -254,7 +286,6 @@ end;
 function TVideoDecoderSession.Deliver(var AFrame: PAVFrame): IMediaPicture;
 var
   Changed, FullRange: Boolean;
-  Ticks: TMediaOptionalInt64;
 begin
   // Old formats that mean full range become today's formats with a tag.
   AFrame.format:=Ord(ModernFormat(TAVPixelFormat(AFrame.format), FullRange));
@@ -270,42 +301,90 @@ begin
   FColor.ColorRange:=AFrame.color_range;
   FColor.Primaries:=AFrame.color_primaries;
   FColor.Transfer:=AFrame.color_trc;
-  Ticks:=TMediaOptionalInt64.Unknown;
-  if AFrame.best_effort_timestamp <> AV_NOPTS_VALUE then
-    Ticks:=TMediaOptionalInt64.Create(AFrame.best_effort_timestamp, AFrame.pts = AV_NOPTS_VALUE);
-  Result:=TakePicture(AFrame, Ticks, AFrame.duration, FFormat.TimeBase, FStreamIndex, Changed);
+  Result:=TakePicture(AFrame, FrameTicks(AFrame), AFrame.duration, FFormat.TimeBase, FStreamIndex, Changed);
 end;
 
 function TVideoDecoderSession.Receive(out APicture: IMediaPicture): TMediaStepStatus;
 var
   Frame: PAVFrame;
+begin
+  APicture:=nil;
+  Result:=ReceiveFrame(Frame);
+  if Result = mssOutput then
+    try
+      APicture:=Deliver(Frame);
+    finally
+      av_frame_free(@Frame);
+    end;
+end;
+
+destructor TAudioDecoderSession.Destroy;
+begin
+  av_channel_layout_uninit(@FNativeLayout);
+  inherited Destroy;
+end;
+
+function TAudioDecoderSession.Receive(out ASound: IMediaSound): TMediaStepStatus;
+var
+  Frame: PAVFrame;
+  Changed, Known: Boolean;
+begin
+  ASound:=nil;
+  repeat
+    Result:=ReceiveFrame(Frame);
+    if Result <> mssOutput then
+      Exit;
+    try
+      // Nothing is left of a buffer that the container wants trimmed.
+      if Frame.nb_samples < 1 then
+        Continue;
+      Known:=FSampleRate <> 0;
+      Changed:=(FSampleRate <> Frame.sample_rate) OR (FSampleFormat <> Frame.format) OR
+        (av_channel_layout_compare(@FNativeLayout, @Frame.ch_layout) <> 0);
+      if Changed then
+      begin
+        FLayout:=PublicLayout(Frame.ch_layout);
+        if av_channel_layout_copy(@FNativeLayout, @Frame.ch_layout) < 0 then
+          Fail(AVERROR_ENOMEM, 'Receive sound');
+        FSampleRate:=Frame.sample_rate;
+        FSampleFormat:=Frame.format;
+      end;
+      ASound:=TakeSound(Frame, FLayout, FrameTicks(Frame), FFormat.TimeBase, FStreamIndex, Known AND Changed, False);
+    finally
+      av_frame_free(@Frame);
+    end;
+  until Assigned(ASound);
+end;
+
+function TDecoderSession.FrameTicks(AFrame: PAVFrame): TMediaOptionalInt64;
+begin
+  Result:=TMediaOptionalInt64.Unknown;
+  if AFrame.best_effort_timestamp <> AV_NOPTS_VALUE then
+    Result:=TMediaOptionalInt64.Create(AFrame.best_effort_timestamp, AFrame.pts = AV_NOPTS_VALUE);
+end;
+
+function TDecoderSession.ReceiveFrame(out AFrame: PAVFrame): TMediaStepStatus;
+var
   Guard: TMediaFloatGuard;
   Next: IMediaTrackFormat;
   Code: Integer;
 begin
-  APicture:=nil;
-  Frame:=av_frame_alloc;
-  if NOT Assigned(Frame) then
-    Fail(AVERROR_ENOMEM, 'Receive picture');
+  AFrame:=av_frame_alloc;
+  if NOT Assigned(AFrame) then
+    Fail(AVERROR_ENOMEM, 'Receive');
+  Guard.Enter;
   try
-    Guard.Enter;
-    try
-      Code:=avcodec_receive_frame(FContext, Frame);
-    finally
-      Guard.Leave;
-    end;
-    if Code >= 0 then
-    begin
-      APicture:=Deliver(Frame);
-      Exit(mssOutput);
-    end;
+    Code:=avcodec_receive_frame(FContext, AFrame);
   finally
-    av_frame_free(@Frame);
+    Guard.Leave;
   end;
+  if Code >= 0 then
+    Exit(mssOutput);
+  av_frame_free(@AFrame);
   if Code = AVERROR_EAGAIN then
     Exit(mssNeedsInput);
   if Code <> AVERROR_EOF then
-    Fail(Code, 'Receive picture');
+    Fail(Code, 'Receive');
   if Assigned(FNext) then
   begin
     Next:=FNext;
@@ -317,7 +396,7 @@ begin
   Result:=mssEnd;
 end;
 
-procedure TVideoDecoderSession.Finish;
+procedure TDecoderSession.Finish;
 begin
   if FFinished then
     Exit;
@@ -326,7 +405,7 @@ begin
   FFinished:=True;
 end;
 
-procedure TVideoDecoderSession.Reset;
+procedure TDecoderSession.Reset;
 begin
   avcodec_flush_buffers(FContext);
   FNext:=nil;

@@ -8,8 +8,10 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
+  libavutil_channel_layout,
   libavutil_frame,
   libavutil_pixfmt,
+  libavutil_samplefmt,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Frames;
@@ -34,6 +36,13 @@ function CreateColorCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer
 // Caller owns the returned native header/reference. If backing bytes are returned,
 // retain them until after freeing the frame; its data borrows those copied bytes.
 function ReferenceVideo(const AFrame: IMediaVideoFrame; out ABackingBytes: TBytes): PAVFrame;
+// Takes ownership of an audio frame on success; its length is its sample count.
+function TakeSound(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATicks: TMediaOptionalInt64; const ATimeBase: TMediaRate;
+  AStreamIndex: Integer; AFormatChanged, AFollowsGap: Boolean): IMediaSound;
+function OpenSound(const ABuffer: IMediaAudioBuffer): IMediaSound;
+// A new reference to the samples, which the caller frees.
+function ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame;
+function NewSoundFrame(AFormat: TAVSampleFormat; const ALayout: TAVChannelLayout; ASampleRate, ASampleCount: Integer): PAVFrame;
 // The same picture with other times.
 function RetimeVideo(const AFrame: IMediaVideoFrame; const ATime, ADuration: TMediaTime; AStreamIndex: Integer): IMediaVideoFrame;
 // The same sample at another time.
@@ -45,11 +54,17 @@ uses
   libavutil_imgutils,
   libavutil_pixdesc,
   TFFmpeg.Utils,
+  TFFmpeg.Media.Internal.Samples,
   TFFmpeg.Media.Errors;
 
 type
   IMediaNativeVideo = interface
     ['{036DE766-2E62-44D7-A669-C4DA47FE3DBA}']
+    function BorrowNativeFrame: PAVFrame;
+  end;
+
+  IMediaNativeSound = interface
+    ['{4E0D8B17-C63A-4A95-B1F2-7D6A90E5C348}']
     function BorrowNativeFrame: PAVFrame;
   end;
 
@@ -137,19 +152,40 @@ type
     function GetDurationTicks: Int64;
   end;
 
-  TMediaOwnedAudio = class(TMediaOwnedSample, IMediaAudioBuffer)
+  TMediaNativeSound = class(TInterfacedObject, IMediaSample, IMediaAudioBuffer, IMediaSound, IMediaNativeSound)
   private
-    FSampleCount: Integer;
-    FSampleRate: Integer;
+    FFrame: PAVFrame;
     FSampleFormat: TMediaSampleFormat;
-    FChannelLayout: TMediaChannelLayout;
+    FPlanar: Boolean;
+    FLayout: TMediaChannelLayout;
+    FStreamIndex: Integer;
+    FTimestamp: TMediaTime;
+    FTicks: TMediaOptionalInt64;
+    FTimeBase: TMediaRate;
+    FFormatChanged: Boolean;
+    FFollowsGap: Boolean;
   public
-    constructor Create(const ABytes: TBytes; ASampleCount, ASampleRate: Integer; ASampleFormat: TMediaSampleFormat;
-      const AChannelLayout: TMediaChannelLayout; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean);
+    // Takes ownership of the frame.
+    constructor Create(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATimestamp: TMediaTime; AStreamIndex: Integer;
+      AFormatChanged: Boolean);
+    destructor Destroy; override;
+    function GetKind: TMediaKind;
+    function GetStreamIndex: Integer;
+    function GetTimestamp: TMediaTime;
+    function GetDuration: TMediaTime;
+    function GetFormatChanged: Boolean;
+    function CopyBytes: TBytes;
     function GetSampleCount: Integer;
     function GetSampleRate: Integer;
     function GetSampleFormat: TMediaSampleFormat;
     function GetChannelLayout: TMediaChannelLayout;
+    function GetPlanes: TMediaSoundPlanes;
+    function GetPlanar: Boolean;
+    function GetFollowsGap: Boolean;
+    function GetDamaged: Boolean;
+    function GetTimeBase: TMediaRate;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    function BorrowNativeFrame: PAVFrame;
   end;
 
 // Pictures without a time base of their own count microseconds.
@@ -537,50 +573,215 @@ begin
   Result:=0;
 end;
 
-constructor TMediaOwnedAudio.Create(const ABytes: TBytes; ASampleCount, ASampleRate: Integer; ASampleFormat: TMediaSampleFormat;
-  const AChannelLayout: TMediaChannelLayout; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean);
-var
-  BytesPerSample: Integer;
-  Required: Int64;
+constructor TMediaNativeSound.Create(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATimestamp: TMediaTime;
+  AStreamIndex: Integer; AFormatChanged: Boolean);
 begin
-  AChannelLayout.Validate;
-  if (ASampleCount <= 0) OR (ASampleRate < 8000) OR (ASampleRate > 384000) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy audio', 'Positive sample count and 8-384 kHz sample rate required');
-  case ASampleFormat of
-    msfS16: BytesPerSample:=2;
-    msfFloat32: BytesPerSample:=4;
-    else raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy audio', 'An explicit supported sample format is required');
-  end;
-  Required:=Int64(ASampleCount) * AChannelLayout.Channels * BytesPerSample;
-  if (Required > MEDIA_MAX_BUFFER_BYTES) OR (Required <> Length(ABytes)) then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy audio', 'Buffer size mismatch or allocation limit exceeded');
-
-  inherited Create(ABytes, mkAudio, AStreamIndex, ATimestamp,
-    TMediaTime.FromTicks(ASampleCount, TMediaRate.Create(1, ASampleRate)), AFormatChanged);
-  FSampleCount:=ASampleCount;
-  FSampleRate:=ASampleRate;
-  FSampleFormat:=ASampleFormat;
-  FChannelLayout:=AChannelLayout;
+  inherited Create;
+  FSampleFormat:=PublicSampleFormat(TAVSampleFormat(AFrame.format), FPlanar);
+  if (FSampleFormat = msfUnknown) OR (AFrame.nb_samples < 1) OR (AFrame.sample_rate < 1) OR (ALayout.Channels < 1) OR
+    (ALayout.Channels > MEDIA_MAX_CHANNELS) OR (ALayout.Channels <> AFrame.ch_layout.nb_channels) OR NOT Assigned(AFrame.extended_data) OR
+    (Int64(AFrame.nb_samples) * ALayout.Channels * av_get_bytes_per_sample(TAVSampleFormat(AFrame.format)) > MEDIA_MAX_BUFFER_BYTES) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Take audio', 'Invalid samples or allocation limit exceeded');
+  FLayout:=ALayout;
+  FTimestamp:=ATimestamp;
+  FTimeBase:=MicrosecondBase;
+  FTicks:=MicrosecondTicks(ATimestamp);
+  FStreamIndex:=AStreamIndex;
+  FFormatChanged:=AFormatChanged;
+  FFrame:=AFrame;
+  AFrame:=nil;
 end;
 
-function TMediaOwnedAudio.GetSampleCount: Integer;
+destructor TMediaNativeSound.Destroy;
 begin
-  Result:=FSampleCount;
+  av_frame_free(@FFrame);
+  inherited Destroy;
 end;
 
-function TMediaOwnedAudio.GetSampleRate: Integer;
+function TMediaNativeSound.GetKind: TMediaKind;
 begin
-  Result:=FSampleRate;
+  Result:=mkAudio;
 end;
 
-function TMediaOwnedAudio.GetSampleFormat: TMediaSampleFormat;
+function TMediaNativeSound.GetStreamIndex: Integer;
+begin
+  Result:=FStreamIndex;
+end;
+
+function TMediaNativeSound.GetTimestamp: TMediaTime;
+begin
+  Result:=FTimestamp;
+end;
+
+function TMediaNativeSound.GetDuration: TMediaTime;
+begin
+  Result:=TMediaTime.FromTicks(FFrame.nb_samples, TMediaRate.Create(1, FFrame.sample_rate));
+end;
+
+function TMediaNativeSound.GetFormatChanged: Boolean;
+begin
+  Result:=FFormatChanged;
+end;
+
+function TMediaNativeSound.GetSampleCount: Integer;
+begin
+  Result:=FFrame.nb_samples;
+end;
+
+function TMediaNativeSound.GetSampleRate: Integer;
+begin
+  Result:=FFrame.sample_rate;
+end;
+
+function TMediaNativeSound.GetSampleFormat: TMediaSampleFormat;
 begin
   Result:=FSampleFormat;
 end;
 
-function TMediaOwnedAudio.GetChannelLayout: TMediaChannelLayout;
+function TMediaNativeSound.GetChannelLayout: TMediaChannelLayout;
 begin
-  Result:=FChannelLayout;
+  Result:=FLayout;
+end;
+
+function TMediaNativeSound.GetPlanar: Boolean;
+begin
+  Result:=FPlanar;
+end;
+
+function TMediaNativeSound.GetFollowsGap: Boolean;
+begin
+  Result:=FFollowsGap;
+end;
+
+function TMediaNativeSound.GetDamaged: Boolean;
+begin
+  Result:=(FFrame.decode_error_flags <> 0) OR ((FFrame.flags AND AV_FRAME_FLAG_CORRUPT) <> 0);
+end;
+
+function TMediaNativeSound.GetTimeBase: TMediaRate;
+begin
+  Result:=FTimeBase;
+end;
+
+function TMediaNativeSound.GetPresentationTicks: TMediaOptionalInt64;
+begin
+  Result:=FTicks;
+end;
+
+function TMediaNativeSound.BorrowNativeFrame: PAVFrame;
+begin
+  Result:=FFrame;
+end;
+
+function TMediaNativeSound.GetPlanes: TMediaSoundPlanes;
+var
+  I: Integer;
+begin
+  Result:=Default(TMediaSoundPlanes);
+  Result.SampleFormat:=FSampleFormat;
+  Result.Planar:=FPlanar;
+  Result.Channels:=FLayout.Channels;
+  Result.SampleCount:=FFrame.nb_samples;
+  Result.PlaneBytes:=FFrame.nb_samples * av_get_bytes_per_sample(TAVSampleFormat(FFrame.format));
+  Result.Count:=FLayout.Channels;
+  if NOT FPlanar then
+  begin
+    Result.Count:=1;
+    Result.PlaneBytes:=Result.PlaneBytes * FLayout.Channels;
+  end;
+  for I:=0 to Result.Count - 1 do
+    Result.Planes[I]:=PPointer(NativeUInt(FFrame.extended_data) + NativeUInt(I) * SizeOf(Pointer))^;
+end;
+
+function TMediaNativeSound.CopyBytes: TBytes;
+var
+  Planes: TMediaSoundPlanes;
+  Channel, I, SampleBytes, Step: Integer;
+  Source, Target: PByte;
+begin
+  Planes:=GetPlanes;
+  Result:=nil;
+  SetLength(Result, Planes.PlaneBytes * Planes.Count);
+  if Planes.Count = 1 then
+  begin
+    Move(Planes.Planes[0]^, Result[0], Length(Result));
+    Exit;
+  end;
+  SampleBytes:=Planes.PlaneBytes DIV Planes.SampleCount;
+  Step:=SampleBytes * Planes.Count;
+  for Channel:=0 to Planes.Count - 1 do
+  begin
+    Source:=Planes.Planes[Channel];
+    Target:=@Result[Channel * SampleBytes];
+    for I:=0 to Planes.SampleCount - 1 do
+    begin
+      case SampleBytes of
+        1: Target^:=Source^;
+        2: PWord(Target)^:=PWord(Source)^;
+        4: PCardinal(Target)^:=PCardinal(Source)^;
+        else PInt64(Target)^:=PInt64(Source)^;
+      end;
+      Inc(Source, SampleBytes);
+      Inc(Target, Step);
+    end;
+  end;
+end;
+
+function TakeSound(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATicks: TMediaOptionalInt64; const ATimeBase: TMediaRate;
+  AStreamIndex: Integer; AFormatChanged, AFollowsGap: Boolean): IMediaSound;
+var
+  Sound: TMediaNativeSound;
+  Time: TMediaTime;
+begin
+  if NOT ATimeBase.Known then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Take audio', 'A time base is required');
+  Time:=TMediaTime.Unknown;
+  if ATicks.Known then
+    Time:=TMediaTime.FromTicks(ATicks.Value, ATimeBase, ATicks.Estimated);
+  Sound:=TMediaNativeSound.Create(AFrame, ALayout, Time, AStreamIndex, AFormatChanged);
+  Result:=Sound;
+  Sound.FTimeBase:=ATimeBase;
+  Sound.FTicks:=ATicks;
+  Sound.FFollowsGap:=AFollowsGap;
+end;
+
+function OpenSound(const ABuffer: IMediaAudioBuffer): IMediaSound;
+begin
+  if NOT Assigned(ABuffer) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open sound', 'An audio buffer is required');
+  if NOT Supports(ABuffer, IMediaSound, Result) then
+    Result:=CreateAudioCopy(ABuffer.CopyBytes, ABuffer.SampleCount, ABuffer.SampleRate, ABuffer.SampleFormat, ABuffer.ChannelLayout,
+      ABuffer.Timestamp, ABuffer.StreamIndex, ABuffer.FormatChanged) AS IMediaSound;
+end;
+
+function ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame;
+var
+  Sound: IMediaSound;
+  Native: IMediaNativeSound;
+begin
+  Sound:=OpenSound(ABuffer);
+  if NOT Supports(Sound, IMediaNativeSound, Native) then
+    // An application's own IMediaSound.
+    Native:=CreateAudioCopy(Sound.CopyBytes, Sound.SampleCount, Sound.SampleRate, Sound.SampleFormat, Sound.ChannelLayout, Sound.Timestamp,
+      Sound.StreamIndex, False) AS IMediaNativeSound;
+  Result:=av_frame_clone(Native.BorrowNativeFrame);
+  if NOT Assigned(Result) then
+    raise EFFmpegMediaError.Create(mecDecode, 'Reference audio', 'Cannot retain samples');
+end;
+
+function NewSoundFrame(AFormat: TAVSampleFormat; const ALayout: TAVChannelLayout; ASampleRate, ASampleCount: Integer): PAVFrame;
+begin
+  Result:=av_frame_alloc;
+  if Assigned(Result) then
+  begin
+    Result.format:=Ord(AFormat);
+    Result.sample_rate:=ASampleRate;
+    Result.nb_samples:=ASampleCount;
+    if (av_channel_layout_copy(@Result.ch_layout, @ALayout) >= 0) AND (av_frame_get_buffer(Result, 0) >= 0) then
+      Exit;
+    av_frame_free(@Result);
+  end;
+  raise EFFmpegMediaError.Create(mecDecode, 'Allocate audio', 'Cannot allocate samples');
 end;
 
 function CopyYUV(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
@@ -640,9 +841,33 @@ end;
 function CreateAudioCopy(const ABytes: TBytes; ASampleCount, ASampleRate: Integer; ASampleFormat: TMediaSampleFormat;
   const AChannelLayout: TMediaChannelLayout; const ATimestamp: TMediaTime; AStreamIndex: Integer;
   AFormatChanged: Boolean): IMediaAudioBuffer;
+var
+  Format: TAVSampleFormat;
+  Layout: TAVChannelLayout;
+  Frame: PAVFrame;
+  Required: Int64;
 begin
-  Result:=TMediaOwnedAudio.Create(ABytes, ASampleCount, ASampleRate, ASampleFormat, AChannelLayout,
-    ATimestamp, AStreamIndex, AFormatChanged);
+  AChannelLayout.Validate;
+  if AStreamIndex < -1 then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy sample', 'Stream index must be -1 or nonnegative');
+  if (ASampleCount <= 0) OR (ASampleRate < 8000) OR (ASampleRate > 384000) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy audio', 'Positive sample count and 8-384 kHz sample rate required');
+  Format:=NativeSampleFormat(ASampleFormat, False);
+  if Format = AV_SAMPLE_FMT_NONE then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy audio', 'An explicit supported sample format is required');
+  Required:=Int64(ASampleCount) * AChannelLayout.Channels * av_get_bytes_per_sample(Format);
+  if (Required > MEDIA_MAX_BUFFER_BYTES) OR (Required <> Length(ABytes)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy audio', 'Buffer size mismatch or allocation limit exceeded');
+  Layout:=NativeLayout(AChannelLayout);
+  Frame:=nil;
+  try
+    Frame:=NewSoundFrame(Format, Layout, ASampleRate, ASampleCount);
+    Move(ABytes[0], Frame.data[0]^, Length(ABytes));
+    Result:=TMediaNativeSound.Create(Frame, AChannelLayout, ATimestamp, AStreamIndex, AFormatChanged);
+  finally
+    av_frame_free(@Frame);
+    av_channel_layout_uninit(@Layout);
+  end;
 end;
 
 function TMediaNativeVideo.BorrowNativeFrame: PAVFrame;
