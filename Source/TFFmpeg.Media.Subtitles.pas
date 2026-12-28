@@ -5,7 +5,10 @@ interface
 uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
+  TFFmpeg.Media.Decoder,
   TFFmpeg.Media.Events,
+  TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Packets,
   TFFmpeg.Media.Tracks;
 
 type
@@ -34,8 +37,79 @@ type
     property Overwrite: Boolean read FOverwrite write FOverwrite;
   end;
 
+  // A part of a subtitle stored as pictures, from DVD, Blu-ray or DVB.
+  TMediaSubtitleRegion = record
+    // Top left corner on the canvas.
+    X: Integer;
+    Y: Integer;
+    // BGRA with straight alpha.
+    Picture: IMediaPicture;
+    Forced: Boolean;
+  end;
+
+  // Text or pictures to show from one time to another. Immutable. Times are those
+  // of the packets, not moved to a start of zero.
+  IMediaSubtitleCue = interface
+    ['{3C9E51F4-A07B-4D62-8E15-B6F2D084C97A}']
+    function GetStreamIndex: Integer;
+    function GetStartTime: TMediaTime;
+    function GetEndTime: TMediaTime;
+    function GetText: String;
+    function GetEventCount: Integer;
+    function GetEvent(AIndex: Integer): String;
+    function GetRegionCount: Integer;
+    function GetRegion(AIndex: Integer): TMediaSubtitleRegion;
+    function GetCanvasWidth: Integer;
+    function GetCanvasHeight: Integer;
+    function GetForced: Boolean;
+    function GetClearsPrevious: Boolean;
+    property StreamIndex: Integer read GetStreamIndex;
+    property StartTime: TMediaTime read GetStartTime;
+    // Unknown when the source does not say, as with Blu-ray, where the next cue
+    // ends this one.
+    property EndTime: TMediaTime read GetEndTime;
+    // Without markup and drawings; lines are separated by #10.
+    property Text: String read GetText;
+    // The same with styles: ASS events as Matroska stores them, without times, for
+    // renderers such as libass. Text of every format becomes one. ReadOrder, the
+    // first field, starts again after Reset unless the script itself has it.
+    property EventCount: Integer read GetEventCount;
+    property Events[AIndex: Integer]: String read GetEvent;
+    property RegionCount: Integer read GetRegionCount;
+    property Regions[AIndex: Integer]: TMediaSubtitleRegion read GetRegion;
+    // The area that regions are placed on, to be scaled to the picture. Zero for
+    // text, and for DVD tracks that do not store it.
+    property CanvasWidth: Integer read GetCanvasWidth;
+    property CanvasHeight: Integer read GetCanvasHeight;
+    // To be shown even when subtitles are off. A whole track can be forced too; see
+    // the dispositions of its stream.
+    property Forced: Boolean read GetForced;
+    // Replaces everything shown before it. Without regions and text it only clears.
+    // Cues without this mark may be on screen together.
+    property ClearsPrevious: Boolean read GetClearsPrevious;
+  end;
+
+  IMediaSubtitleDecoder = interface(IMediaDecoder)
+    ['{A86D2F17-4BC3-49E0-92D5-7E13C0F8B45A}']
+    function GetScriptHeader: String;
+    // A packet without anything to show gives no cue.
+    function Receive(out ACue: IMediaSubtitleCue): TMediaStepStatus;
+    // Styles and size of the ASS script that the events belong to. Every text format
+    // has one; empty for pictures. A new track format may change it.
+    property ScriptHeader: String read GetScriptHeader;
+  end;
+
   TMediaSubtitles = class sealed
   public
+    // Decodes packets step by step, for example from OpenFile or a film.
+    class function CreateDecoder(const AFormat: IMediaTrackFormat): IMediaSubtitleDecoder; overload; static;
+    // Settings for pictures must keep their defaults.
+    class function CreateDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaSubtitleDecoder; overload; static;
+    // The packets of a subtitle file. Unlike TMediaPacketReader this converts other
+    // encodings to UTF-8, with the code page as in TMediaSubtitleFile.
+    class function OpenFile(const AFilename: String; ACodePage: Integer = 0): IMediaPacketReader; overload; static;
+    class function OpenFile(const AFilename: String; ACodePage: Integer; const ASettings: TMediaInputSettings;
+      const AToken: IMediaCancellationToken = nil): IMediaPacketReader; overload; static;
     // Saves a track of a film, or converts a subtitle file. The extension of the
     // destination selects the format, such as .srt, .ass or .vtt; .sup takes
     // Blu-ray pictures. Returns the number of entries.
@@ -57,9 +131,11 @@ uses
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Internal.Decoder,
   TFFmpeg.Media.Internal.Events,
   TFFmpeg.Media.Internal.Files,
   TFFmpeg.Media.Internal.Native,
+  TFFmpeg.Media.Internal.Packets,
   TFFmpeg.Media.Internal.Reader,
   TFFmpeg.Media.Internal.Subtitles;
 
@@ -142,6 +218,27 @@ begin
     Output.Free;
     Operation.Free;
   end;
+end;
+
+class function TMediaSubtitles.CreateDecoder(const AFormat: IMediaTrackFormat): IMediaSubtitleDecoder;
+begin
+  Result:=CreateDecoder(AFormat, TMediaDecoderSettings.Default);
+end;
+
+class function TMediaSubtitles.CreateDecoder(const AFormat: IMediaTrackFormat; const ASettings: TMediaDecoderSettings): IMediaSubtitleDecoder;
+begin
+  Result:=OpenSubtitleDecoder(AFormat, ASettings);
+end;
+
+class function TMediaSubtitles.OpenFile(const AFilename: String; ACodePage: Integer): IMediaPacketReader;
+begin
+  Result:=OpenFile(AFilename, ACodePage, TMediaInputSettings.Default);
+end;
+
+class function TMediaSubtitles.OpenFile(const AFilename: String; ACodePage: Integer; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
+begin
+  Result:=OpenSubtitleReader(AFilename, ACodePage, ASettings, AToken);
 end;
 
 class function TMediaSubtitles.SaveFile(const ASource, ADestination: String): Int64;

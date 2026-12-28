@@ -41,10 +41,18 @@ function PrependHeaders(var APacket: PAVPacket; const AHeaders: TBytes): Integer
 
 function OpenPacketReader(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
   const AToken: IMediaCancellationToken): IMediaPacketReader;
+// Text files in other encodings are converted to UTF-8.
+function OpenSubtitleReader(const AFilename: String; ACodePage: Integer; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
 
 implementation
 
 uses
+{$IFDEF FPC}
+  Math,
+{$ELSE}
+  System.Math,
+{$ENDIF}
   FFTypes,
   libavcodec_codec_defs,
   libavcodec_codec_desc,
@@ -63,7 +71,8 @@ uses
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Native,
   TFFmpeg.Media.Internal.Network,
-  TFFmpeg.Media.Internal.Reader;
+  TFFmpeg.Media.Internal.Reader,
+  TFFmpeg.Media.Internal.Subtitles;
 
 type
   IMediaNativeFormat = interface
@@ -133,20 +142,39 @@ type
     FStatus: TMediaReadStatus;
     // Packets already read but not yet delivered.
     FQueue: Array of IMediaPacket;
+    // Empty delivers every stream.
+    FSelected: Array of Integer;
+    // What the demuxer itself leaves out.
+    FDiscard: Array of TAVDiscard;
+    constructor CreateOpened(const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken);
     procedure Open(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings);
+    procedure Prepare;
     procedure CheckNative(ACode: Integer; const AOperation: String);
-    procedure SeekNative(APosition: Int64; AByteStart: Boolean);
+    function Selected(AStreamIndex: Integer): Boolean;
+    procedure ApplySelection;
+    function BeginSeek(const APosition: TMediaTime): Int64;
+    procedure SeekNative(AStreamIndex: Integer; APosition: Int64; AByteStart: Boolean);
+    procedure SeekVideo(AStreamIndex: Integer; ATarget: Int64);
+    procedure SeekOther(AStreamIndex: Integer; ATarget: Int64);
+    function Origin: Int64;
+    function FormatName: String;
     function Read(out APacket: IMediaPacket): TMediaReadStatus;
     procedure Append(const APacket: IMediaPacket);
     procedure RestoreDecodeTimes;
     function FindKeyframe(AStreamIndex: Integer; APosition, ATarget: Int64; AIndexed, AFromStart: Boolean): Boolean;
+    function FindPacket(AStreamIndex: Integer; APosition, ATarget, ALimit: Int64; AFromStart: Boolean): Boolean;
   public
     constructor Create(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken);
+    constructor CreateSubtitles(const AFilename: String; ACodePage: Integer; const ASettings: TMediaInputSettings;
+      const AToken: IMediaCancellationToken);
     destructor Destroy; override;
     function GetInfo: TMediaInfo;
     function GetFormat(AStreamIndex: Integer): IMediaTrackFormat;
     function ReadPacket(out APacket: IMediaPacket): TMediaReadStatus;
-    procedure Seek(const APosition: TMediaTime);
+    procedure SelectStreams(const AStreams: Array of Integer);
+    function Cover: IMediaPacket;
+    procedure Seek(const APosition: TMediaTime); overload;
+    procedure Seek(const APosition: TMediaTime; AStreamIndex: Integer); overload;
     procedure Close;
   end;
 
@@ -549,19 +577,36 @@ begin
     raise EFFmpegMediaError.Create(mecEncode, 'Reference packet', 'Cannot retain packet');
 end;
 
-constructor TPacketReaderSession.Create(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
-  const AToken: IMediaCancellationToken);
+constructor TPacketReaderSession.CreateOpened(const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken);
 begin
   inherited Create;
   FStatus:=mrsSample;
   ASettings.Validate;
+  FOperation:=TMediaOperation.Create(AToken, ASettings.TimeoutMilliseconds);
+end;
+
+constructor TPacketReaderSession.Create(const ASource: String; AUseURL: Boolean; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken);
+begin
+  CreateOpened(ASettings, AToken);
   if AUseURL then
     ValidateSourceURL(ASource)
   else
   if (ASource = '') OR (Pos(#0, ASource) > 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open packets', 'A literal local filename without NUL is required');
-  FOperation:=TMediaOperation.Create(AToken, ASettings.TimeoutMilliseconds);
   Open(ASource, AUseURL, ASettings);
+  Prepare;
+end;
+
+constructor TPacketReaderSession.CreateSubtitles(const AFilename: String; ACodePage: Integer; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken);
+begin
+  CreateOpened(ASettings, AToken);
+  if (AFilename = '') OR (Pos(#0, AFilename) > 0) OR (ACodePage < 0) OR (ACodePage > 65535) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open subtitles', 'A literal local filename without NUL and a valid code page are required');
+  FOperation.Check('Open subtitles');
+  FInput:=OpenSubtitleFile(AFilename, ACodePage, ASettings, FOperation);
+  Prepare;
 end;
 
 destructor TPacketReaderSession.Destroy;
@@ -606,10 +651,101 @@ begin
   end;
   if Int64(FInput.FormatContext.nb_streams) > ASettings.MaxStreams then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Open packets', 'Stream limit exceeded');
+end;
+
+procedure TPacketReaderSession.Prepare;
+begin
   FInfo:=Snapshot(FInput.FormatContext);
   FPacket:=av_packet_alloc;
   if NOT Assigned(FPacket) then
     raise EFFmpegMediaError.Create(mecInputOutput, 'Open packets', 'Cannot allocate packet');
+end;
+
+function TPacketReaderSession.Selected(AStreamIndex: Integer): Boolean;
+var
+  I: Integer;
+begin
+  Result:=Length(FSelected) = 0;
+  for I:=0 to High(FSelected) do
+    if FSelected[I] = AStreamIndex then
+      Exit(True);
+end;
+
+procedure TPacketReaderSession.ApplySelection;
+var
+  Stream: PAVStream;
+  I: Integer;
+begin
+  for I:=0 to Integer(FInput.FormatContext.nb_streams) - 1 do
+  begin
+    Stream:=PPtrIdx(FInput.FormatContext.streams, I);
+    if I >= Length(FDiscard) then
+    begin
+      SetLength(FDiscard, I + 1);
+      FDiscard[I]:=Stream.discard;
+    end;
+    if Length(FSelected) = 0 then
+      Stream.discard:=FDiscard[I]
+    else
+    if Selected(I) then
+      Stream.discard:=AVDISCARD_DEFAULT
+    else
+      Stream.discard:=AVDISCARD_ALL;
+  end;
+end;
+
+procedure TPacketReaderSession.SelectStreams(const AStreams: Array of Integer);
+var
+  I, Count: Integer;
+begin
+  if NOT Assigned(FInput) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Select streams', 'Packet reader is closed');
+  for I:=0 to High(AStreams) do
+    if (AStreams[I] < 0) OR (Int64(AStreams[I]) >= FInput.FormatContext.nb_streams) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Select streams', 'No stream has the index ' + IntToStr(AStreams[I]));
+  SetLength(FSelected, Length(AStreams));
+  for I:=0 to High(AStreams) do
+    FSelected[I]:=AStreams[I];
+  ApplySelection;
+  Count:=0;
+  for I:=0 to High(FQueue) do
+    if Selected(FQueue[I].StreamIndex) then
+    begin
+      FQueue[Count]:=FQueue[I];
+      Inc(Count);
+    end;
+  SetLength(FQueue, Count);
+end;
+
+function TPacketReaderSession.Cover: IMediaPacket;
+var
+  Streams: TMediaStreams;
+  Metadata: TMediaMetadata;
+  Stream: PAVStream;
+  I, J: Integer;
+  Front: Boolean;
+begin
+  Result:=nil;
+  if NOT Assigned(FInput) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Read cover', 'Packet reader is closed');
+  Streams:=FInfo.Streams;
+  for I:=0 to High(Streams) do
+  begin
+    if NOT Streams[I].AttachedArt then
+      Continue;
+    Stream:=PPtrIdx(FInput.FormatContext.streams, Streams[I].Index);
+    if (Stream.attached_pic.size < 1) OR (Stream.attached_pic.size > MEDIA_MAX_PACKET_BYTES) then
+      Continue;
+    Front:=False;
+    Metadata:=Streams[I].Metadata;
+    for J:=0 to High(Metadata) do
+      if SameText(Metadata[J].Key, 'comment') AND SameText(Metadata[J].Value, 'Cover (front)') then
+        Front:=True;
+    if Front OR NOT Assigned(Result) then
+      Result:=WrapPacket(@Stream.attached_pic, GetFormat(Streams[I].Index), Streams[I].Index);
+    if Front then
+      Exit;
+  end;
 end;
 
 function TPacketReaderSession.GetInfo: TMediaInfo;
@@ -648,9 +784,16 @@ begin
     FOperation.Check('Read packet');
     if Code = AVERROR_EOF then
       Exit(mrsEndOfInput);
-    if Code <> AVERROR_EAGAIN then
+    if Code = AVERROR_EAGAIN then
+    begin
+      Sleep(1);
+      Continue;
+    end;
+    if (Code < 0) OR Selected(FPacket.stream_index) then
       Break;
-    Sleep(1);
+    // A stream that appeared after the selection.
+    av_packet_unref(FPacket);
+    ApplySelection;
   end;
   CheckNative(Code, 'Read packet');
   try
@@ -785,9 +928,37 @@ begin
   Result:=FStatus;
 end;
 
-// Timestamp seeks in formats without an index can miss the first packets.
-procedure TPacketReaderSession.SeekNative(APosition: Int64; AByteStart: Boolean);
+function TPacketReaderSession.FormatName: String;
 begin
+  Result:=UTF8PtrToString(FInput.FormatContext.iformat.name);
+end;
+
+function TPacketReaderSession.Origin: Int64;
+begin
+  Result:=0;
+  if FInfo.StartTime.Valid then
+    Result:=FInfo.StartTime.Microseconds;
+end;
+
+// Timestamp seeks in formats without an index can miss the first packets.
+procedure TPacketReaderSession.SeekNative(AStreamIndex: Integer; APosition: Int64; AByteStart: Boolean);
+var
+  Microseconds: TAVRational;
+  Position: Int64;
+  Name: String;
+begin
+  Name:=FormatName;
+  // These index every stream. Matroska often has no index for sound and would
+  // then read on to the end.
+  if (AStreamIndex >= 0) AND NOT AByteStart AND ((Pos('mov,', Name) = 1) OR (Name = 'avi')) then
+  begin
+    Microseconds.num:=1;
+    Microseconds.den:=1000000;
+    Position:=av_rescale_q(APosition, Microseconds, PPtrIdx(FInput.FormatContext.streams, AStreamIndex).time_base);
+    if avformat_seek_file(FInput.FormatContext, AStreamIndex, Low(Int64), Position, Position, 0) >= 0 then
+      Exit;
+    FOperation.Check('Seek packets');
+  end;
   if AByteStart then
     CheckNative(avformat_seek_file(FInput.FormatContext, -1, 0, 0, 0, AVSEEK_FLAG_BYTE), 'Seek packets')
   else
@@ -811,7 +982,7 @@ begin
   Trusted:=AFromStart;
   for Pass:=0 to 1 do
   begin
-    SeekNative(APosition, AFromStart AND NOT AIndexed);
+    SeekNative(AStreamIndex, APosition, AFromStart AND NOT AIndexed);
     while Read(Packet) = mrsSample do
       if (Packet.StreamIndex = AStreamIndex) AND Packet.PresentationTicks.Known then
       begin
@@ -821,14 +992,16 @@ begin
           Append(Packet);
           Exit(True);
         end;
-        if NOT Packet.Keyframe then
-          Trusted:=True
-        else
-        if Time <= ATarget then
-          Found:=Time
-        else
-        if NOT Trusted then
-          Found:=Low(Int64);
+        // The second pass must not forget what the first one found.
+        if Pass = 0 then
+          if NOT Packet.Keyframe then
+            Trusted:=True
+          else
+          if Time <= ATarget then
+            Found:=Time
+          else
+          if NOT Trusted then
+            Found:=Low(Int64);
         if Packet.DecodeTicks.Known AND (Packet.DecodeTime.Microseconds > ATarget) then
           Break;
       end;
@@ -837,12 +1010,73 @@ begin
   end;
 end;
 
-procedure TPacketReaderSession.Seek(const APosition: TMediaTime);
+// The same for streams whose packets are nearly all independent. They may pause for
+// long, so the time of the other streams also ends the search, soon after ALimit.
+function TPacketReaderSession.FindPacket(AStreamIndex: Integer; APosition, ATarget, ALimit: Int64; AFromStart: Boolean): Boolean;
+const
+  INTERLEAVING = 2000000;
 var
-  Target, Origin, Back: Int64;
-  Video: Integer;
+  Packet: IMediaPacket;
+  Found, Time: Int64;
+  Pass: Integer;
   Name: String;
-  Indexed: Boolean;
+begin
+  Result:=False;
+  Found:=Low(Int64);
+  Name:=FormatName;
+  for Pass:=0 to 1 do
+  begin
+    SeekNative(AStreamIndex, APosition, AFromStart AND ((Name = 'mpegts') OR (Name = 'mpeg')));
+    while Read(Packet) = mrsSample do
+      if Packet.StreamIndex <> AStreamIndex then
+      begin
+        if Packet.DecodeTicks.Known AND (Packet.DecodeTime.Microseconds > ALimit + INTERLEAVING) then
+          Break;
+      end else
+      if Packet.PresentationTicks.Known then
+      begin
+        Time:=Packet.PresentationTime.Microseconds;
+        if Time > ATarget then
+          Break;
+        if NOT Packet.Keyframe then
+          Continue;
+        if (Pass = 1) AND (Time = Found) then
+        begin
+          Append(Packet);
+          Exit(True);
+        end;
+        Found:=Max(Found, Time);
+      end;
+    if Found = Low(Int64) then
+      Exit;
+  end;
+end;
+
+procedure TPacketReaderSession.SeekOther(AStreamIndex: Integer; ATarget: Int64);
+const
+  LONGEST_TEXT = 60000000;
+var
+  Back, Limit, Position: Int64;
+  Last: Boolean;
+begin
+  Back:=0;
+  Limit:=ATarget;
+  repeat
+    Position:=Max(ATarget - Back, Origin);
+    if FindPacket(AStreamIndex, Position, ATarget, Limit, Position = Origin) then
+      Exit;
+    Last:=(Position = Origin) OR ((Back >= LONGEST_TEXT) AND (GetFormat(AStreamIndex).Kind <> mkAudio));
+    // Nothing begins between there and the target.
+    Limit:=Position;
+    Back:=Back * 4 + 1000000;
+    if (Back > LONGEST_TEXT) AND (Limit > ATarget - LONGEST_TEXT) then
+      Back:=LONGEST_TEXT;
+  until Last;
+  SeekNative(-1, ATarget, False);
+end;
+
+// The target in the source's own time.
+function TPacketReaderSession.BeginSeek(const APosition: TMediaTime): Int64;
 begin
   if NOT Assigned(FInput) OR (FStatus IN [mrsCancelled, mrsTimedOut]) then
     raise EFFmpegMediaError.Create(mecInvalidState, 'Seek packets', 'Packet reader is closed or interrupted');
@@ -850,35 +1084,69 @@ begin
     raise EFFmpegMediaError.Create(mecUnsupported, 'Seek packets', 'Input is not seekable');
   if NOT APosition.Valid OR (APosition.Microseconds < 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Seek packets', 'A known nonnegative position is required');
-  Target:=APosition.Microseconds;
-  Origin:=0;
-  if FInfo.StartTime.Valid then
-    Origin:=FInfo.StartTime.Microseconds;
-  Inc(Target, Origin);
+  Result:=APosition.Microseconds + Origin;
   FOperation.RestartTimeout;
   FQueue:=nil;
   FStatus:=mrsSample;
-  Video:=TMediaProbe.SelectStream(FInfo, mkVideo);
-  if Video >= 0 then
+end;
+
+procedure TPacketReaderSession.SeekVideo(AStreamIndex: Integer; ATarget: Int64);
+var
+  Back: Int64;
+  Name: String;
+  Indexed: Boolean;
+begin
+  Name:=FormatName;
+  Indexed:=(Pos('mov,', Name) = 1) OR (Pos('matroska', Name) = 1) OR (Name = 'avi') OR (Name = 'flv');
+  Back:=0;
+  if NOT Indexed then
+    Back:=1000000;
+  while ATarget - Back > Origin do
   begin
-    Name:=UTF8PtrToString(FInput.FormatContext.iformat.name);
-    Indexed:=(Pos('mov,', Name) = 1) OR (Pos('matroska', Name) = 1) OR (Name = 'avi') OR (Name = 'flv');
-    Back:=0;
-    if NOT Indexed then
-      Back:=1000000;
-    while Target - Back > Origin do
-    begin
-      if FindKeyframe(Video, Target - Back, Target, Indexed, False) then
-        Exit;
-      Back:=Back * 4 + 1000000;
-    end;
-    if FindKeyframe(Video, Origin, Target, Indexed, True) then
+    if FindKeyframe(AStreamIndex, ATarget - Back, ATarget, Indexed, False) then
       Exit;
-    // No picture that early, as when sound starts first: deliver everything.
-    SeekNative(Origin, NOT Indexed);
-    Exit;
+    Back:=Back * 4 + 1000000;
   end;
-  SeekNative(Target, False);
+  if FindKeyframe(AStreamIndex, Origin, ATarget, Indexed, True) then
+    Exit;
+  // No picture that early, as when sound starts first: deliver everything.
+  SeekNative(-1, Origin, NOT Indexed);
+end;
+
+procedure TPacketReaderSession.Seek(const APosition: TMediaTime);
+var
+  Streams: TMediaStreams;
+  Target: Int64;
+  Video, I: Integer;
+begin
+  Target:=BeginSeek(APosition);
+  Video:=TMediaProbe.SelectStream(FInfo, mkVideo);
+  if (Video >= 0) AND NOT Selected(Video) then
+  begin
+    Video:=-1;
+    Streams:=FInfo.Streams;
+    for I:=High(Streams) downto 0 do
+      if (Streams[I].Kind = mkVideo) AND NOT Streams[I].AttachedArt AND Selected(Streams[I].Index) then
+        Video:=Streams[I].Index;
+  end;
+  if Video >= 0 then
+    SeekVideo(Video, Target)
+  else
+    SeekNative(-1, Target, False);
+end;
+
+procedure TPacketReaderSession.Seek(const APosition: TMediaTime; AStreamIndex: Integer);
+var
+  Target: Int64;
+begin
+  if Assigned(FInput) AND ((AStreamIndex < 0) OR (Int64(AStreamIndex) >= FInput.FormatContext.nb_streams) OR NOT Selected(AStreamIndex) OR
+    ((PPtrIdx(FInput.FormatContext.streams, AStreamIndex).disposition AND AV_DISPOSITION_ATTACHED_PIC) <> 0)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Seek packets', 'A selected stream that runs in time is required');
+  Target:=BeginSeek(APosition);
+  if GetFormat(AStreamIndex).Kind = mkVideo then
+    SeekVideo(AStreamIndex, Target)
+  else
+    SeekOther(AStreamIndex, Target);
 end;
 
 function PrependHeaders(var APacket: PAVPacket; const AHeaders: TBytes): Integer;
@@ -910,6 +1178,12 @@ function OpenPacketReader(const ASource: String; AUseURL: Boolean; const ASettin
   const AToken: IMediaCancellationToken): IMediaPacketReader;
 begin
   Result:=TPacketReaderSession.Create(ASource, AUseURL, ASettings, AToken);
+end;
+
+function OpenSubtitleReader(const AFilename: String; ACodePage: Integer; const ASettings: TMediaInputSettings;
+  const AToken: IMediaCancellationToken): IMediaPacketReader;
+begin
+  Result:=TPacketReaderSession.CreateSubtitles(AFilename, ACodePage, ASettings, AToken);
 end;
 
 end.

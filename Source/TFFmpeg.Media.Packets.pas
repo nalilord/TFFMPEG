@@ -118,9 +118,21 @@ type
     function GetInfo: TMediaInfo;
     function GetFormat(AStreamIndex: Integer): IMediaTrackFormat;
     function ReadPacket(out APacket: IMediaPacket): TMediaReadStatus;
+    // Delivers only these streams from now on and leaves the others out while
+    // reading, which saves time. An empty list delivers every stream again.
+    procedure SelectStreams(const AStreams: Array of Integer);
+    // The picture attached to a music file or film, the front cover if there are
+    // several, or nil. Its bytes are a whole image file, such as JPEG. Does not
+    // depend on the position or on the selected streams.
+    function Cover: IMediaPacket;
     // Continues at the last video keyframe at or before a time counted from the
-    // start, or at that time in sources without video.
-    procedure Seek(const APosition: TMediaTime);
+    // start, or at that time in sources without video. Only selected video counts.
+    procedure Seek(const APosition: TMediaTime); overload;
+    // The same by any one selected stream: continues with its last packet that
+    // begins at or before the time and can be decoded on its own. Other streams go
+    // on from there, video not always with a keyframe. Subtitles are searched up
+    // to a minute back. Without such a packet, reading goes on at the time itself.
+    procedure Seek(const APosition: TMediaTime; AStreamIndex: Integer); overload;
     procedure Close;
     property Info: TMediaInfo read GetInfo;
     property Formats[AStreamIndex: Integer]: IMediaTrackFormat read GetFormat;

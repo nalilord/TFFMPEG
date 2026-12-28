@@ -737,6 +737,27 @@ rate works with NVENC, Quick Sync, and libx264 opened with `maxrate` and `bufsiz
 `TMediaVideoEncoding.TimeBase` sets for preserved timing. `ReceiveStep` tells "needs
 input" from "end", and `TMediaPackets.Data` reads encoded data in place.
 
+The packet reader delivers only what you want, and subtitles are decoded the same way:
+
+```pascal
+Packets.SelectStreams([VideoIndex, SubtitleIndex]);    // the rest is left out while reading
+Packets.Seek(Position, SubtitleIndex);                 // the last subtitle that began before
+Cover:=Packets.Cover;                                  // an image file as a packet, or nil
+
+Decoder:=TMediaSubtitles.CreateDecoder(Packets.Formats[SubtitleIndex]);
+if Decoder.Receive(Cue) = mssOutput then
+begin
+  Show(Cue.Text, Cue.StartTime, Cue.EndTime);          // plain text of any format
+  for I:=0 to Cue.RegionCount - 1 do                   // or pictures, on a canvas of
+    Draw(Cue.Regions[I]);                              // CanvasWidth x CanvasHeight
+end;
+```
+
+`Cue.Events` with `Decoder.ScriptHeader` holds the styled ASS text for a renderer such
+as libass. The end may be unknown: a Blu-ray subtitle stays until the next cue, which
+says so with `ClearsPrevious`. `TMediaSubtitles.OpenFile` reads subtitle files, also in
+old encodings.
+
 ### Read streams and select frames
 
 Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.
@@ -871,7 +892,7 @@ see the lower-level example before mixing APIs.
 | --- | --- |
 | **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
 | **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
-| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`, `MediaEncoderControlSmoke`) run; the others are only compiled |
+| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`, `MediaEncoderControlSmoke`, `MediaSubtitleSmoke`) run; the others are only compiled |
 | **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
 | **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 
