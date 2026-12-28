@@ -10,6 +10,9 @@ from pascal_source import code_tokens, imports, tokens
 ROOT = Path(__file__).resolve().parent.parent
 RTL = {"system", "sysutils", "classes", "math", "types", "syncobjs", "cthreads", "diagnostics",
        "generics.collections"}
+# The one public unit that is meant to name native types. Other public units and
+# the examples must not use it.
+INTEROP = "tffmpeg.media.interop"
 NATIVE = re.compile(r"^(?:[PT]?AV[A-Z_]|[PT]Sws|[PT]Swr|av[a-z0-9]*_|swr_|sws_|FFTypes$)")
 
 
@@ -20,7 +23,7 @@ def allowed_rtl(name):
 def audit(root=ROOT, consumers=()):
     units = {path.stem.lower(): path for path in (root / "Source").glob("*.pas")}
     public = [path for name, path in units.items()
-              if (name == "tffmpeg.media" or name.startswith("tffmpeg.media.")) and ".internal." not in name]
+              if (name == "tffmpeg.media" or name.startswith("tffmpeg.media.")) and ".internal." not in name and name != INTEROP]
     problems = []
     visited = set()
 
@@ -45,7 +48,7 @@ def audit(root=ROOT, consumers=()):
             if allowed_rtl(name):
                 continue
             lower = name.lower()
-            if not (lower == "tffmpeg.media" or lower.startswith("tffmpeg.media.")) or ".internal." in lower:
+            if not (lower == "tffmpeg.media" or lower.startswith("tffmpeg.media.")) or ".internal." in lower or lower == INTEROP:
                 problems.append(f"{path}: forbidden public dependency {name}")
             elif lower not in units:
                 problems.append(f"{path}: unresolved public dependency {name}")

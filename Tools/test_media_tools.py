@@ -75,6 +75,11 @@ TFFmpeg.Media.Types; implementation uses libavcodec; end."""
             consumer = root / "Example.dpr"
             consumer.write_text("program Example; uses TFFmpeg.Media.Internal.Native; begin end.")
             self.assertTrue(boundary.audit(root, [consumer]))
+            (root / "Source/TFFmpeg.Media.Interop.pas").write_text(
+                "unit TFFmpeg.Media.Interop; interface uses libavutil_frame; type X = PAVFrame; implementation end.")
+            self.assertEqual(boundary.audit(root), [])
+            consumer.write_text("program Example; uses TFFmpeg.Media.Interop; begin end.")
+            self.assertTrue(boundary.audit(root, [consumer]))
 
 
 if __name__ == "__main__":

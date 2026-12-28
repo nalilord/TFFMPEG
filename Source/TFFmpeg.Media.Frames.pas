@@ -50,8 +50,68 @@ type
     property ChannelLayout: TMediaChannelLayout read GetChannelLayout;
   end;
 
+  TMediaPlane = record
+    Data: Pointer;
+    // Bytes from one row to the next. Negative when the rows are stored bottom up;
+    // Data is the top row in any case.
+    Stride: Integer;
+    // Bytes of a row that belong to the picture.
+    RowBytes: Integer;
+    Rows: Integer;
+  end;
+
+  // Where the pixels of a picture are. Describes memory without owning it.
+  TMediaPicturePlanes = record
+    PixelFormat: TMediaPixelFormat;
+    Width: Integer;
+    Height: Integer;
+    Count: Integer;
+    Planes: Array[0..3] of TMediaPlane;
+    // Bytes of all rows including their padding.
+    function Size: Int64;
+  end;
+
+  // A picture that can be read in place. Every frame of this library is one.
+  IMediaPicture = interface(IMediaVideoFrame)
+    ['{5E1C7A94-3B62-4D0F-A8E7-2C9D6F14B083}']
+    function GetPlanes: TMediaPicturePlanes;
+    function GetFormatName: String;
+    function GetColor: TMediaColorInfo;
+    function GetPixelAspect: TMediaRate;
+    function GetScan: TMediaScan;
+    function GetKeyframe: Boolean;
+    function GetDamaged: Boolean;
+    function GetTimeBase: TMediaRate;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    function GetDurationTicks: Int64;
+    // Valid as long as the picture is referenced, also after its reader or decoder
+    // is gone. Only for reading: others may use the same memory.
+    property Planes: TMediaPicturePlanes read GetPlanes;
+    // FFmpeg's name, also for layouts that are mpfNative.
+    property FormatName: String read GetFormatName;
+    property Color: TMediaColorInfo read GetColor;
+    property PixelAspect: TMediaRate read GetPixelAspect;
+    property Scan: TMediaScan read GetScan;
+    property Keyframe: Boolean read GetKeyframe;
+    // Decoded from incomplete data.
+    property Damaged: Boolean read GetDamaged;
+    // Exact times in units of TimeBase. Pictures without ticks of their own count
+    // microseconds, as Timestamp and Duration do.
+    property TimeBase: TMediaRate read GetTimeBase;
+    property PresentationTicks: TMediaOptionalInt64 read GetPresentationTicks;
+    // Zero when unknown.
+    property DurationTicks: Int64 read GetDurationTicks;
+  end;
+
   TMediaFrames = class sealed
   public
+    // Copies only frames of the application's own classes.
+    class function Picture(const AFrame: IMediaVideoFrame): IMediaPicture; static;
+    // The planes of a picture in one block of memory, one after another. AData may
+    // be nil to learn Size. Every row starts at a multiple of ARowAlignment bytes,
+    // counted from the start; 1 packs the rows as CopyBytes does.
+    class function Layout(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer;
+      ARowAlignment: Integer = 1): TMediaPicturePlanes; static;
     // Top-down RGB byte order or BGRA byte order, straight alpha; positive stride.
     // YUV formats take whole planes without padding, the stride of the first plane
     // and BT.601 color in limited range.
@@ -73,6 +133,26 @@ uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Frames;
+
+function TMediaPicturePlanes.Size: Int64;
+var
+  I: Integer;
+begin
+  Result:=0;
+  for I:=0 to Count - 1 do
+    Inc(Result, Abs(Int64(Planes[I].Stride)) * Planes[I].Rows);
+end;
+
+class function TMediaFrames.Picture(const AFrame: IMediaVideoFrame): IMediaPicture;
+begin
+  Result:=OpenPicture(AFrame);
+end;
+
+class function TMediaFrames.Layout(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer;
+  ARowAlignment: Integer): TMediaPicturePlanes;
+begin
+  Result:=LayOutPlanes(APixelFormat, AWidth, AHeight, AData, ARowAlignment);
+end;
 
 class function TMediaFrames.CopyVideo(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
   const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;

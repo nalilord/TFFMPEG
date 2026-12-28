@@ -987,12 +987,7 @@ begin
       Stream.Width:=FFrame.width;
       Stream.Height:=FFrame.height;
       Stream.DisplayAspect:=DisplayAspect(Stream.Width, Stream.Height, Stream.PixelAspect);
-      Color:=Default(TMediaColorInfo);
-      Color.Matrix:=UTF8PtrToString(av_color_space_name(FFrame.colorspace));
-      Color.RangeName:=UTF8PtrToString(av_color_range_name(FFrame.color_range));
-      Color.Primaries:=UTF8PtrToString(av_color_primaries_name(FFrame.color_primaries));
-      Color.Transfer:=UTF8PtrToString(av_color_transfer_name(FFrame.color_trc));
-      Color.ChromaLocation:=UTF8PtrToString(av_chroma_location_name(FFrame.chroma_location));
+      Color:=PublicColor(FFrame);
       if (FVideoWidth <> 0) AND ((Color.Matrix <> Stream.Color.Matrix) OR (Color.RangeName <> Stream.Color.RangeName) OR
         (Color.Primaries <> Stream.Color.Primaries) OR (Color.Transfer <> Stream.Color.Transfer) OR
         (Color.ChromaLocation <> Stream.Color.ChromaLocation)) then
@@ -1031,6 +1026,9 @@ begin
         Code:=TFFmpegVideoScaler.ScaleToYUV(FFrame, FFrame.width, FFrame.height, PixelFormat, AVCOL_SPC_SMPTE170M, AVCOL_RANGE_MPEG, Converted);
       if Code < 0 then
         raise EFFmpegMediaError.Create(mecDecode, 'Convert video', FFmpegErrorText(Code), Code);
+      Converted.sample_aspect_ratio:=FFrame.sample_aspect_ratio;
+      Converted.flags:=FFrame.flags;
+      Converted.decode_error_flags:=FFrame.decode_error_flags;
     end;
     Duration:=TMediaTime.Unknown;
     if FFrame.duration > 0 then

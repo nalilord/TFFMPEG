@@ -8,6 +8,40 @@ uses
   libswscale;
 
 type
+  // Everything a scaling context is prepared for.
+  TFFmpegScaleTask = record
+    SourceWidth: Integer;
+    SourceHeight: Integer;
+    SourceFormat: Integer;
+    SourceMatrix: TAVColorSpace;
+    SourceFullRange: Boolean;
+    Width: Integer;
+    Height: Integer;
+    Format: TAVPixelFormat;
+    // A YUV destination with a known matrix and range.
+    Tagged: Boolean;
+    Matrix: TAVColorSpace;
+    ColorRange: TAVColorRange;
+    Flags: Integer;
+  end;
+
+  // Scales many pictures. The native context is kept until the task changes.
+  TFFmpegScaleContext = class sealed
+  private
+    FContext: PSwsContext;
+    FTask: TFFmpegScaleTask;
+    function Open(const ATask: TFFmpegScaleTask): Integer;
+  public
+    destructor Destroy; override;
+    class function CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat; ATagged: Boolean;
+      AMatrix: TAVColorSpace; ARange: TAVColorRange; AFlags: Integer): TFFmpegScaleTask; static;
+    // Writes into the planes of ADestination, which has the size and format of the
+    // task. FFmpeg may write up to 64 bytes at once and so past the end of a row.
+    function ScaleInto(ASource, ADestination: PAVFrame; const ATask: TFFmpegScaleTask): Integer;
+    // As TFFmpegVideoScaler.Scale and ScaleToYUV.
+    function Scale(ASource: PAVFrame; const ATask: TFFmpegScaleTask; out ADestination: PAVFrame): Integer;
+  end;
+
   TFFmpegVideoScaler = class sealed
   private
     class function Run(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat; ATagged: Boolean;
@@ -48,8 +82,7 @@ end;
 
 // Ranges must be known before the context is initialized: equal sizes and formats
 // otherwise select a plain copy, which later range settings do not undo.
-function OpenTagged(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat; ARange: TAVColorRange;
-  AFlags: Integer): PSwsContext;
+function OpenTagged(const ATask: TFFmpegScaleTask): PSwsContext;
 var
   Code: Integer;
 
@@ -64,15 +97,15 @@ begin
   if NOT Assigned(Result) then
     Exit;
   Code:=0;
-  SetOption('srcw', ASource.width);
-  SetOption('srch', ASource.height);
-  SetOption('src_format', ASource.format);
-  SetOption('src_range', Ord(ASource.color_range = AVCOL_RANGE_JPEG));
-  SetOption('dstw', AWidth);
-  SetOption('dsth', AHeight);
-  SetOption('dst_format', Ord(AFormat));
-  SetOption('dst_range', Ord(ARange = AVCOL_RANGE_JPEG));
-  SetOption('sws_flags', AFlags);
+  SetOption('srcw', ATask.SourceWidth);
+  SetOption('srch', ATask.SourceHeight);
+  SetOption('src_format', ATask.SourceFormat);
+  SetOption('src_range', Ord(ATask.SourceFullRange));
+  SetOption('dstw', ATask.Width);
+  SetOption('dsth', ATask.Height);
+  SetOption('dst_format', Ord(ATask.Format));
+  SetOption('dst_range', Ord(ATask.ColorRange = AVCOL_RANGE_JPEG));
+  SetOption('sws_flags', ATask.Flags);
   if Code >= 0 then
     Code:=sws_init_context(Result, nil, nil);
   if Code < 0 then
@@ -97,95 +130,161 @@ end;
 class function TFFmpegVideoScaler.Run(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat; ATagged: Boolean;
   AMatrix: TAVColorSpace; ARange: TAVColorRange; out ADestination: PAVFrame; AFlags: Integer): Integer;
 var
+  Context: TFFmpegScaleContext;
+begin
+  ADestination:=nil;
+  if NOT Assigned(ASource) then
+    Exit(AVERROR_EINVAL);
+  Context:=TFFmpegScaleContext.Create;
+  try
+    Result:=Context.Scale(ASource, TFFmpegScaleContext.CreateTask(ASource, AWidth, AHeight, AFormat, ATagged, AMatrix, ARange, AFlags), ADestination);
+  finally
+    Context.Free;
+  end;
+end;
+
+function IsPackedRGB(AFormat: TAVPixelFormat): Boolean;
+begin
+  Result:=(AFormat = AV_PIX_FMT_RGB24) OR (AFormat = AV_PIX_FMT_BGR24) OR (AFormat = AV_PIX_FMT_BGRA) OR (AFormat = AV_PIX_FMT_RGBA);
+end;
+
+function SameTask(const ALeft, ARight: TFFmpegScaleTask): Boolean;
+begin
+  Result:=(ALeft.SourceWidth = ARight.SourceWidth) AND (ALeft.SourceHeight = ARight.SourceHeight) AND (ALeft.SourceFormat = ARight.SourceFormat) AND
+    (ALeft.SourceMatrix = ARight.SourceMatrix) AND (ALeft.SourceFullRange = ARight.SourceFullRange) AND (ALeft.Width = ARight.Width) AND
+    (ALeft.Height = ARight.Height) AND (ALeft.Format = ARight.Format) AND (ALeft.Tagged = ARight.Tagged) AND (ALeft.Matrix = ARight.Matrix) AND
+    (ALeft.ColorRange = ARight.ColorRange) AND (ALeft.Flags = ARight.Flags);
+end;
+
+destructor TFFmpegScaleContext.Destroy;
+begin
+  sws_freeContext(FContext);
+  inherited Destroy;
+end;
+
+class function TFFmpegScaleContext.CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat; ATagged: Boolean;
+  AMatrix: TAVColorSpace; ARange: TAVColorRange; AFlags: Integer): TFFmpegScaleTask;
+begin
+  Result.SourceWidth:=ASource.width;
+  Result.SourceHeight:=ASource.height;
+  Result.SourceFormat:=ASource.format;
+  Result.SourceMatrix:=ASource.colorspace;
+  Result.SourceFullRange:=ASource.color_range = AVCOL_RANGE_JPEG;
+  Result.Width:=AWidth;
+  Result.Height:=AHeight;
+  Result.Format:=AFormat;
+  Result.Tagged:=ATagged;
+  Result.Matrix:=AMatrix;
+  Result.ColorRange:=ARange;
+  Result.Flags:=AFlags;
+end;
+
+function TFFmpegScaleContext.Open(const ATask: TFFmpegScaleTask): Integer;
+var
   Description: PAVPixFmtDescriptor;
   SourceTable, TargetTable: PInteger;
-  Context: PSwsContext;
-  Frame: PAVFrame;
-  Rows: Integer;
   SourceRange: Integer;
+begin
+  Result:=0;
+  if Assigned(FContext) AND SameTask(FTask, ATask) then
+    Exit;
+  sws_freeContext(FContext);
+  FContext:=nil;
+
+  // Bound this convenience scaler; callers requiring larger frames can use the raw API.
+  if (ATask.SourceWidth <= 0) OR (ATask.SourceHeight <= 0) OR (ATask.Width <= 0) OR (ATask.Height <= 0) OR
+    (Int64(ATask.SourceWidth) * ATask.SourceHeight > 67108864) OR (Int64(ATask.Width) * ATask.Height > 67108864) then
+    Exit(AVERROR_EINVAL);
+  if (sws_isSupportedInput(TAVPixelFormat(ATask.SourceFormat)) <= 0) OR (sws_isSupportedOutput(ATask.Format) <= 0) then
+    Exit(AVERROR_EINVAL);
+
+  if ATask.Tagged then
+    FContext:=OpenTagged(ATask)
+  else
+    FContext:=sws_getContext(ATask.SourceWidth, ATask.SourceHeight, TAVPixelFormat(ATask.SourceFormat), ATask.Width, ATask.Height, ATask.Format,
+      ATask.Flags, nil, nil, nil);
+  if NOT Assigned(FContext) then
+    Exit(AVERROR_ENOMEM);
+  FTask:=ATask;
+
+  SourceRange:=Ord(ATask.SourceFullRange);
+  if IsPackedRGB(ATask.Format) then
+    Result:=sws_setColorspaceDetails(FContext, Coefficients(ATask.SourceMatrix), SourceRange, Coefficients(ATask.SourceMatrix), 1,
+      0, 1 SHL 16, 1 SHL 16)
+  else
+  if ATask.Tagged then
+  begin
+    Description:=av_pix_fmt_desc_get(TAVPixelFormat(ATask.SourceFormat));
+    TargetTable:=Coefficients(ATask.Matrix);
+    SourceTable:=TargetTable;
+    if (Description.flags AND AV_PIX_FMT_FLAG_RGB) <> 0 then
+      SourceRange:=1
+    else
+    // Without a name on both sides there is nothing to convert between.
+    if (ATask.SourceMatrix <> AVCOL_SPC_UNSPECIFIED) AND (ATask.Matrix <> AVCOL_SPC_UNSPECIFIED) then
+      SourceTable:=Coefficients(ATask.SourceMatrix);
+    Result:=sws_setColorspaceDetails(FContext, SourceTable, SourceRange, TargetTable, Ord(ATask.ColorRange = AVCOL_RANGE_JPEG), 0, 1 SHL 16, 1 SHL 16);
+  end;
+  if Result < 0 then
+  begin
+    sws_freeContext(FContext);
+    FContext:=nil;
+  end;
+end;
+
+function TFFmpegScaleContext.ScaleInto(ASource, ADestination: PAVFrame; const ATask: TFFmpegScaleTask): Integer;
+begin
+  if NOT Assigned(ASource) OR NOT Assigned(ASource.data[0]) OR NOT Assigned(ADestination) OR NOT Assigned(ADestination.data[0]) then
+    Exit(AVERROR_EINVAL);
+  Result:=Open(ATask);
+  if Result < 0 then
+    Exit;
+  Result:=sws_scale(FContext, @ASource.data[0], @ASource.linesize[0], 0, ASource.height, @ADestination.data[0], @ADestination.linesize[0]);
+  if Result = ATask.Height then
+    Result:=0
+  else
+  if Result >= 0 then
+    Result:=AVERROR_EINVAL;
+end;
+
+function TFFmpegScaleContext.Scale(ASource: PAVFrame; const ATask: TFFmpegScaleTask; out ADestination: PAVFrame): Integer;
+var
+  Frame: PAVFrame;
   BufferSize: Integer;
 begin
-  Result:=AVERROR_EINVAL;
   ADestination:=nil;
-  if NOT Assigned(ASource) OR (ASource.width <= 0) OR (ASource.height <= 0) OR (AWidth <= 0) OR (AHeight <= 0) OR NOT Assigned(ASource.data[0]) then
-    Exit;
-
-  // Bound this convenience allocator; callers requiring larger frames can use the raw API.
-  if (Int64(ASource.width) * ASource.height > 67108864) OR (Int64(AWidth) * AHeight > 67108864) then
-    Exit;
-  if (sws_isSupportedInput(TAVPixelFormat(ASource.format)) <= 0) OR (sws_isSupportedOutput(AFormat) <= 0) then
+  Result:=Open(ATask);
+  if Result < 0 then
     Exit;
 
   // av_frame_get_buffer can pad both dimensions, not just each row's byte
   // count. Include a conservative bound plus per-plane padding before allocation.
-  BufferSize:=av_image_get_buffer_size(AFormat, (AWidth + 31) AND NOT 31, (AHeight + 31) AND NOT 31, 32);
+  BufferSize:=av_image_get_buffer_size(ATask.Format, (ATask.Width + 31) AND NOT 31, (ATask.Height + 31) AND NOT 31, 32);
   if BufferSize < 0 then
     Exit(BufferSize);
   if BufferSize > 256 * 1024 * 1024 - 4096 then
-    Exit;
+    Exit(AVERROR_EINVAL);
 
-  if ATagged then
-    Context:=OpenTagged(ASource, AWidth, AHeight, AFormat, ARange, AFlags)
-  else
-    Context:=sws_getContext(ASource.width, ASource.height, TAVPixelFormat(ASource.format), AWidth, AHeight, AFormat, AFlags, nil, nil, nil);
-  if NOT Assigned(Context) then
+  Frame:=av_frame_alloc;
+  if NOT Assigned(Frame) then
     Exit(AVERROR_ENOMEM);
-
-  Frame:=nil;
-
   try
-    if AFormat IN [AV_PIX_FMT_RGB24, AV_PIX_FMT_BGR24, AV_PIX_FMT_BGRA, AV_PIX_FMT_RGBA] then
-    begin
-      SourceRange:=Ord(ASource.color_range = AVCOL_RANGE_JPEG);
-      Result:=sws_setColorspaceDetails(Context, Coefficients(ASource.colorspace), SourceRange,
-        Coefficients(ASource.colorspace), 1, 0, 1 SHL 16, 1 SHL 16);
-      if Result < 0 then
-        Exit;
-    end else
-    if ATagged then
-    begin
-      Description:=av_pix_fmt_desc_get(TAVPixelFormat(ASource.format));
-      TargetTable:=Coefficients(AMatrix);
-      SourceTable:=TargetTable;
-      SourceRange:=1;
-      if (Description.flags AND AV_PIX_FMT_FLAG_RGB) = 0 then
-      begin
-        SourceRange:=Ord(ASource.color_range = AVCOL_RANGE_JPEG);
-        // Without a name on both sides there is nothing to convert between.
-        if (ASource.colorspace <> AVCOL_SPC_UNSPECIFIED) AND (AMatrix <> AVCOL_SPC_UNSPECIFIED) then
-          SourceTable:=Coefficients(ASource.colorspace);
-      end;
-      Result:=sws_setColorspaceDetails(Context, SourceTable, SourceRange, TargetTable, Ord(ARange = AVCOL_RANGE_JPEG), 0, 1 SHL 16, 1 SHL 16);
-      if Result < 0 then
-        Exit;
-    end;
-
-    Frame:=av_frame_alloc;
-    if NOT Assigned(Frame) then
-      Exit(AVERROR_ENOMEM);
-
-    Frame.width:=AWidth;
-    Frame.height:=AHeight;
-    Frame.format:=Ord(AFormat);
+    Frame.width:=ATask.Width;
+    Frame.height:=ATask.Height;
+    Frame.format:=Ord(ATask.Format);
     Result:=av_frame_get_buffer(Frame, 32);
     if Result < 0 then
       Exit;
-
-    Rows:=sws_scale(Context, @ASource.data[0], @ASource.linesize[0], 0, ASource.height, @Frame.data[0], @Frame.linesize[0]);
-    if Rows <> AHeight then
-    begin
-      Result:=AVERROR_EINVAL;
-      if Rows < 0 then
-        Result:=Rows;
+    Result:=ScaleInto(ASource, Frame, ATask);
+    if Result < 0 then
       Exit;
-    end;
 
     // Preserve timing, but not source color-space tags that may no longer describe RGB output.
     Frame.pts:=ASource.pts;
     Frame.duration:=ASource.duration;
     Frame.sample_aspect_ratio.num:=1;
     Frame.sample_aspect_ratio.den:=1;
-    if AFormat IN [AV_PIX_FMT_RGB24, AV_PIX_FMT_BGR24, AV_PIX_FMT_BGRA, AV_PIX_FMT_RGBA] then
+    if IsPackedRGB(ATask.Format) then
     begin
       Frame.colorspace:=AVCOL_SPC_RGB;
       Frame.color_range:=AVCOL_RANGE_JPEG;
@@ -193,10 +292,10 @@ begin
       Frame.color_trc:=ASource.color_trc;
     end;
 
-    if ATagged then
+    if ATask.Tagged then
     begin
-      Frame.colorspace:=AMatrix;
-      Frame.color_range:=ARange;
+      Frame.colorspace:=ATask.Matrix;
+      Frame.color_range:=ATask.ColorRange;
       Frame.color_primaries:=ASource.color_primaries;
       Frame.color_trc:=ASource.color_trc;
       Frame.chroma_location:=ASource.chroma_location;
@@ -204,11 +303,8 @@ begin
 
     ADestination:=Frame;
     Frame:=nil;
-
-    Result:=0;
   finally
     av_frame_free(@Frame);
-    sws_freeContext(Context);
   end;
 end;
 

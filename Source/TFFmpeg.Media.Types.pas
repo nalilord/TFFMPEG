@@ -27,6 +27,9 @@ type
     mpfYUV444P10, mpfNV12, mpfP010, mpfNative);
   TMediaSampleFormat = (msfUnknown, msfS16, msfFloat32);
   TMediaReadStatus = (mrsSample, mrsEndOfInput, mrsTimedOut, mrsCancelled);
+  // The answer of a processing step: something was delivered, more input is
+  // needed first, or everything has been delivered.
+  TMediaStepStatus = (mssOutput, mssNeedsInput, mssEnd);
   TMediaFit = (mfFit, mfFill, mfStretch);
   TMediaOptionScope = (mosDemuxer, mosDecoder, mosEncoder, mosMuxer, mosDevice, mosProtocol);
   TMediaStrings = Array of String;

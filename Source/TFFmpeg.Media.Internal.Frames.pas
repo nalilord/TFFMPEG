@@ -9,6 +9,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   libavutil_frame,
+  libavutil_pixfmt,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Frames;
@@ -21,6 +22,13 @@ function CreateAudioCopy(const ABytes: TBytes; ASampleCount, ASampleRate: Intege
 // Transfers an already converted, independently owned native frame on success.
 function TakeVideoFrame(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer;
   AFormatChanged: Boolean): IMediaVideoFrame;
+// The same with exact times, of which Timestamp and Duration are the rounded values.
+function TakePicture(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; ADurationTicks: Int64; const ATimeBase: TMediaRate;
+  AStreamIndex: Integer; AFormatChanged: Boolean): IMediaPicture;
+function OpenPicture(const AFrame: IMediaVideoFrame): IMediaPicture;
+function LayOutPlanes(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer; ARowAlignment: Integer): TMediaPicturePlanes;
+// Count, rows and bytes per row, without addresses and strides.
+function DescribePlanes(AFormat: TAVPixelFormat; AWidth, AHeight: Integer): TMediaPicturePlanes;
 function CreateColorCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
   const AColor: TMediaNativeColor; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
 // Caller owns the returned native header/reference. If backing bytes are returned,
@@ -35,7 +43,8 @@ implementation
 
 uses
   libavutil_imgutils,
-  libavutil_pixfmt,
+  libavutil_pixdesc,
+  TFFmpeg.Utils,
   TFFmpeg.Media.Errors;
 
 type
@@ -44,7 +53,7 @@ type
     function BorrowNativeFrame: PAVFrame;
   end;
 
-  TMediaNativeVideo = class(TInterfacedObject, IMediaSample, IMediaVideoFrame, IMediaNativeVideo)
+  TMediaNativeVideo = class(TInterfacedObject, IMediaSample, IMediaVideoFrame, IMediaPicture, IMediaNativeVideo)
   private
     FFrame: PAVFrame;
     FTimestamp: TMediaTime;
@@ -54,6 +63,9 @@ type
     FStride: Integer;
     FSize: Integer;
     FPixelFormat: TMediaPixelFormat;
+    FTicks: TMediaOptionalInt64;
+    FDurationTicks: Int64;
+    FTimeBase: TMediaRate;
   public
     constructor Create(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean);
     destructor Destroy; override;
@@ -67,6 +79,16 @@ type
     function GetHeight: Integer;
     function GetStride: Integer;
     function GetPixelFormat: TMediaPixelFormat;
+    function GetPlanes: TMediaPicturePlanes;
+    function GetFormatName: String;
+    function GetColor: TMediaColorInfo;
+    function GetPixelAspect: TMediaRate;
+    function GetScan: TMediaScan;
+    function GetKeyframe: Boolean;
+    function GetDamaged: Boolean;
+    function GetTimeBase: TMediaRate;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    function GetDurationTicks: Int64;
     function BorrowNativeFrame: PAVFrame;
   end;
 
@@ -89,7 +111,8 @@ type
     function CopyBytes: TBytes;
   end;
 
-  TMediaOwnedVideo = class(TMediaOwnedSample, IMediaVideoFrame)
+  // Packed RGB in managed memory.
+  TMediaOwnedVideo = class(TMediaOwnedSample, IMediaVideoFrame, IMediaPicture)
   private
     FWidth: Integer;
     FHeight: Integer;
@@ -102,6 +125,16 @@ type
     function GetHeight: Integer;
     function GetStride: Integer;
     function GetPixelFormat: TMediaPixelFormat;
+    function GetPlanes: TMediaPicturePlanes;
+    function GetFormatName: String;
+    function GetColor: TMediaColorInfo;
+    function GetPixelAspect: TMediaRate;
+    function GetScan: TMediaScan;
+    function GetKeyframe: Boolean;
+    function GetDamaged: Boolean;
+    function GetTimeBase: TMediaRate;
+    function GetPresentationTicks: TMediaOptionalInt64;
+    function GetDurationTicks: Int64;
   end;
 
   TMediaOwnedAudio = class(TMediaOwnedSample, IMediaAudioBuffer)
@@ -118,6 +151,68 @@ type
     function GetSampleFormat: TMediaSampleFormat;
     function GetChannelLayout: TMediaChannelLayout;
   end;
+
+// Pictures without a time base of their own count microseconds.
+function MicrosecondBase: TMediaRate;
+begin
+  Result:=TMediaRate.Create(1, 1000000);
+end;
+
+function MicrosecondTicks(const ATime: TMediaTime): TMediaOptionalInt64;
+begin
+  Result:=TMediaOptionalInt64.Unknown;
+  if ATime.Valid then
+    Result:=TMediaOptionalInt64.Create(ATime.Microseconds, ATime.Estimated);
+end;
+
+function DescribePlanes(AFormat: TAVPixelFormat; AWidth, AHeight: Integer): TMediaPicturePlanes;
+var
+  I, WidthShift, HeightShift: Integer;
+begin
+  Result:=Default(TMediaPicturePlanes);
+  Result.PixelFormat:=PublicPixelFormat(AFormat);
+  Result.Width:=AWidth;
+  Result.Height:=AHeight;
+  Result.Count:=av_pix_fmt_count_planes(AFormat);
+  ChromaShifts(AFormat, WidthShift, HeightShift);
+  if (Result.Count < 1) OR (Result.Count > 4) OR (av_image_get_linesize(AFormat, AWidth, 0) <= 0) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Picture planes', 'The pixels of this format are not in main memory');
+  for I:=0 to Result.Count - 1 do
+  begin
+    Result.Planes[I].RowBytes:=av_image_get_linesize(AFormat, AWidth, I);
+    Result.Planes[I].Rows:=AHeight;
+    if I IN [1, 2] then
+      Result.Planes[I].Rows:=(AHeight + (1 SHL HeightShift) - 1) SHR HeightShift;
+  end;
+end;
+
+function LayOutPlanes(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer; ARowAlignment: Integer): TMediaPicturePlanes;
+var
+  I: Integer;
+  Offset: Int64;
+begin
+  if (NativePixelFormat(APixelFormat) = AV_PIX_FMT_NONE) OR (AWidth < 1) OR (AHeight < 1) OR (Int64(AWidth) * AHeight > MEDIA_MAX_PIXELS) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Picture layout', 'Valid dimensions and a named pixel format are required');
+  if (ARowAlignment < 1) OR (ARowAlignment > 4096) OR ((ARowAlignment AND (ARowAlignment - 1)) <> 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Picture layout', 'The row alignment must be a power of two up to 4096');
+  Result:=DescribePlanes(NativePixelFormat(APixelFormat), AWidth, AHeight);
+  Offset:=0;
+  for I:=0 to Result.Count - 1 do
+  begin
+    Result.Planes[I].Stride:=(Result.Planes[I].RowBytes + ARowAlignment - 1) AND NOT (ARowAlignment - 1);
+    if Assigned(AData) then
+      Result.Planes[I].Data:=PByte(AData) + Offset;
+    Inc(Offset, Int64(Result.Planes[I].Stride) * Result.Planes[I].Rows);
+  end;
+end;
+
+function OpenPicture(const AFrame: IMediaVideoFrame): IMediaPicture;
+begin
+  if NOT Assigned(AFrame) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open picture', 'A video frame is required');
+  if NOT Supports(AFrame, IMediaPicture, Result) then
+    Result:=RetimeVideo(AFrame, AFrame.Timestamp, AFrame.Duration, AFrame.StreamIndex) AS IMediaPicture;
+end;
 
 constructor TMediaNativeVideo.Create(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime;
   AStreamIndex: Integer; AFormatChanged: Boolean);
@@ -140,6 +235,10 @@ begin
   FDuration:=ADuration;
   FStreamIndex:=AStreamIndex;
   FFormatChanged:=AFormatChanged;
+  FTimeBase:=MicrosecondBase;
+  FTicks:=MicrosecondTicks(ATimestamp);
+  if ADuration.Valid then
+    FDurationTicks:=ADuration.Microseconds;
   FFrame:=AFrame;
   AFrame:=nil;
 end;
@@ -203,6 +302,93 @@ end;
 function TMediaNativeVideo.GetPixelFormat: TMediaPixelFormat;
 begin
   Result:=FPixelFormat;
+end;
+
+function TMediaNativeVideo.GetPlanes: TMediaPicturePlanes;
+var
+  I: Integer;
+begin
+  Result:=DescribePlanes(TAVPixelFormat(FFrame.format), FFrame.width, FFrame.height);
+  for I:=0 to Result.Count - 1 do
+  begin
+    Result.Planes[I].Data:=FFrame.data[I];
+    Result.Planes[I].Stride:=FFrame.linesize[I];
+  end;
+end;
+
+function TMediaNativeVideo.GetFormatName: String;
+begin
+  Result:=UTF8PtrToString(av_get_pix_fmt_name(TAVPixelFormat(FFrame.format)));
+end;
+
+function TMediaNativeVideo.GetColor: TMediaColorInfo;
+begin
+  Result:=PublicColor(FFrame);
+end;
+
+function TMediaNativeVideo.GetPixelAspect: TMediaRate;
+begin
+  Result:=TMediaRate.Unknown;
+  if (FFrame.sample_aspect_ratio.num > 0) AND (FFrame.sample_aspect_ratio.den > 0) then
+    Result:=TMediaRate.Create(FFrame.sample_aspect_ratio.num, FFrame.sample_aspect_ratio.den);
+end;
+
+function TMediaNativeVideo.GetScan: TMediaScan;
+begin
+  Result:=mscProgressive;
+  if (FFrame.flags AND AV_FRAME_FLAG_INTERLACED) = 0 then
+    Exit;
+  Result:=mscBottomFieldFirst;
+  if (FFrame.flags AND AV_FRAME_FLAG_TOP_FIELD_FIRST) <> 0 then
+    Result:=mscTopFieldFirst;
+end;
+
+function TMediaNativeVideo.GetKeyframe: Boolean;
+begin
+  Result:=(FFrame.flags AND AV_FRAME_FLAG_KEY) <> 0;
+end;
+
+function TMediaNativeVideo.GetDamaged: Boolean;
+begin
+  Result:=(FFrame.decode_error_flags <> 0) OR ((FFrame.flags AND AV_FRAME_FLAG_CORRUPT) <> 0);
+end;
+
+function TMediaNativeVideo.GetTimeBase: TMediaRate;
+begin
+  Result:=FTimeBase;
+end;
+
+function TMediaNativeVideo.GetPresentationTicks: TMediaOptionalInt64;
+begin
+  Result:=FTicks;
+end;
+
+function TMediaNativeVideo.GetDurationTicks: Int64;
+begin
+  Result:=FDurationTicks;
+end;
+
+function TakePicture(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; ADurationTicks: Int64; const ATimeBase: TMediaRate;
+  AStreamIndex: Integer; AFormatChanged: Boolean): IMediaPicture;
+var
+  Picture: TMediaNativeVideo;
+  Time, Duration: TMediaTime;
+begin
+  if NOT ATimeBase.Known then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Take video', 'A time base is required');
+  Time:=TMediaTime.Unknown;
+  if ATicks.Known then
+    Time:=TMediaTime.FromTicks(ATicks.Value, ATimeBase, ATicks.Estimated);
+  Duration:=TMediaTime.Unknown;
+  if ADurationTicks > 0 then
+    Duration:=TMediaTime.FromTicks(ADurationTicks, ATimeBase);
+  Picture:=TMediaNativeVideo.Create(AFrame, Time, Duration, AStreamIndex, AFormatChanged);
+  Result:=Picture;
+  Picture.FTimeBase:=ATimeBase;
+  Picture.FTicks:=ATicks;
+  Picture.FDurationTicks:=0;
+  if ADurationTicks > 0 then
+    Picture.FDurationTicks:=ADurationTicks;
 end;
 
 function TakeVideoFrame(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer;
@@ -297,6 +483,58 @@ end;
 function TMediaOwnedVideo.GetPixelFormat: TMediaPixelFormat;
 begin
   Result:=FPixelFormat;
+end;
+
+function TMediaOwnedVideo.GetPlanes: TMediaPicturePlanes;
+begin
+  Result:=DescribePlanes(NativePixelFormat(FPixelFormat), FWidth, FHeight);
+  Result.Planes[0].Data:=@FBytes[0];
+  Result.Planes[0].Stride:=FStride;
+end;
+
+function TMediaOwnedVideo.GetFormatName: String;
+begin
+  Result:=UTF8PtrToString(av_get_pix_fmt_name(NativePixelFormat(FPixelFormat)));
+end;
+
+function TMediaOwnedVideo.GetColor: TMediaColorInfo;
+begin
+  Result:=TMediaColorInfo.Create('gbr', 'bt709', 'iec61966-2-1', 'pc');
+end;
+
+function TMediaOwnedVideo.GetPixelAspect: TMediaRate;
+begin
+  Result:=TMediaRate.Unknown;
+end;
+
+function TMediaOwnedVideo.GetScan: TMediaScan;
+begin
+  Result:=mscProgressive;
+end;
+
+function TMediaOwnedVideo.GetKeyframe: Boolean;
+begin
+  Result:=False;
+end;
+
+function TMediaOwnedVideo.GetDamaged: Boolean;
+begin
+  Result:=False;
+end;
+
+function TMediaOwnedVideo.GetTimeBase: TMediaRate;
+begin
+  Result:=MicrosecondBase;
+end;
+
+function TMediaOwnedVideo.GetPresentationTicks: TMediaOptionalInt64;
+begin
+  Result:=MicrosecondTicks(FTimestamp);
+end;
+
+function TMediaOwnedVideo.GetDurationTicks: Int64;
+begin
+  Result:=0;
 end;
 
 constructor TMediaOwnedAudio.Create(const ABytes: TBytes; ASampleCount, ASampleRate: Integer; ASampleFormat: TMediaSampleFormat;

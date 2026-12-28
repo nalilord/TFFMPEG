@@ -34,6 +34,7 @@ function IsHDR(ATransfer: TAVColorTransferCharacteristic): Boolean;
 // Empty names select BT.601 in limited range; "unknown" stays unspecified.
 function NativeColor(const AColor: TMediaColorInfo): TMediaNativeColor;
 procedure TagFrame(AFrame: PAVFrame; const AColor: TMediaNativeColor);
+function PublicColor(AFrame: PAVFrame): TMediaColorInfo;
 
 implementation
 
@@ -44,6 +45,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   libavutil_pixdesc,
+  TFFmpeg.Utils,
   TFFmpeg.Media.Errors;
 
 function NativePixelFormat(AFormat: TMediaPixelFormat): TAVPixelFormat;
@@ -203,6 +205,16 @@ begin
   AFrame.color_primaries:=AColor.Primaries;
   AFrame.color_trc:=AColor.Transfer;
   AFrame.chroma_location:=AColor.ChromaLocation;
+end;
+
+function PublicColor(AFrame: PAVFrame): TMediaColorInfo;
+begin
+  Result:=Default(TMediaColorInfo);
+  Result.Matrix:=UTF8PtrToString(av_color_space_name(AFrame.colorspace));
+  Result.RangeName:=UTF8PtrToString(av_color_range_name(AFrame.color_range));
+  Result.Primaries:=UTF8PtrToString(av_color_primaries_name(AFrame.color_primaries));
+  Result.Transfer:=UTF8PtrToString(av_color_transfer_name(AFrame.color_trc));
+  Result.ChromaLocation:=UTF8PtrToString(av_chroma_location_name(AFrame.chroma_location));
 end;
 
 end.

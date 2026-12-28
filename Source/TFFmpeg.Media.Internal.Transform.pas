@@ -1,0 +1,282 @@
+unit TFFmpeg.Media.Internal.Transform;
+
+interface
+
+uses
+  TFFmpeg.Media.Transform;
+
+function OpenVideoConverter(const ASettings: TMediaVideoConverterSettings): IMediaVideoConverter;
+
+implementation
+
+uses
+{$IFDEF FPC}
+  SysUtils,
+{$ELSE}
+  System.SysUtils,
+{$ENDIF}
+  libavutil_error,
+  libavutil_frame,
+  libavutil_imgutils,
+  libavutil_pixfmt,
+  libavutil_rational,
+  libswscale,
+  TFFmpeg.Utils,
+  TFFmpeg.VideoScaler,
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Internal.FloatGuard,
+  TFFmpeg.Media.Internal.Frames,
+  TFFmpeg.Media.Internal.Pixels;
+
+const
+  // The most that FFmpeg's scaler writes at once.
+  WRITE_BYTES = 64;
+
+type
+  TVideoConverterSession = class(TInterfacedObject, IMediaVideoConverter)
+  private
+    FSettings: TMediaVideoConverterSettings;
+    FColor: TMediaNativeColor;
+    FFlags: Integer;
+    FScaler: TFFmpegScaleContext;
+    // Holds pictures whose rows FFmpeg would write past.
+    FScratch: PAVFrame;
+    function Reference(const AFrame: IMediaVideoFrame; out ABacking: TBytes): PAVFrame;
+    function CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat): TFFmpegScaleTask;
+    procedure PrepareScratch(AWidth, AHeight: Integer; AFormat: TAVPixelFormat);
+    procedure Scale(ASource, ATarget: PAVFrame; const ATask: TFFmpegScaleTask);
+  public
+    constructor Create(const ASettings: TMediaVideoConverterSettings);
+    destructor Destroy; override;
+    function Convert(const AFrame: IMediaVideoFrame): IMediaPicture;
+    procedure ConvertInto(const AFrame: IMediaVideoFrame; const ATarget: TMediaPicturePlanes);
+  end;
+
+function OpenVideoConverter(const ASettings: TMediaVideoConverterSettings): IMediaVideoConverter;
+begin
+  Result:=TVideoConverterSession.Create(ASettings);
+end;
+
+procedure CheckScaled(ACode: Integer);
+begin
+  if ACode = AVERROR_EINVAL then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Convert picture', 'FFmpeg cannot convert between these picture formats', ACode);
+  if ACode < 0 then
+    raise EFFmpegMediaError.Create(mecDecode, 'Convert picture', FFmpegErrorText(ACode), ACode);
+end;
+
+// Whether scaling would change nothing.
+function Fits(const ATask: TFFmpegScaleTask): Boolean;
+begin
+  Result:=(ATask.SourceWidth = ATask.Width) AND (ATask.SourceHeight = ATask.Height) AND (ATask.SourceFormat = Ord(ATask.Format)) AND
+    (NOT ATask.Tagged OR ((ATask.SourceMatrix = ATask.Matrix) AND (ATask.SourceFullRange = (ATask.ColorRange = AVCOL_RANGE_JPEG))));
+end;
+
+constructor TVideoConverterSession.Create(const ASettings: TMediaVideoConverterSettings);
+begin
+  inherited Create;
+  ASettings.Validate;
+  FSettings:=ASettings;
+  FColor:=NativeColor(ASettings.Color);
+  case ASettings.Scaling of
+    mslBilinear: FFlags:=SWS_BILINEAR;
+    mslBicubic: FFlags:=SWS_BICUBIC;
+    mslLanczos: FFlags:=SWS_LANCZOS;
+    else FFlags:=SWS_AREA;
+  end;
+  FScaler:=TFFmpegScaleContext.Create;
+end;
+
+destructor TVideoConverterSession.Destroy;
+begin
+  FScaler.Free;
+  av_frame_free(@FScratch);
+  inherited Destroy;
+end;
+
+function TVideoConverterSession.Reference(const AFrame: IMediaVideoFrame; out ABacking: TBytes): PAVFrame;
+var
+  FullRange: Boolean;
+begin
+  Result:=ReferenceVideo(AFrame, ABacking);
+  Result.format:=Ord(ModernFormat(TAVPixelFormat(Result.format), FullRange));
+  if FullRange then
+    Result.color_range:=AVCOL_RANGE_JPEG;
+end;
+
+function TVideoConverterSession.CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat): TFFmpegScaleTask;
+var
+  Tagged: Boolean;
+  Matrix: TAVColorSpace;
+  ColorRange: TAVColorRange;
+begin
+  Tagged:=IsYUVFormat(AFormat);
+  Matrix:=ASource.colorspace;
+  ColorRange:=ASource.color_range;
+  if NOT IsYUVFormat(TAVPixelFormat(ASource.format)) then
+  begin
+    Matrix:=AVCOL_SPC_SMPTE170M;
+    ColorRange:=AVCOL_RANGE_MPEG;
+  end else
+  if NOT Tagged then
+  begin
+    if IsHDR(ASource.color_trc) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Convert picture', 'HDR to SDR conversion requires tone mapping, which is unsupported');
+    if NOT (ASource.colorspace IN [AVCOL_SPC_RGB, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_FCC, AVCOL_SPC_BT470BG,
+      AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Convert picture', 'Unsupported source color matrix');
+  end;
+  if FSettings.Color.Matrix <> '' then
+    Matrix:=FColor.Matrix;
+  if FSettings.Color.RangeName <> '' then
+    ColorRange:=FColor.ColorRange;
+  Result:=TFFmpegScaleContext.CreateTask(ASource, AWidth, AHeight, AFormat, Tagged, Matrix, ColorRange, FFlags);
+end;
+
+procedure TVideoConverterSession.Scale(ASource, ATarget: PAVFrame; const ATask: TFFmpegScaleTask);
+var
+  Guard: TMediaFloatGuard;
+  Code: Integer;
+begin
+  Guard.Enter;
+  try
+    Code:=FScaler.ScaleInto(ASource, ATarget, ATask);
+  finally
+    Guard.Leave;
+  end;
+  CheckScaled(Code);
+end;
+
+function TVideoConverterSession.Convert(const AFrame: IMediaVideoFrame): IMediaPicture;
+var
+  Source, Target: PAVFrame;
+  Backing: TBytes;
+  Picture: IMediaPicture;
+  Task: TFFmpegScaleTask;
+  Guard: TMediaFloatGuard;
+  Format: TAVPixelFormat;
+  Width, Height, Code: Integer;
+begin
+  Picture:=OpenPicture(AFrame);
+  Target:=nil;
+  Source:=Reference(Picture, Backing);
+  try
+    Format:=NativePixelFormat(FSettings.PixelFormat);
+    if FSettings.PixelFormat = mpfNative then
+      Format:=TAVPixelFormat(Source.format);
+    Width:=FSettings.Width;
+    Height:=FSettings.Height;
+    if Width = 0 then
+    begin
+      Width:=Source.width;
+      Height:=Source.height;
+    end;
+    Task:=CreateTask(Source, Width, Height, Format);
+    if Fits(Task) then
+      Exit(Picture);
+
+    Guard.Enter;
+    try
+      Code:=FScaler.Scale(Source, Task, Target);
+    finally
+      Guard.Leave;
+    end;
+    CheckScaled(Code);
+    Target.sample_aspect_ratio:=Default(TAVRational);
+    if (Source.sample_aspect_ratio.num > 0) AND (Source.sample_aspect_ratio.den > 0) then
+      av_reduce(@Target.sample_aspect_ratio.num, @Target.sample_aspect_ratio.den,
+        Int64(Source.sample_aspect_ratio.num) * Source.width * Height, Int64(Source.sample_aspect_ratio.den) * Source.height * Width, 1 SHL 30);
+    Target.flags:=Source.flags;
+    // Fields do not survive a change of the height.
+    if Height <> Source.height then
+      Target.flags:=Target.flags AND NOT (AV_FRAME_FLAG_INTERLACED OR AV_FRAME_FLAG_TOP_FIELD_FIRST);
+    Target.decode_error_flags:=Source.decode_error_flags;
+    if Task.Tagged then
+    begin
+      if Target.color_primaries = AVCOL_PRI_UNSPECIFIED then
+        Target.color_primaries:=FColor.Primaries;
+      if Target.color_trc = AVCOL_TRC_UNSPECIFIED then
+        Target.color_trc:=FColor.Transfer;
+    end;
+    Result:=TakePicture(Target, Picture.PresentationTicks, Picture.DurationTicks, Picture.TimeBase, Picture.StreamIndex, Picture.FormatChanged);
+  finally
+    av_frame_free(@Target);
+    av_frame_free(@Source);
+  end;
+end;
+
+procedure TVideoConverterSession.PrepareScratch(AWidth, AHeight: Integer; AFormat: TAVPixelFormat);
+begin
+  if Assigned(FScratch) AND (FScratch.width = AWidth) AND (FScratch.height = AHeight) AND (FScratch.format = Ord(AFormat)) then
+    Exit;
+  av_frame_free(@FScratch);
+  FScratch:=av_frame_alloc;
+  if Assigned(FScratch) then
+  begin
+    FScratch.width:=AWidth;
+    FScratch.height:=AHeight;
+    FScratch.format:=Ord(AFormat);
+    if av_frame_get_buffer(FScratch, 0) >= 0 then
+      Exit;
+    av_frame_free(@FScratch);
+  end;
+  raise EFFmpegMediaError.Create(mecDecode, 'Convert picture', 'Cannot allocate picture');
+end;
+
+procedure TVideoConverterSession.ConvertInto(const AFrame: IMediaVideoFrame; const ATarget: TMediaPicturePlanes);
+var
+  Source, Target: PAVFrame;
+  Backing: TBytes;
+  Task: TFFmpegScaleTask;
+  Expected: TMediaPicturePlanes;
+  Format: TAVPixelFormat;
+  Direct: Boolean;
+  I: Integer;
+begin
+  Expected:=LayOutPlanes(ATarget.PixelFormat, ATarget.Width, ATarget.Height, nil, 1);
+  Direct:=ATarget.Count = Expected.Count;
+  for I:=0 to Expected.Count - 1 do
+    if (ATarget.Count <> Expected.Count) OR NOT Assigned(ATarget.Planes[I].Data) OR (ATarget.Planes[I].Rows < Expected.Planes[I].Rows) OR
+      (ATarget.Planes[I].RowBytes < Expected.Planes[I].RowBytes) OR (Abs(Int64(ATarget.Planes[I].Stride)) < Expected.Planes[I].RowBytes) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Convert picture', 'The target planes do not hold a picture of this size and format')
+    else
+      Direct:=Direct AND (Expected.Planes[I].RowBytes MOD WRITE_BYTES = 0);
+  Format:=NativePixelFormat(ATarget.PixelFormat);
+
+  Target:=nil;
+  Source:=Reference(AFrame, Backing);
+  try
+    // Only describes the caller's memory; there is no buffer to free with it.
+    Target:=av_frame_alloc;
+    if NOT Assigned(Target) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Convert picture', 'Cannot allocate picture');
+    Target.width:=ATarget.Width;
+    Target.height:=ATarget.Height;
+    Target.format:=Ord(Format);
+    for I:=0 to Expected.Count - 1 do
+    begin
+      Target.data[I]:=ATarget.Planes[I].Data;
+      Target.linesize[I]:=ATarget.Planes[I].Stride;
+    end;
+
+    Task:=CreateTask(Source, ATarget.Width, ATarget.Height, Format);
+    if Fits(Task) then
+      av_image_copy(@Target.data[0], @Target.linesize[0], @Source.data[0], @Source.linesize[0], Format, Target.width, Target.height)
+    else
+    if Direct then
+      Scale(Source, Target, Task)
+    else
+    begin
+      PrepareScratch(Target.width, Target.height, Format);
+      Scale(Source, FScratch, Task);
+      av_image_copy(@Target.data[0], @Target.linesize[0], @FScratch.data[0], @FScratch.linesize[0], Format, Target.width, Target.height);
+    end;
+  finally
+    av_frame_free(@Target);
+    av_frame_free(@Source);
+  end;
+end;
+
+end.

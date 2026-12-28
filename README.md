@@ -657,6 +657,42 @@ Service.AddTrack(Audio, 257, 'eng');
 FFmpeg writes the tables. It assigns PMT PIDs in program order, uses one service type
 for all services, and offers no EIT or custom descriptors.
 
+### Decode and convert inside your own player or graph
+
+Programs with their own threads, clock and queues can drive each step themselves.
+Nothing here starts a thread of its own, except the codec threads you allow:
+
+```pascal
+Packets:=TMediaPacketReader.OpenFile('movie.mp4');
+Decoder:=TMediaDecoder.CreateVideo(Packets.Formats[VideoIndex]);
+Converter:=TMediaTransform.CreateVideo(mpfBGRA32, 1280, 720);
+
+repeat
+  case Decoder.Receive(Picture) of
+    mssOutput:
+      if WorthShowing(Picture.Timestamp) then          // before the costly part
+        Converter.ConvertInto(Picture, TMediaFrames.Layout(mpfBGRA32, 1280, 720, Surface));
+    mssNeedsInput:
+      if NOT NextVideoPacket(Packet) then
+        Decoder.Finish
+      else
+        while NOT Decoder.Submit(Packet) do
+          Drain(Decoder);                              // take the pictures first
+    mssEnd: Break;
+  end;
+until False;
+```
+
+`Convert` returns a new picture instead, or the same one when it already fits.
+Every frame is an `IMediaPicture` through `TMediaFrames.Picture`: `Planes` gives the
+addresses and strides, valid for as long as you hold the picture, and
+`PresentationTicks` with `TimeBase` the exact time. Settings choose the decoder,
+its threads and pictures to skip.
+
+To mix this with your own FFmpeg calls, `TFFmpeg.Media.Interop` turns pictures,
+packets and track formats into `PAVFrame`, `PAVPacket` and `PAVCodecParameters`
+and back without copying the data. Only pictures can be decoded this way so far.
+
 ### Read streams and select frames
 
 Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.
@@ -791,6 +827,7 @@ see the lower-level example before mixing APIs.
 | --- | --- |
 | **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
 | **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
+| **FPC 3.2.2 / Win64** | The pipeline test (`MediaPipelineSmoke`) runs; the others are only compiled |
 | **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
 | **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 
