@@ -20,6 +20,12 @@ type
 function NativePixelFormat(AFormat: TMediaPixelFormat): TAVPixelFormat;
 // mpfNative for every layout without a public name.
 function PublicPixelFormat(AFormat: TAVPixelFormat): TMediaPixelFormat;
+// Of one packed RGB plane; zero for all other formats.
+function RGBPixelBytes(AFormat: TMediaPixelFormat): Integer;
+// A named format that is not RGB.
+function IsNamedYUV(AFormat: TMediaPixelFormat): Boolean;
+// NativeColor with the format's own default: gray is full range.
+function PictureColor(AFormat: TMediaPixelFormat; const AColor: TMediaColorInfo): TMediaNativeColor;
 // The format without FFmpeg's obsolete way of marking full range.
 function ModernFormat(AFormat: TAVPixelFormat; out AFullRange: Boolean): TAVPixelFormat;
 function IsYUVFormat(AFormat: TAVPixelFormat): Boolean;
@@ -61,16 +67,40 @@ begin
     mpfYUV444P10: Result:=AV_PIX_FMT_YUV444P10LE;
     mpfNV12: Result:=AV_PIX_FMT_NV12;
     mpfP010: Result:=AV_PIX_FMT_P010LE;
+    mpfRGBA32: Result:=AV_PIX_FMT_RGBA;
+    mpfBGR24: Result:=AV_PIX_FMT_BGR24;
+    mpfARGB32: Result:=AV_PIX_FMT_ARGB;
+    mpfABGR32: Result:=AV_PIX_FMT_ABGR;
+    mpfNV21: Result:=AV_PIX_FMT_NV21;
+    mpfYUYV422: Result:=AV_PIX_FMT_YUYV422;
+    mpfUYVY422: Result:=AV_PIX_FMT_UYVY422;
+    mpfGray8: Result:=AV_PIX_FMT_GRAY8;
     else Result:=AV_PIX_FMT_NONE;
   end;
 end;
 
 function PublicPixelFormat(AFormat: TAVPixelFormat): TMediaPixelFormat;
 begin
-  for Result:=mpfRGB24 to mpfP010 do
-    if NativePixelFormat(Result) = AFormat then
-      Exit;
   Result:=mpfNative;
+  if AFormat <> AV_PIX_FMT_NONE then
+    for Result:=mpfRGB24 to High(TMediaPixelFormat) do
+      if NativePixelFormat(Result) = AFormat then
+        Exit;
+  Result:=mpfNative;
+end;
+
+function RGBPixelBytes(AFormat: TMediaPixelFormat): Integer;
+begin
+  case AFormat of
+    mpfRGB24, mpfBGR24: Result:=3;
+    mpfBGRA32, mpfRGBA32, mpfARGB32, mpfABGR32: Result:=4;
+    else Result:=0;
+  end;
+end;
+
+function IsNamedYUV(AFormat: TMediaPixelFormat): Boolean;
+begin
+  Result:=(NativePixelFormat(AFormat) <> AV_PIX_FMT_NONE) AND (RGBPixelBytes(AFormat) = 0);
 end;
 
 function ModernFormat(AFormat: TAVPixelFormat; out AFullRange: Boolean): TAVPixelFormat;
@@ -196,6 +226,13 @@ begin
     Result.ChromaLocation:=TAVChromaLocation(CheckedName(av_chroma_location_from_name(PAnsiChar(AnsiString(AColor.ChromaLocation))), AColor.ChromaLocation));
   if Result.Matrix = AVCOL_SPC_RGB then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Video color', 'YUV video needs a YUV matrix');
+end;
+
+function PictureColor(AFormat: TMediaPixelFormat; const AColor: TMediaColorInfo): TMediaNativeColor;
+begin
+  Result:=NativeColor(AColor);
+  if (AFormat = mpfGray8) AND (AColor.RangeName = '') then
+    Result.ColorRange:=AVCOL_RANGE_JPEG;
 end;
 
 procedure TagFrame(AFrame: PAVFrame; const AColor: TMediaNativeColor);

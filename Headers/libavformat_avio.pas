@@ -83,6 +83,8 @@ const
   AVIO_SEEKABLE_TIME   = (1 shl 1);
 
 type
+  TAVULong = {$IFDEF MSWINDOWS}LongWord{$ELSE}NativeUInt{$ENDIF};
+
 (**
  * Callback for checking whether to abort blocking functions.
  * AVERROR_EXIT is returned in this case by the interrupted
@@ -288,10 +290,10 @@ type
     max_packet_size: Integer;
     min_packet_size: Integer; (**< Try to buffer at least this amount of data
                                  before flushing it. *)
-    // unsigned long -> LongWord, 32bits in Win64, 64bits in POSIX64
-    checksum: LongWord;
+    // unsigned long: 32 bits on Windows, pointer size elsewhere
+    checksum: TAVULong;
     checksum_ptr: PByte;
-    update_checksum: function(checksum: LongWord; const buf: PByte; size: Cardinal): LongWord; cdecl;
+    update_checksum: function(checksum: TAVULong; const buf: PByte; size: Cardinal): TAVULong; cdecl;
     (**
      * Pause or resume playback for network streaming protocols - e.g. MMS.
      *)

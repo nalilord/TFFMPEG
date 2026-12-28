@@ -76,6 +76,7 @@ uses
   System.SysUtils,
 {$ENDIF}
   libavformat_avio,
+  libavutil_error,
   libavutil_opt,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
@@ -105,6 +106,13 @@ begin
     10053, 10054, 10058: Result:='The sender closed the connection';
     10061: Result:='The sender refused the connection';
     138, 10060: Result:='The sender does not answer';
+  end;
+{$ELSE}
+  case ACode of
+    AVERROR_EADDRNOTAVAIL, AVERROR_EHOSTUNREACH, AVERROR_ENETUNREACH: Result:='The address cannot be reached';
+    AVERROR_ECONNABORTED, AVERROR_ECONNRESET, AVERROR_EPIPE: Result:='The sender closed the connection';
+    AVERROR_ECONNREFUSED: Result:='The sender refused the connection';
+    AVERROR_ETIMEDOUT: Result:='The sender does not answer';
   end;
 {$ENDIF}
 end;
@@ -374,6 +382,13 @@ begin
     10053, 10054, 10058: Result:='The receiver closed the connection';
     10061: Result:='The receiver refused the connection';
     138, 10060: Result:='The receiver does not answer';
+  end;
+{$ELSE}
+  case ACode of
+    AVERROR_EADDRNOTAVAIL, AVERROR_EHOSTUNREACH, AVERROR_ENETUNREACH: Result:='The address cannot be reached';
+    AVERROR_ECONNABORTED, AVERROR_ECONNRESET, AVERROR_EPIPE: Result:='The receiver closed the connection';
+    AVERROR_ECONNREFUSED: Result:='The receiver refused the connection';
+    AVERROR_ETIMEDOUT: Result:='The receiver does not answer';
   end;
 {$ENDIF}
 end;

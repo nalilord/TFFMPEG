@@ -4,6 +4,9 @@ program MediaMPEG2ConvertSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   Classes,
   SysUtils,
 {$ELSE}

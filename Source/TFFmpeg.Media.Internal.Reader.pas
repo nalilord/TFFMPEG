@@ -1008,6 +1008,8 @@ begin
         Task:=TFFmpegScaleContext.CreateTask(FFrame, FFrame.width, FFrame.height, PixelFormat, True, FFrame.colorspace, FFrame.color_range, SWS_AREA)
       else
         Task:=TFFmpegScaleContext.CreateTask(FFrame, FFrame.width, FFrame.height, PixelFormat, True, AVCOL_SPC_SMPTE170M, AVCOL_RANGE_MPEG, SWS_AREA);
+      if FSettings.PixelFormat = mpfGray8 then
+        Task.ColorRange:=AVCOL_RANGE_JPEG;
       Code:=FScaler.Scale(FFrame, Task, Converted);
       if Code < 0 then
         raise EFFmpegMediaError.Create(mecDecode, 'Convert video', FFmpegErrorText(Code), Code);

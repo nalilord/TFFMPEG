@@ -128,7 +128,9 @@ end;
 destructor TReceiver.Destroy;
 begin
   Terminate;
-  WaitFor;
+  // Free Pascal cannot wait twice on Linux.
+  if NOT Finished then
+    WaitFor;
   FData.Free;
   inherited Destroy;
 end;

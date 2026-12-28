@@ -60,6 +60,7 @@ python3 Tools/check_abi.py --arch Win64 \
 python3 Tools/check_abi.py --arch Win32 \
   --toolchain /path/to/llvm-mingw --include /path/to/win32-ffmpeg/include \
   --bds-dir /path/to/rad-studio
+python3 Tools/check_abi.py --arch Linux64 --include /path/to/linux-ffmpeg/include
 python3 Tools/check_exports.py Win64
 python3 Tools/check_exports.py Win32
 ```
@@ -69,14 +70,14 @@ C headers/configuration. Generated probes and results go under ignored `Bin/`.
 The export audit reads DLLs installed under `Runtime/Win32` and `Runtime/Win64`.
 
 The reference comparison covers 42 core record sizes, 646 named field offsets
-and 1,247 enum values on each Windows architecture. The export audit checks 820
+and 1,247 enum values on each Windows architecture and on 64-bit Linux, where clang
+and Free Pascal build the probes. The export audit checks 820
 public native imports after resolving `FF_API_*` guards. These checks cover the
 selected public declarations, not every translated record or feature. Internal
 `libavfilter_formats` and `libavformat_url` declarations are excluded from the
 public export audit and are unsupported by standard shared runtimes.
 
-Smoke-test commands and their coverage are in [README.md](README.md). Native Linux
-ABI behavior, hardware acceleration and older Windows releases require separate
+Smoke-test commands and their coverage are in [README.md](README.md). Hardware acceleration and older Windows releases require separate
 qualification for each application's supported platforms.
 
 ## Version isolation

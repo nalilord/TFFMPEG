@@ -8,6 +8,10 @@ EXTRA_FLAGS=()
 if CRT_BEGIN="$(gcc -print-file-name=crtbegin.o 2>/dev/null)" && [[ -f "$CRT_BEGIN" ]]; then
   EXTRA_FLAGS+=("-Fl$(dirname "$CRT_BEGIN")")
 fi
+# A folder with FFmpeg's shared libraries, searched before those of the system.
+if [[ -n "${FFMPEG_LIB_DIR:-}" ]]; then
+  EXTRA_FLAGS+=("-k-L$FFMPEG_LIB_DIR")
+fi
 for arg in "$@"; do
   case "$arg" in
     --no-link) EXTRA_FLAGS+=(-Cn) ;;

@@ -172,7 +172,7 @@ type
     // counted from the start; 1 packs the rows as CopyBytes does.
     class function Layout(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer;
       ARowAlignment: Integer = 1): TMediaPicturePlanes; static;
-    // Top-down RGB byte order or BGRA byte order, straight alpha; positive stride.
+    // Top-down packed RGB in any byte order, straight alpha; positive stride.
     // YUV formats take whole planes without padding, the stride of the first plane
     // and BT.601 color in limited range.
     class function CopyVideo(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
@@ -240,9 +240,9 @@ end;
 class function TMediaFrames.CopyVideo(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
   const AColor: TMediaColorInfo; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
 begin
-  if NOT (APixelFormat IN [mpfYUV420P..mpfP010]) then
+  if NOT IsNamedYUV(APixelFormat) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'Color information requires a YUV format');
-  Result:=CreateColorCopy(ABytes, AWidth, AHeight, AStride, APixelFormat, NativeColor(AColor), ATimestamp, AStreamIndex, AFormatChanged);
+  Result:=CreateColorCopy(ABytes, AWidth, AHeight, AStride, APixelFormat, PictureColor(APixelFormat, AColor), ATimestamp, AStreamIndex, AFormatChanged);
 end;
 
 class function TMediaFrames.CopyAudio(const ABytes: TBytes; ASampleCount, ASampleRate: Integer; ASampleFormat: TMediaSampleFormat;

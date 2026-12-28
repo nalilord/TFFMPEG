@@ -4,6 +4,9 @@ program MediaMPEG2CursorSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
   Classes,
 {$ELSE}

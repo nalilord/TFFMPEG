@@ -34,9 +34,13 @@ type
     FTask: TFFmpegScaleTask;
     FPool: PAVBufferPool;
     FPoolBytes: Integer;
+    FThreads: Integer;
+    FThreaded: Boolean;
     function Allocate(AFrame: PAVFrame): Integer;
     function Open(const ATask: TFFmpegScaleTask): Integer;
+    procedure SetThreads(AValue: Integer);
   public
+    constructor Create;
     destructor Destroy; override;
     class function CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat; ATagged: Boolean;
       AMatrix: TAVColorSpace; ARange: TAVColorRange; AFlags: Integer): TFFmpegScaleTask; static;
@@ -45,6 +49,9 @@ type
     function ScaleInto(ASource, ADestination: PAVFrame; const ATask: TFFmpegScaleTask): Integer;
     // As TFFmpegVideoScaler.Scale and ScaleToYUV.
     function Scale(ASource: PAVFrame; const ATask: TFFmpegScaleTask; out ADestination: PAVFrame): Integer;
+    // One, the default, scales on the calling thread. Zero uses all processors.
+    // Between two YUV matrices FFmpeg gains nothing from more, so they are not used.
+    property Threads: Integer read FThreads write SetThreads;
   end;
 
   TFFmpegVideoScaler = class sealed
@@ -87,7 +94,7 @@ end;
 
 // Ranges must be known before the context is initialized: equal sizes and formats
 // otherwise select a plain copy, which later range settings do not undo.
-function OpenTagged(const ATask: TFFmpegScaleTask): PSwsContext;
+function OpenPrepared(const ATask: TFFmpegScaleTask; AThreads: Integer): PSwsContext;
 var
   Code: Integer;
 
@@ -105,12 +112,15 @@ begin
   SetOption('srcw', ATask.SourceWidth);
   SetOption('srch', ATask.SourceHeight);
   SetOption('src_format', ATask.SourceFormat);
-  SetOption('src_range', Ord(ATask.SourceFullRange));
+  if ATask.Tagged then
+    SetOption('src_range', Ord(ATask.SourceFullRange));
   SetOption('dstw', ATask.Width);
   SetOption('dsth', ATask.Height);
   SetOption('dst_format', Ord(ATask.Format));
-  SetOption('dst_range', Ord(ATask.ColorRange = AVCOL_RANGE_JPEG));
+  if ATask.Tagged then
+    SetOption('dst_range', Ord(ATask.ColorRange = AVCOL_RANGE_JPEG));
   SetOption('sws_flags', ATask.Flags);
+  SetOption('threads', AThreads);
   if Code >= 0 then
     Code:=sws_init_context(Result, nil, nil);
   if Code < 0 then
@@ -150,7 +160,8 @@ end;
 
 function IsPackedRGB(AFormat: TAVPixelFormat): Boolean;
 begin
-  Result:=(AFormat = AV_PIX_FMT_RGB24) OR (AFormat = AV_PIX_FMT_BGR24) OR (AFormat = AV_PIX_FMT_BGRA) OR (AFormat = AV_PIX_FMT_RGBA);
+  Result:=(AFormat = AV_PIX_FMT_RGB24) OR (AFormat = AV_PIX_FMT_BGR24) OR (AFormat = AV_PIX_FMT_BGRA) OR (AFormat = AV_PIX_FMT_RGBA) OR
+    (AFormat = AV_PIX_FMT_ARGB) OR (AFormat = AV_PIX_FMT_ABGR);
 end;
 
 function SameTask(const ALeft, ARight: TFFmpegScaleTask): Boolean;
@@ -159,6 +170,21 @@ begin
     (ALeft.SourceMatrix = ARight.SourceMatrix) AND (ALeft.SourceFullRange = ARight.SourceFullRange) AND (ALeft.Width = ARight.Width) AND
     (ALeft.Height = ARight.Height) AND (ALeft.Format = ARight.Format) AND (ALeft.Tagged = ARight.Tagged) AND (ALeft.Matrix = ARight.Matrix) AND
     (ALeft.ColorRange = ARight.ColorRange) AND (ALeft.Flags = ARight.Flags);
+end;
+
+constructor TFFmpegScaleContext.Create;
+begin
+  inherited Create;
+  FThreads:=1;
+end;
+
+procedure TFFmpegScaleContext.SetThreads(AValue: Integer);
+begin
+  if AValue = FThreads then
+    Exit;
+  FThreads:=AValue;
+  sws_freeContext(FContext);
+  FContext:=nil;
 end;
 
 destructor TFFmpegScaleContext.Destroy;
@@ -191,6 +217,7 @@ var
   Description: PAVPixFmtDescriptor;
   SourceTable, TargetTable: PInteger;
   SourceRange: Integer;
+  Threads: Integer;
 begin
   Result:=0;
   if Assigned(FContext) AND SameTask(FTask, ATask) then
@@ -205,8 +232,12 @@ begin
   if (sws_isSupportedInput(TAVPixelFormat(ATask.SourceFormat)) <= 0) OR (sws_isSupportedOutput(ATask.Format) <= 0) then
     Exit(AVERROR_EINVAL);
 
-  if ATask.Tagged then
-    FContext:=OpenTagged(ATask)
+  Threads:=FThreads;
+  if ATask.Tagged AND (ATask.SourceMatrix <> ATask.Matrix) then
+    Threads:=1;
+  FThreaded:=Threads <> 1;
+  if ATask.Tagged OR FThreaded then
+    FContext:=OpenPrepared(ATask, Threads)
   else
     FContext:=sws_getContext(ATask.SourceWidth, ATask.SourceHeight, TAVPixelFormat(ATask.SourceFormat), ATask.Width, ATask.Height, ATask.Format,
       ATask.Flags, nil, nil, nil);
@@ -239,6 +270,50 @@ begin
   end;
 end;
 
+procedure KeepMemory(AOpaque: Pointer; AData: PByte); cdecl;
+begin
+end;
+
+// Describes the same pixels. FFmpeg would copy a frame without a buffer or give it
+// new memory, so it gets one that owns nothing.
+function Describe(AFrame: PAVFrame): PAVFrame;
+var
+  I: Integer;
+begin
+  Result:=av_frame_alloc;
+  if NOT Assigned(Result) then
+    Exit;
+  Result.width:=AFrame.width;
+  Result.height:=AFrame.height;
+  Result.format:=AFrame.format;
+  for I:=0 to 3 do
+  begin
+    Result.data[I]:=AFrame.data[I];
+    Result.linesize[I]:=AFrame.linesize[I];
+  end;
+  Result.buf[0]:=av_buffer_create(AFrame.data[0], 1, KeepMemory, nil, 0);
+  if NOT Assigned(Result.buf[0]) then
+    av_frame_free(@Result);
+end;
+
+function ScaleThreaded(AContext: PSwsContext; ASource, ADestination: PAVFrame): Integer;
+var
+  Source, Destination: PAVFrame;
+begin
+  Result:=AVERROR_ENOMEM;
+  Source:=Describe(ASource);
+  Destination:=Describe(ADestination);
+  try
+    if Assigned(Source) AND Assigned(Destination) then
+      Result:=sws_scale_frame(AContext, Destination, Source);
+    if Result > 0 then
+      Result:=0;
+  finally
+    av_frame_free(@Destination);
+    av_frame_free(@Source);
+  end;
+end;
+
 function TFFmpegScaleContext.ScaleInto(ASource, ADestination: PAVFrame; const ATask: TFFmpegScaleTask): Integer;
 begin
   if NOT Assigned(ASource) OR NOT Assigned(ASource.data[0]) OR NOT Assigned(ADestination) OR NOT Assigned(ADestination.data[0]) then
@@ -246,6 +321,8 @@ begin
   Result:=Open(ATask);
   if Result < 0 then
     Exit;
+  if FThreaded then
+    Exit(ScaleThreaded(FContext, ASource, ADestination));
   Result:=sws_scale(FContext, @ASource.data[0], @ASource.linesize[0], 0, ASource.height, @ADestination.data[0], @ADestination.linesize[0]);
   if Result = ATask.Height then
     Result:=0

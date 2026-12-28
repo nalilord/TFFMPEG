@@ -20,6 +20,7 @@ uses
   TFFmpeg.Media.Recording,
   TFFmpeg.Media.Tracks,
   TFFmpeg.Media.Subtitles,
+  TFFmpeg.Media.Log,
   TFFmpeg.Media.Capabilities;
 
 var

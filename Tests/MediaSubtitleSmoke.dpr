@@ -4,6 +4,9 @@ program MediaSubtitleSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
   Classes,
 {$ELSE}
@@ -71,18 +74,21 @@ begin
   Result:=TMediaPackets.Create(AFormat, ABytes, TMediaOptionalInt64.Create(ATicks), TMediaOptionalInt64.Unknown, ADuration, True);
 end;
 
-procedure SaveText(const AFilename, AText: String; AEncoding: TEncoding);
+procedure SaveBytes(const AFilename: String; const AData: TBytes);
 var
   Stream: TFileStream;
-  Data: TBytes;
 begin
-  Data:=AEncoding.GetBytes(AText);
   Stream:=TFileStream.Create(AFilename, fmCreate);
   try
-    Stream.WriteBuffer(Data[0], Length(Data));
+    Stream.WriteBuffer(AData[0], Length(AData));
   finally
     Stream.Free;
   end;
+end;
+
+procedure SaveText(const AFilename, AText: String; AEncoding: TEncoding);
+begin
+  SaveBytes(AFilename, AEncoding.GetBytes(AText));
 end;
 
 procedure Take(const ADecoder: IMediaSubtitleDecoder; AExpected: TMediaStepStatus; var ACues: TCues);
@@ -165,7 +171,7 @@ begin
   Cues:=DecodeAll(Packets, Decoder);
   Check(Length(Cues) = 3, 'SRT cues');
   CheckTimes(Cues[1], 2000, 4000, 'SRT');
-  Check(Cues[1].Text = 'Zw' + Char($F6) + 'lf Boxk' + Char($E4) + 'mpfer'#10'jagen', 'SRT text: ' + Cues[1].Text);
+  Check(Cues[1].Text = 'Zw' + O_UMLAUT + 'lf Boxk' + A_UMLAUT + 'mpfer'#10'jagen', 'SRT text: ' + Cues[1].Text);
   Check((Cues[1].EventCount = 1) AND (Pos('1,0,Default,,0,0,0,,Zw', Cues[1].Events[0]) = 1) AND (Pos('{\i1}', Cues[1].Events[0]) > 0), 'SRT event');
   Check(Pos('[V4+ Styles]', Decoder.ScriptHeader) > 0, 'SRT header');
   Check((Cues[1].StreamIndex = 4) AND (Cues[1].RegionCount = 0) AND NOT Cues[1].ClearsPrevious AND NOT Cues[1].Forced, 'SRT marks');
@@ -198,12 +204,26 @@ var
   Decoder: IMediaSubtitleDecoder;
   Cues: TCues;
   Name: String;
+  Data: TBytes;
 begin
   Name:=ADirectory.FileName('legacy.srt');
-  SaveText(Name, '1'#13#10'00:00:01,000 --> 00:00:02,500'#13#10'Gr' + Char($FC) + 'n'#13#10#13#10, TEncoding.GetEncoding(1252));
+  SaveText(Name, '1'#13#10'00:00:01,000 --> 00:00:02,500'#13#10'Gr' + U_UMLAUT + 'n'#13#10#13#10, TEncoding.GetEncoding(1252));
   Cues:=DecodeFile(Name);
-  Check((Length(Cues) = 1) AND (Cues[0].Text = 'Gr' + Char($FC) + 'n'), 'Legacy text: ' + Cues[0].Text);
+  Check((Length(Cues) = 1) AND (Cues[0].Text = 'Gr' + U_UMLAUT + 'n'), 'Legacy text: ' + Cues[0].Text);
   CheckTimes(Cues[0], 1000, 2500, 'Legacy');
+
+  // The euro sign and Y with two dots, where this code page differs from Latin-1.
+  Data:=TEncoding.ASCII.GetBytes('1'#10'00:00:01,000 --> 00:00:02,500'#10'E-Y'#10#10);
+  Data[32]:=$80;
+  Data[34]:=$9F;
+  SaveBytes(Name, Data);
+  Cues:=DecodeFile(Name);
+  Data:=TEncoding.UTF8.GetBytes(Cues[0].Text);
+{$IF Defined(FPC) AND Defined(UNIX)}
+  Data:=BytesOf(Cues[0].Text);
+{$ENDIF}
+  Check((Length(Data) = 6) AND (Data[0] = $E2) AND (Data[1] = $82) AND (Data[2] = $AC) AND (Data[3] = Ord('-')) AND (Data[4] = $C5) AND
+    (Data[5] = $B8), 'Windows-1252: ' + Cues[0].Text);
 
   Name:=ADirectory.FileName('markup.ass');
   SaveText(Name, '[Script Info]'#10'ScriptType: v4.00+'#10#10'[Events]'#10 +

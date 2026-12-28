@@ -4,6 +4,9 @@ program MediaTimedWriterSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
 {$ELSE}
   System.SysUtils,

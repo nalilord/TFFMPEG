@@ -4,6 +4,9 @@ program MediaReaderSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
   Classes,
 {$ELSE}

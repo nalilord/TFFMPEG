@@ -10,7 +10,8 @@ uses
 {$ENDIF}
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
-  TFFmpeg.Media.Events;
+  TFFmpeg.Media.Events,
+  TFFmpeg.Media.Log;
 
 type
   TPendingMessages = Array of TMediaMessage;
@@ -65,8 +66,11 @@ type
 // The next operation this thread starts is a part of the current one, whose handlers
 // then get its messages.
 procedure ContinueMediaScope;
-// Adds a library message to the innermost operation on this thread, if any.
+// Adds a library message to the innermost operation on this thread, or else to the
+// receivers of the log.
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
+
+function OpenLogReceiver(AMinimumLevel: TMediaMessageLevel; ACapacity: Integer): IMediaLogReceiver;
 
 function MediaClock: UInt64;
 procedure ReportMediaProgress(AProgress: TMediaProgressCallback; AInterval: Cardinal; AStage: TMediaProgressStage;
@@ -83,11 +87,36 @@ uses
 {$ENDIF}
   libavutil_log,
   TFFmpeg.Utils,
-  TFFmpeg.Media.Errors;
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.LogText;
 
 const
   MAX_PENDING_MESSAGES = 1000;
   MAX_MESSAGE_CHARS = 16384;
+  MAX_PARTIAL_LINES = 64;
+
+type
+  TMediaLogReceiver = class(TInterfacedObject, IMediaLogReceiver)
+  private
+    FLevel: TMediaMessageLevel;
+    // A ring; all fields belong to GLogLock.
+    FMessages: Array of TMediaMessage;
+    FFirst: Integer;
+    FCount: Integer;
+    FDropped: Int64;
+    procedure Add(const AMessage: TMediaMessage);
+  public
+    constructor Create(AMinimumLevel: TMediaMessageLevel; ACapacity: Integer);
+    destructor Destroy; override;
+    function Receive(out AMessage: TMediaMessage): Boolean;
+    function GetDropped: Int64;
+  end;
+
+  // The beginning of a line that a thread has not finished.
+  TPartialLine = record
+    Thread: Pointer;
+    Text: String;
+  end;
 
 threadvar
   GCurrentScope: TMediaEventScope;
@@ -98,6 +127,11 @@ threadvar
 var
   GLogLock: TCriticalSection;
   GLogUsers: Integer;
+  GReceivers: Array of TMediaLogReceiver;
+  GPartialLines: Array of TPartialLine;
+  // The lowest that any receiver wants. Read without the lock to stay fast.
+  GReceiverLevel: TMediaMessageLevel;
+  GReceiverCount: Integer;
 
 function MediaClock: UInt64;
 {$IFNDEF FPC}
@@ -154,13 +188,73 @@ begin
   GContinue:=True;
 end;
 
+procedure AddToReceivers(ALevel: TMediaMessageLevel; const ASource, AText: String; ANative: Boolean);
+var
+  Item: TMediaMessage;
+  I: Integer;
+begin
+  Item:=TMediaMessage.Create('', ALevel, ASource, AText, ANative);
+  GLogLock.Acquire;
+  try
+    for I:=0 to High(GReceivers) do
+      if ALevel >= GReceivers[I].FLevel then
+        GReceivers[I].Add(Item);
+  finally
+    GLogLock.Release;
+  end;
+end;
+
+// FFmpeg may build one line from several calls. Returns the whole line at its end.
+function JoinPartialLine(var AText: String): Boolean;
+var
+  Thread: Pointer;
+  Ended: Boolean;
+  I, Found: Integer;
+begin
+  // The address of a thread variable identifies the thread.
+  Thread:=@GContinue;
+  Ended:=(AText = '') OR (AText[Length(AText)] = #10);
+  GLogLock.Acquire;
+  try
+    Found:=-1;
+    for I:=0 to High(GPartialLines) do
+      if GPartialLines[I].Thread = Thread then
+        Found:=I;
+    if Found >= 0 then
+      AText:=GPartialLines[Found].Text + AText;
+    Result:=Ended OR (Length(AText) >= MAX_MESSAGE_CHARS) OR ((Found < 0) AND (Length(GPartialLines) >= MAX_PARTIAL_LINES));
+    if Result then
+    begin
+      if Found >= 0 then
+      begin
+        GPartialLines[Found]:=GPartialLines[High(GPartialLines)];
+        SetLength(GPartialLines, Length(GPartialLines) - 1);
+      end;
+    end else
+    begin
+      if Found < 0 then
+      begin
+        SetLength(GPartialLines, Length(GPartialLines) + 1);
+        Found:=High(GPartialLines);
+        GPartialLines[Found].Thread:=Thread;
+      end;
+      GPartialLines[Found].Text:=AText;
+    end;
+  finally
+    GLogLock.Release;
+  end;
+end;
+
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
 begin
   if Assigned(GCurrentScope) then
     GCurrentScope.Append(ALevel, GCurrentScope.FOperation, AText, False)
   else
   if Assigned(GCurrentRelay) then
-    GCurrentRelay.Add(ALevel, '', GRelayPrefix + AText, False);
+    GCurrentRelay.Add(ALevel, '', GRelayPrefix + AText, False)
+  else
+  if (GReceiverCount > 0) AND (ALevel >= GReceiverLevel) then
+    AddToReceivers(ALevel, 'TFFmpeg', AText, False);
 end;
 
 constructor TMediaMessageRelay.Create;
@@ -249,19 +343,35 @@ var
   Line: Array[0..4095] of AnsiChar;
   PrintPrefix: Integer;
   ClassInfo: PAVClass;
-  Source: String;
+  Source, Text: String;
+  Level: TMediaMessageLevel;
 begin
-  // Codec worker threads have no scope and keep FFmpeg's default destination.
+  // Codec worker threads have no scope. Their messages go to the receivers of the
+  // log or, without any, to FFmpeg's default destination.
   Scope:=GCurrentScope;
   Relay:=GCurrentRelay;
-  if (NOT Assigned(Scope) OR NOT Scope.FNative) AND NOT Assigned(Relay) then
+  if Assigned(Scope) AND NOT Scope.FNative then
+    Scope:=nil;
+  Level:=PublicLevel(ALevel);
+  if NOT Assigned(Scope) AND NOT Assigned(Relay) AND (GReceiverCount = 0) then
   begin
     av_log_default_callback(AClass, ALevel, AFormat, AArguments);
     Exit;
   end;
   try
-    if (ALevel < 0) OR (Assigned(Scope) AND (PublicLevel(ALevel) < Scope.FEvents.MinimumLevel)) OR
-      (NOT Assigned(Scope) AND (PublicLevel(ALevel) = mmlDebug)) then
+    if ALevel < 0 then
+      Exit;
+    if Assigned(Scope) then
+    begin
+      if Level < Scope.FEvents.MinimumLevel then
+        Exit;
+    end else
+    if Assigned(Relay) then
+    begin
+      if Level = mmlDebug then
+        Exit;
+    end else
+    if Level < GReceiverLevel then
       Exit;
     PrintPrefix:=0;
     Line[0]:=#0;
@@ -277,10 +387,22 @@ begin
         else
           Source:=UTF8PtrToString(ClassInfo.class_name);
     end;
+    Text:=UTF8PtrToString(@Line[0]);
     if Assigned(Scope) then
-      Scope.AppendNative(PublicLevel(ALevel), Source, UTF8PtrToString(@Line[0]))
+      Scope.AppendNative(Level, Source, Text)
     else
-      Relay.Add(PublicLevel(ALevel), Source, GRelayPrefix + TrimRight(UTF8PtrToString(@Line[0])), True);
+    if Assigned(Relay) then
+    begin
+      Text:=TrimRight(Text);
+      if CleanLogText(Source, Level = mmlDebug, Text) then
+        Relay.Add(Level, Source, GRelayPrefix + Text, True);
+    end else
+    if JoinPartialLine(Text) then
+    begin
+      Text:=TrimRight(Text);
+      if (Text <> '') AND CleanLogText(Source, Level = mmlDebug, Text) then
+        AddToReceivers(Level, Source, Text, True);
+    end;
   except
     // Exceptions must never cross FFmpeg's C callback boundary.
   end;
@@ -308,6 +430,109 @@ begin
   finally
     GLogLock.Release;
   end;
+end;
+
+// Call with the lock held.
+procedure UpdateReceivers;
+var
+  Level: TMediaMessageLevel;
+  I: Integer;
+begin
+  Level:=High(TMediaMessageLevel);
+  for I:=0 to High(GReceivers) do
+    if GReceivers[I].FLevel < Level then
+      Level:=GReceivers[I].FLevel;
+  // Set once: other threads read it at any time.
+  GReceiverLevel:=Level;
+  GReceiverCount:=Length(GReceivers);
+  if GReceiverCount = 0 then
+    GPartialLines:=nil;
+end;
+
+constructor TMediaLogReceiver.Create(AMinimumLevel: TMediaMessageLevel; ACapacity: Integer);
+begin
+  inherited Create;
+  if (ACapacity < 1) OR (ACapacity > 1000000) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Listen to log', 'Room for 1 to 1000000 messages is required');
+  FLevel:=AMinimumLevel;
+  SetLength(FMessages, ACapacity);
+  // Messages come from threads that this program did not start.
+  IsMultiThread:=True;
+  GLogLock.Acquire;
+  try
+    SetLength(GReceivers, Length(GReceivers) + 1);
+    GReceivers[High(GReceivers)]:=Self;
+    UpdateReceivers;
+    AcquireNativeLog;
+  finally
+    GLogLock.Release;
+  end;
+end;
+
+destructor TMediaLogReceiver.Destroy;
+var
+  I, Last: Integer;
+begin
+  GLogLock.Acquire;
+  try
+    Last:=High(GReceivers);
+    for I:=0 to Last do
+      if GReceivers[I] = Self then
+      begin
+        GReceivers[I]:=GReceivers[Last];
+        SetLength(GReceivers, Last);
+        UpdateReceivers;
+        ReleaseNativeLog;
+        Break;
+      end;
+  finally
+    GLogLock.Release;
+  end;
+  inherited Destroy;
+end;
+
+procedure TMediaLogReceiver.Add(const AMessage: TMediaMessage);
+begin
+  if FCount = Length(FMessages) then
+  begin
+    FFirst:=(FFirst + 1) MOD Length(FMessages);
+    Dec(FCount);
+    Inc(FDropped);
+  end;
+  FMessages[(FFirst + FCount) MOD Length(FMessages)]:=AMessage;
+  Inc(FCount);
+end;
+
+function TMediaLogReceiver.Receive(out AMessage: TMediaMessage): Boolean;
+begin
+  AMessage:=Default(TMediaMessage);
+  GLogLock.Acquire;
+  try
+    Result:=FCount > 0;
+    if NOT Result then
+      Exit;
+    AMessage:=FMessages[FFirst];
+    FMessages[FFirst]:=Default(TMediaMessage);
+    FFirst:=(FFirst + 1) MOD Length(FMessages);
+    Dec(FCount);
+  finally
+    GLogLock.Release;
+  end;
+end;
+
+function TMediaLogReceiver.GetDropped: Int64;
+begin
+  GLogLock.Acquire;
+  try
+    Result:=FDropped;
+  finally
+    GLogLock.Release;
+  end;
+end;
+
+function OpenLogReceiver(AMinimumLevel: TMediaMessageLevel; ACapacity: Integer): IMediaLogReceiver;
+begin
+  Result:=TMediaLogReceiver.Create(AMinimumLevel, ACapacity);
 end;
 
 constructor TMediaEventScope.Create(const AOperation: String; AEvents: TMediaEvents; AProgress: TMediaProgressCallback);
@@ -364,7 +589,7 @@ begin
     Exit;
   Text:=TrimRight(FPartial);
   FPartial:='';
-  if Text <> '' then
+  if (Text <> '') AND CleanLogText(ASource, ALevel = mmlDebug, Text) then
     Append(ALevel, ASource, Text, True);
 end;
 

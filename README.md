@@ -146,8 +146,17 @@ Handlers run on the thread that called the operation. From a worker thread, forw
 to VCL/FMX controls with `TThread.Queue`. An exception in a handler stops the
 operation. While `OnMessage` is assigned, the library uses FFmpeg's process-wide log
 callback and restores FFmpeg's default afterwards; set `NativeMessages:=False` if the
-application installs its own. Messages from FFmpeg's internal worker threads and the
-live capture thread still go to FFmpeg's default output.
+application installs its own. Network addresses, option values and keys are replaced by
+`[hidden]`.
+
+Everything else, such as messages from the pipeline blocks and from FFmpeg's worker
+threads, reaches a log receiver from which you fetch it whenever you like:
+
+```pascal
+Log:=TMediaLog.Listen(mmlWarning);                     // until Log is released
+while Log.Receive(Item) do
+  WriteLn(Item.Source, ': ', Item.Text);               // for example "h264: ..."
+```
 
 ### Convert audio or video
 
@@ -686,8 +695,12 @@ until False;
 
 `Convert` returns a new picture instead, or the same one when it already fits.
 Every frame is an `IMediaPicture` through `TMediaFrames.Picture`: `Planes` gives the
-addresses and strides, valid for as long as you hold the picture, and
-`PresentationTicks` with `TimeBase` the exact time. Settings choose the decoder,
+addresses and strides, valid for as long as you hold the picture. Pictures come in
+planar YUV with 8 or 10 bits, packed 4:2:2, NV12, NV21, P010, gray and RGB in every
+byte order. `TMediaVideoConverterSettings.Threads` lets several threads share one
+picture. A 4K picture from 10-bit to BGRA took 3 ms on eight threads instead of 15 on
+one in our test; small pictures gain nothing.
+`PresentationTicks` with `TimeBase` gives the exact time. Settings choose the decoder,
 its threads and pictures to skip.
 
 To mix this with your own FFmpeg calls, `TFFmpeg.Media.Interop` turns pictures,
@@ -892,8 +905,8 @@ see the lower-level example before mixing APIs.
 | --- | --- |
 | **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
 | **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
-| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`, `MediaEncoderControlSmoke`, `MediaSubtitleSmoke`) run; the others are only compiled |
-| **FPC 3.2.2 / Linux** | Shared units and examples compile with `--no-link`; native Linux runtime support is not validated |
+| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`, `MediaEncoderControlSmoke`, `MediaSubtitleSmoke`, `MediaLogSmoke`) run; the others are only compiled |
+| **FPC 3.2.2 / Linux x86-64** | All media tests except the Windows-only resource test, with FFmpeg 9.1 built from source; no device capture |
 | **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 
 The high-level capture backend requires Delphi on Windows. Device stop latency
@@ -943,6 +956,18 @@ For a standalone FPC compilation check without generating fixtures:
 ```bash
 ./build-fpc.sh Examples/MediaInfo.dpr --no-link
 ```
+
+To run programs on Linux, name the folder with FFmpeg's 9.1 libraries when it is not
+the system's own:
+
+```bash
+FFMPEG_LIB_DIR=/opt/ffmpeg/lib ./build-fpc.sh Examples/MediaInfo.dpr
+LD_LIBRARY_PATH=/opt/ffmpeg/lib ./Bin/linux/MediaInfo movie.mp4
+```
+
+Free Pascal programs on Linux need `cthreads` as their first unit, because FFmpeg
+calls back from its own threads. Subtitle files in code pages other than
+Windows-1252 also need `cwstring`.
 
 For a quick source check:
 

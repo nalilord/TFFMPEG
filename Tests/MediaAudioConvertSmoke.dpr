@@ -7,6 +7,7 @@ uses
 {$IFDEF MSWINDOWS}
   Windows,
 {$ELSE}
+  cthreads,
   BaseUnix,
 {$ENDIF}
   SysUtils,

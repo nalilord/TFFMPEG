@@ -4,6 +4,9 @@ program MediaPipelineSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
   Math,
 {$ELSE}
@@ -388,7 +391,8 @@ end;
 
 procedure CheckConversion(const AFilename: String; const APictures: TPictures);
 const
-  FORMATS: Array[0..7] of TMediaPixelFormat = (mpfBGRA32, mpfRGB24, mpfYUV420P, mpfYUV422P, mpfYUV444P, mpfNV12, mpfP010, mpfYUV420P10);
+  FORMATS: Array[0..15] of TMediaPixelFormat = (mpfBGRA32, mpfRGB24, mpfYUV420P, mpfYUV422P, mpfYUV444P, mpfNV12, mpfP010, mpfYUV420P10,
+    mpfRGBA32, mpfBGR24, mpfARGB32, mpfABGR32, mpfNV21, mpfYUYV422, mpfUYVY422, mpfGray8);
   WIDTHS: Array[0..8] of Integer = (128, 64, 192, 176, 129, 63, 34, 7, 256);
 var
   Reader: IMediaReader;
@@ -468,6 +472,118 @@ begin
   Check(Refused, 'A target with overlapping rows was accepted');
 end;
 
+// Known colors in, known bytes out, for every order of the bytes.
+procedure CheckFormats(const APictures: TPictures);
+const
+  RGB: Array[0..5] of TMediaPixelFormat = (mpfRGB24, mpfBGRA32, mpfRGBA32, mpfBGR24, mpfARGB32, mpfABGR32);
+  // Where red, green, blue and alpha are; no alpha is -1.
+  ORDERS: Array[0..5, 0..3] of Integer = ((0, 1, 2, -1), (2, 1, 0, 3), (0, 1, 2, 3), (2, 1, 0, -1), (1, 2, 3, 0), (3, 2, 1, 0));
+  COLOR: Array[0..3] of Byte = (200, 100, 50, 255);
+var
+  Source, Back: TBytes;
+  Picture, Other: IMediaPicture;
+  Planar, Packed422, Swapped: TBytes;
+  Frame: IMediaVideoFrame;
+  I, J, K, Bytes: Integer;
+begin
+  for I:=0 to 5 do
+  begin
+    Bytes:=4;
+    if ORDERS[I, 3] < 0 then
+      Bytes:=3;
+    Source:=nil;
+    SetLength(Source, 32 * 8 * Bytes);
+    for J:=0 to 32 * 8 - 1 do
+      for K:=0 to 3 do
+        if ORDERS[I, K] >= 0 then
+          Source[J * Bytes + ORDERS[I, K]]:=COLOR[K];
+    Frame:=TMediaFrames.CopyVideo(Source, 32, 8, 32 * Bytes, RGB[I], TMediaTime.FromMicroseconds(0));
+    Check((Frame.PixelFormat = RGB[I]) AND SameBytes(Frame.CopyBytes, Source), 'An RGB picture changed on the way in');
+    for J:=0 to 5 do
+    begin
+      Back:=TMediaTransform.CreateVideo(RGB[J]).Convert(Frame).CopyBytes;
+      Bytes:=Length(Back) DIV (32 * 8);
+      for K:=0 to 3 do
+        if ORDERS[J, K] >= 0 then
+          Check(Back[Bytes * 77 + ORDERS[J, K]] = COLOR[K], Format('Channel %d is wrong from format %d to %d', [K, Ord(RGB[I]), Ord(RGB[J])]));
+    end;
+    // 0.299 * 200 + 0.587 * 100 + 0.114 * 50 = 124
+    Picture:=TMediaTransform.CreateVideo(mpfGray8).Convert(Frame);
+    Back:=Picture.CopyBytes;
+    Check((Abs(Integer(Back[99]) - 124) <= 1) AND (Length(Back) = 32 * 8), Format('Gray is %d', [Back[99]]));
+    Check(Picture.Color.RangeName = 'pc', 'Gray is not full range: ' + Picture.Color.RangeName);
+  end;
+
+  // Gray from the caller is full range, black to white.
+  Source:=nil;
+  SetLength(Source, 32 * 8);
+  FillChar(Source[128], 128, 255);
+  Frame:=TMediaFrames.CopyVideo(Source, 32, 8, 32, mpfGray8, TMediaTime.FromMicroseconds(0));
+  Back:=TMediaTransform.CreateVideo(mpfBGRA32).Convert(Frame).CopyBytes;
+  Check((Back[0] = 0) AND (Back[32 * 7 * 4] = 255), Format('Gray became %d to %d', [Back[0], Back[32 * 7 * 4]]));
+
+  // The same samples in another order.
+  Planar:=TMediaTransform.CreateVideo(mpfNV12).Convert(APictures[2]).CopyBytes;
+  Swapped:=TMediaTransform.CreateVideo(mpfNV21).Convert(APictures[2]).CopyBytes;
+  J:=APictures[2].Width * APictures[2].Height;
+  Check((Length(Planar) = Length(Swapped)) AND (Planar[J] = Swapped[J + 1]) AND (Planar[J + 1] = Swapped[J]) AND (Planar[99] = Swapped[99]),
+    'NV21 is not NV12 with its colors swapped');
+  // From 4:2:2, because FFmpeg makes the missing colors of 4:2:0 in different ways.
+  Other:=TMediaTransform.CreateVideo(mpfYUV422P).Convert(APictures[2]);
+  Planar:=Other.CopyBytes;
+  Packed422:=TMediaTransform.CreateVideo(mpfYUYV422).Convert(Other).CopyBytes;
+  Swapped:=TMediaTransform.CreateVideo(mpfUYVY422).Convert(Other).CopyBytes;
+  for I:=0 to J DIV 2 - 1 do
+    Check((Packed422[I * 4] = Planar[I * 2]) AND (Packed422[I * 4 + 2] = Planar[I * 2 + 1]) AND (Swapped[I * 4 + 1] = Planar[I * 2]) AND
+      (Swapped[I * 4 + 3] = Planar[I * 2 + 1]) AND (Packed422[I * 4 + 1] = Planar[J + I]) AND (Swapped[I * 4] = Planar[J + I]) AND
+      (Packed422[I * 4 + 3] = Planar[J + J DIV 2 + I]) AND (Swapped[I * 4 + 2] = Planar[J + J DIV 2 + I]),
+      'The two packed formats differ in more than their order');
+  Other:=TMediaTransform.CreateVideo(mpfUYVY422).Convert(APictures[2]);
+  Check((Other.Planes.Count = 1) AND (Other.FormatName = 'uyvy422') AND (Other.PixelFormat = mpfUYVY422), 'A packed picture is described wrongly');
+end;
+
+// More threads must not change a pixel nor write anywhere else.
+procedure CheckThreads(const APictures: TPictures);
+const
+  FORMATS: Array[0..5] of TMediaPixelFormat = (mpfBGRA32, mpfRGB24, mpfNV12, mpfYUV420P10, mpfGray8, mpfUYVY422);
+  THREADS: Array[0..2] of Integer = (2, 5, 0);
+var
+  Settings: TMediaVideoConverterSettings;
+  Single, Several: IMediaVideoConverter;
+  Colors: TMediaColorInfo;
+  I, J, K: Integer;
+  Refused: Boolean;
+begin
+  for I:=0 to High(FORMATS) do
+    for J:=0 to High(THREADS) do
+      for K:=0 to 2 do
+      begin
+        Settings:=TMediaVideoConverterSettings.Create(FORMATS[I], 176 + K * 81, 144 + K * 33);
+        Single:=TMediaTransform.CreateVideo(Settings);
+        Settings.Threads:=THREADS[J];
+        Several:=TMediaTransform.CreateVideo(Settings);
+        Check(SameBytes(Single.Convert(APictures[K]).CopyBytes, Several.Convert(APictures[K]).CopyBytes),
+          Format('%d threads change format %d in size %d', [THREADS[J], Ord(FORMATS[I]), K]));
+        CheckInto(Several, APictures[K], FORMATS[I], 176 + K * 81, 144 + K * 33, K * 5, K * 7, K = 2, mslArea);
+      end;
+  Settings:=TMediaVideoConverterSettings.Create(mpfNV12);
+  Colors:=TMediaColorInfo.Rec709;
+  Settings.Color:=Colors;
+  Single:=TMediaTransform.CreateVideo(Settings);
+  Settings.Threads:=4;
+  Check(SameBytes(Single.Convert(APictures[1]).CopyBytes, TMediaTransform.CreateVideo(Settings).Convert(APictures[1]).CopyBytes),
+    'Threads change the matrix conversion');
+  Settings.Threads:=65;
+  Refused:=False;
+  try
+    TMediaTransform.CreateVideo(Settings);
+  except
+    on E: EFFmpegMediaError do
+      Refused:=E.Category = mecInvalidSettings;
+  end;
+  Check(Refused, '65 threads were accepted');
+end;
+
 procedure CheckInterop(const APictures: TPictures; const APackets: TPackets);
 var
   Frame: PAVFrame;
@@ -537,6 +653,8 @@ begin
   CheckDecoding(Directory.FileName('first.mkv'), Pictures);
   CheckSteps(Packets, Other);
   CheckConversion(Directory.FileName('first.mkv'), Pictures);
+  CheckFormats(Pictures);
+  CheckThreads(Pictures);
   CheckInterop(Pictures, Packets);
 end;
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare Delphi layouts/enums to the matching installed C headers on Windows.
+"""Compare Pascal layouts/enums to the matching installed C headers.
 
-Requires LLVM-MinGW, Delphi/WSL, and the FFmpeg development headers. Generated
+Windows requires LLVM-MinGW and Delphi/WSL, Linux64 requires clang and Free Pascal;
+both need the FFmpeg development headers. Generated
 probes go in Bin/abi-<arch>; neither probe depends on FFmpeg DLLs.
 """
 import argparse
@@ -12,13 +13,16 @@ import re
 import subprocess
 
 p = argparse.ArgumentParser()
-p.add_argument('--toolchain', type=Path, required=True)
+p.add_argument('--toolchain', type=Path, help='LLVM-MinGW directory, for Windows only')
 p.add_argument('--include', type=Path, required=True)
-p.add_argument('--arch', choices=['Win64','Win32'], default='Win64')
+p.add_argument('--arch', choices=['Win64','Win32','Linux64'], default='Win64')
 p.add_argument('--bds-dir', type=Path, default=os.environ.get('BDS_DIR'),
                help='RAD Studio installation directory in WSL (or set BDS_DIR)')
 a = p.parse_args()
-if a.bds_dir is None:
+linux = a.arch == 'Linux64'
+if not linux and a.toolchain is None:
+    p.error('Set --toolchain to the LLVM-MinGW directory')
+if not linux and a.bds_dir is None:
     p.error('Set --bds-dir or BDS_DIR to the RAD Studio installation directory')
 root = Path(__file__).resolve().parent.parent
 out = root/'Bin'/('abi-'+a.arch.lower())
@@ -45,7 +49,7 @@ includes = '\n'.join('#include <'+h+'>' for h in headers)
 source = out/'probe.c'
 source.write_text(includes+'\n')
 triplet = 'x86_64' if a.arch == 'Win64' else 'i686'
-cc = str(a.toolchain/'bin'/(triplet+'-w64-mingw32-clang'))
+cc = 'clang' if linux else str(a.toolchain/'bin'/(triplet+'-w64-mingw32-clang'))
 ast = json.loads(subprocess.check_output([cc,'-I'+str(a.include),'-Xclang','-ast-dump=json',
                                         '-fsyntax-only',str(source)]))
 decls = ast['inner']
@@ -103,13 +107,21 @@ paspath.write_text('\n'.join(pas)+'\n')
 subprocess.run([cc,'-I'+str(a.include),str(source),'-o',str(out/'CProbe.exe')],check=True)
 def win(path):
     return subprocess.check_output(['wslpath','-w',str(path)],text=True).strip()
-bds = a.bds_dir
-dcc = bds/'bin'/('dcc64.exe' if a.arch == 'Win64' else 'dcc32.exe')
-subprocess.run([str(dcc),'-B','-U'+win(root/'Headers')+';'+win(bds/'lib'/a.arch.lower()/'release'),
-               '-I'+win(root/'Headers'),'-NSSystem;Winapi','-N0'+win(out),'-NU'+win(out),
-               '-E'+win(out),win(paspath)],check=True)
+if linux:
+    # Unlike on Windows, the probe is linked with the libraries next to the headers.
+    lib = a.include.resolve().parent/'lib'
+    subprocess.run(['fpc','-B','-Mdelphi','-v0e','-Fu'+str(root/'Headers'),'-Fi'+str(root/'Headers'),
+                    '-FU'+str(out),'-FE'+str(out),'-oABIProbe.exe',
+                    '-k-L'+str(lib),'-k-rpath-link='+str(lib),str(paspath)],check=True)
+else:
+    bds = a.bds_dir
+    dcc = bds/'bin'/('dcc64.exe' if a.arch == 'Win64' else 'dcc32.exe')
+    subprocess.run([str(dcc),'-B','-U'+win(root/'Headers')+';'+win(bds/'lib'/a.arch.lower()/'release'),
+                   '-I'+win(root/'Headers'),'-NSSystem;Winapi','-N0'+win(out),'-NU'+win(out),
+                   '-E'+win(out),win(paspath)],check=True)
 expected = subprocess.check_output([str(out/'CProbe.exe')],text=True)
-actual = subprocess.check_output([str(out/'ABIProbe.exe')],text=True)
+env = dict(os.environ, LD_LIBRARY_PATH=str(lib)) if linux else None
+actual = subprocess.check_output([str(out/'ABIProbe.exe')],text=True,env=env)
 (out/'c-layout.txt').write_text(expected)
 (out/'pascal-layout.txt').write_text(actual)
 e = dict(line.split('=',1) for line in expected.splitlines())

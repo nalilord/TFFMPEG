@@ -2,6 +2,18 @@ unit MediaTestSupport;
 
 interface
 
+const
+  // A string has one byte per character on Unix with Free Pascal, in UTF-8.
+{$IF Defined(FPC) AND Defined(UNIX)}
+  A_UMLAUT = #$C3#$A4;
+  O_UMLAUT = #$C3#$B6;
+  U_UMLAUT = #$C3#$BC;
+{$ELSE}
+  A_UMLAUT = Char($E4);
+  O_UMLAUT = Char($F6);
+  U_UMLAUT = Char($FC);
+{$ENDIF}
+
 type
   TMediaTestDirectory = class
   private

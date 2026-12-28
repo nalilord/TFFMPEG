@@ -4,6 +4,9 @@ program MediaHelpersSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
 {$ELSE}
   System.SysUtils,
@@ -85,10 +88,10 @@ begin
   CheckChapters(ADirectory.FileName('none.mp4'), [], []);
   // Other chapters without encoding again.
   Remux:=TMediaRemuxSettings.Default;
-  Remux.Chapters:=[TMediaChapter.Create('Eins', Milliseconds(0)), TMediaChapter.Create('Zw' + Char($F6) + 'lf', Milliseconds(1500)),
+  Remux.Chapters:=[TMediaChapter.Create('Eins', Milliseconds(0)), TMediaChapter.Create('Zw' + O_UMLAUT + 'lf', Milliseconds(1500)),
     TMediaChapter.Create('Drei', Milliseconds(3000))];
   TMediaRemux.CopyFile(Fixture('remux.mkv'), ADirectory.FileName('edited.mp4'), Remux);
-  CheckChapters(ADirectory.FileName('edited.mp4'), ['Eins', 'Zw' + Char($F6) + 'lf', 'Drei'], [0, 1500, 3000]);
+  CheckChapters(ADirectory.FileName('edited.mp4'), ['Eins', 'Zw' + O_UMLAUT + 'lf', 'Drei'], [0, 1500, 3000]);
   Failed:=False;
   Remux.Chapters:=[TMediaChapter.Create('B', Milliseconds(1000)), TMediaChapter.Create('A', Milliseconds(0))];
   try

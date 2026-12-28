@@ -29,7 +29,8 @@ type
     FDuration: TMediaTime;
   public
     class function Create(AFontSize: Integer; AAnchor: TMediaAnchor = manBottom): TMediaTextSettings; static;
-    // A TrueType or OpenType file. Empty selects Arial on Windows.
+    // A TrueType or OpenType file. Empty selects Arial on Windows and the system's
+    // sans-serif font elsewhere, if FFmpeg was built with fontconfig.
     property FontFile: String read FFontFile write FFontFile;
     property FontSize: Integer read FFontSize write FFontSize;
     property ColorRGB: Cardinal read FColorRGB write FColorRGB;
@@ -322,9 +323,16 @@ begin
   if Font = '' then
     Font:=IncludeTrailingPathDelimiter(GetEnvironmentVariable('WINDIR')) + 'Fonts\arial.ttf';
 {$ENDIF}
-  Require(FileExists(Font), 'Font file not found: ' + Font);
+  // Elsewhere the system chooses, if FFmpeg was built with fontconfig.
+  if Font = '' then
+    Font:='font=Sans'
+  else
+  begin
+    Require(FileExists(Font), 'Font file not found: ' + Font);
+    Font:='fontfile=' + FilterValue(Font);
+  end;
   Result:=Default(TMediaVideoFilter);
-  Result.FExpression:='drawtext=expansion=none:fontfile=' + FilterValue(Font) + ':text=' + FilterValue(AText) +
+  Result.FExpression:='drawtext=expansion=none:' + Font + ':text=' + FilterValue(AText) +
     ':fontsize=' + IntToStr(ASettings.FontSize) + ':fontcolor=' + Color(ASettings.ColorRGB, ASettings.Opacity) +
     ':x=' + AnchorPosition(Ord(ASettings.Anchor) MOD 3, ASettings.MarginX, 'w', 'text_w') +
     ':y=' + AnchorPosition(Ord(ASettings.Anchor) DIV 3, ASettings.MarginY, 'h', 'text_h') +

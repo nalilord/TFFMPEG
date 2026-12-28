@@ -650,6 +650,64 @@ begin
   Result:=Follow = 0;
 end;
 
+// Built in, because Free Pascal on Unix converts code pages only with cwstring.
+function Windows1252ToUTF8(const ABytes: TBytes): TBytes;
+const
+  // $80 to $9F. The five that are not assigned stay control characters.
+  SPECIAL: Array[$80..$9F] of Word = ($20AC, $81, $201A, $0192, $201E, $2026, $2020, $2021, $02C6, $2030, $0160, $2039, $0152, $8D, $017D, $8F,
+    $90, $2018, $2019, $201C, $201D, $2022, $2013, $2014, $02DC, $2122, $0161, $203A, $0153, $9D, $017E, $0178);
+var
+  I, Count, Code: Integer;
+begin
+  Result:=nil;
+  SetLength(Result, Length(ABytes) * 3);
+  Count:=0;
+  for I:=0 to Length(ABytes) - 1 do
+  begin
+    Code:=ABytes[I];
+    if (Code >= $80) AND (Code <= $9F) then
+      Code:=SPECIAL[Code];
+    if Code < $80 then
+      Result[Count]:=Code
+    else
+    begin
+      if Code < $800 then
+        Result[Count]:=$C0 OR (Code SHR 6)
+      else
+      begin
+        Result[Count]:=$E0 OR (Code SHR 12);
+        Inc(Count);
+        Result[Count]:=$80 OR ((Code SHR 6) AND $3F);
+      end;
+      Inc(Count);
+      Result[Count]:=$80 OR (Code AND $3F);
+    end;
+    Inc(Count);
+  end;
+  SetLength(Result, Count);
+end;
+
+{$IF Defined(FPC) AND Defined(UNIX)}
+// Without cwstring, bytes would silently become the characters of the same number.
+procedure CheckConversion(AEncoding: TEncoding);
+var
+  Bytes: TBytes;
+  Text: UnicodeString;
+  I: Integer;
+begin
+  Bytes:=nil;
+  SetLength(Bytes, 1);
+  for I:=$80 to $FF do
+  begin
+    Bytes[0]:=I;
+    Text:=AEncoding.GetString(Bytes);
+    if (Length(Text) <> 1) OR (Ord(Text[1]) <> I) then
+      Exit;
+  end;
+  raise EConvertError.Create('the program needs the unit cwstring for it');
+end;
+{$ENDIF}
+
 // Text in a code page becomes UTF-8. Empty leaves the file to FFmpeg: binary
 // formats, large files and Unicode, for which it reads the byte order mark.
 function ReadLegacyText(const AFilename: String; ACodePage: Integer): TBytes;
@@ -682,9 +740,14 @@ begin
     Exit(nil);
   if ACodePage = 0 then
     ACodePage:=1252;
+  if ACodePage = 1252 then
+    Exit(Windows1252ToUTF8(Result));
   try
     Encoding:=TEncoding.GetEncoding(ACodePage);
     try
+{$IF Defined(FPC) AND Defined(UNIX)}
+      CheckConversion(Encoding);
+{$ENDIF}
       Result:=TEncoding.UTF8.GetBytes(Encoding.GetString(Result));
     finally
       Encoding.Free;

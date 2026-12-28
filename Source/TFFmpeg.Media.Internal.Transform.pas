@@ -87,6 +87,7 @@ begin
     else FFlags:=SWS_AREA;
   end;
   FScaler:=TFFmpegScaleContext.Create;
+  FScaler.Threads:=ASettings.Threads;
 end;
 
 destructor TVideoConverterSession.Destroy;
@@ -102,7 +103,7 @@ var
 begin
   Result:=ReferenceVideo(AFrame, ABacking);
   Result.format:=Ord(ModernFormat(TAVPixelFormat(Result.format), FullRange));
-  if FullRange then
+  if FullRange OR ((Result.format = Ord(AV_PIX_FMT_GRAY8)) AND (Result.color_range = AVCOL_RANGE_UNSPECIFIED)) then
     Result.color_range:=AVCOL_RANGE_JPEG;
 end;
 
@@ -128,6 +129,8 @@ begin
       AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Convert picture', 'Unsupported source color matrix');
   end;
+  if AFormat = AV_PIX_FMT_GRAY8 then
+    ColorRange:=AVCOL_RANGE_JPEG;
   if FSettings.Color.Matrix <> '' then
     Matrix:=FColor.Matrix;
   if FSettings.Color.RangeName <> '' then

@@ -23,8 +23,11 @@ type
   // The YUV formats store whole planes one after another; 10 bit samples take two
   // bytes, low byte first. mpfNative keeps the source's own layout: from a reader
   // the decoder's pictures, in a conversion the closest one the encoder takes.
+  // RGB names give the order of the bytes in memory. mpfYUYV422 and mpfUYVY422 hold
+  // two pixels in four bytes. mpfGray8 is brightness from 0 to 255, full range
+  // unless a color says otherwise.
   TMediaPixelFormat = (mpfUnknown, mpfRGB24, mpfBGRA32, mpfYUV420P, mpfYUV422P, mpfYUV444P, mpfYUV420P10, mpfYUV422P10,
-    mpfYUV444P10, mpfNV12, mpfP010, mpfNative);
+    mpfYUV444P10, mpfNV12, mpfP010, mpfNative, mpfRGBA32, mpfBGR24, mpfARGB32, mpfABGR32, mpfNV21, mpfYUYV422, mpfUYVY422, mpfGray8);
   // Readers and recorders deliver msfS16 or msfFloat32. The others come from decoders
   // and converters.
   TMediaSampleFormat = (msfUnknown, msfS16, msfFloat32, msfU8, msfS32, msfS64, msfFloat64);

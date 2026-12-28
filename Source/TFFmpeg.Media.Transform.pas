@@ -17,6 +17,7 @@ type
     FPixelFormat: TMediaPixelFormat;
     FScaling: TMediaScaling;
     FColor: TMediaColorInfo;
+    FThreads: Integer;
   public
     // Zero keeps the size of each picture.
     class function Create(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): TMediaVideoConverterSettings; static;
@@ -27,9 +28,13 @@ type
     property PixelFormat: TMediaPixelFormat read FPixelFormat write FPixelFormat;
     property Scaling: TMediaScaling read FScaling write FScaling;
     // Matrix and range of YUV output. Empty names keep those of YUV pictures and
-    // give BT.601 in limited range from RGB. Primaries and transfer are not
+    // give BT.601 in limited range from RGB; gray becomes full range. Primaries and transfer are not
     // converted; they only label pictures without their own.
     property Color: TMediaColorInfo read FColor write FColor;
+    // Threads that share the work on one picture. One, the default, stays on the
+    // calling thread; zero uses all processors. Worth it for 4K, mostly not for
+    // small pictures. A change of the matrix always takes one.
+    property Threads: Integer read FThreads write FThreads;
   end;
 
   // Changes size, layout and color matrix of any number of pictures. Pictures are
@@ -110,6 +115,7 @@ begin
   Result.FPixelFormat:=APixelFormat;
   Result.FScaling:=mslArea;
   Result.FColor:=Default(TMediaColorInfo);
+  Result.FThreads:=1;
 end;
 
 procedure TMediaVideoConverterSettings.Validate;
@@ -118,6 +124,8 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'Width and height must both be given, within the pixel limit, or both be zero');
   if FPixelFormat = mpfUnknown then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'A pixel format is required');
+  if (FThreads < 0) OR (FThreads > 64) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', '0 to 64 threads are supported');
 end;
 
 class function TMediaAudioConverterSettings.Create(ASampleFormat: TMediaSampleFormat; ASampleRate, AChannels: Integer): TMediaAudioConverterSettings;

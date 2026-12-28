@@ -209,7 +209,9 @@ end;
 destructor TPlayout.Destroy;
 begin
   FSource.Cancel;
-  WaitFor;
+  // Free Pascal cannot wait twice on Linux.
+  if NOT Finished then
+    WaitFor;
   inherited Destroy;
 end;
 

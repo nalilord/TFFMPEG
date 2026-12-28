@@ -4,6 +4,9 @@ program MediaFilterSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
 {$ELSE}
   System.SysUtils,
@@ -178,7 +181,7 @@ begin
       Check((Marked(Frame, X, Y) > 20) = ((X = 2) AND (Y = 2)), 'Text at the bottom right');
   // Every character with a meaning in filter descriptions, taken literally.
   Settings:=TMediaTextSettings.Create(16, manCenter);
-  Expected:=Marked(Apply([TMediaVideoFilter.Text('  %{n}: it''s "a\b"; [x], 100% = ' + Char($E4), Settings)], Picture(0, 0, 900, 150, 0)), 1, 1);
+  Expected:=Marked(Apply([TMediaVideoFilter.Text('  %{n}: it''s "a\b"; [x], 100% = ' + A_UMLAUT, Settings)], Picture(0, 0, 900, 150, 0)), 1, 1);
   Check(Expected > 400, 'Special characters: ' + IntToStr(Expected));
   Settings.Start:=Milliseconds(400);
   Settings.Duration:=Milliseconds(200);

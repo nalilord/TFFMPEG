@@ -201,7 +201,9 @@ end;
 destructor TSender.Destroy;
 begin
   FSource.Cancel;
-  WaitFor;
+  // Free Pascal cannot wait twice on Linux.
+  if NOT Finished then
+    WaitFor;
   if FError <> '' then
     Report('Sender: ' + FError);
   inherited Destroy;
@@ -244,7 +246,8 @@ end;
 
 destructor TLossySender.Destroy;
 begin
-  WaitFor;
+  if NOT Finished then
+    WaitFor;
   inherited Destroy;
 end;
 
@@ -299,7 +302,8 @@ end;
 
 destructor TRTSPSender.Destroy;
 begin
-  WaitFor;
+  if NOT Finished then
+    WaitFor;
   inherited Destroy;
 end;
 
@@ -375,7 +379,8 @@ end;
 
 destructor TCanceller.Destroy;
 begin
-  WaitFor;
+  if NOT Finished then
+    WaitFor;
   inherited Destroy;
 end;
 
@@ -453,7 +458,8 @@ end;
 
 destructor TRecorder.Destroy;
 begin
-  WaitFor;
+  if NOT Finished then
+    WaitFor;
   inherited Destroy;
 end;
 

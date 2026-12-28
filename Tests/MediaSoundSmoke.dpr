@@ -4,6 +4,9 @@ program MediaSoundSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
   Math,
 {$ELSE}

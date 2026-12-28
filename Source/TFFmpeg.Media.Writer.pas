@@ -537,7 +537,7 @@ begin
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Interlaced video requires a height that is a multiple of 4');
     if FVideo.TimeBase.Known AND ((FTiming <> mwtPreserve) OR (FVideo.TimeBase.Numerator < 1) OR (FVideo.TimeBase.Value > 1)) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'A time base of at most one second belongs to preserved timing');
-    if FVideo.PixelFormat IN [mpfRGB24, mpfBGRA32] then
+    if RGBPixelBytes(FVideo.PixelFormat) > 0 then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video is encoded in a YUV pixel format');
     NativeColor(FVideo.Color);
     ValidateOptions(FVideo.Options, mosEncoder);

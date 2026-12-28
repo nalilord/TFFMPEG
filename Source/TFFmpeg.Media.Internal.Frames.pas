@@ -398,14 +398,14 @@ begin
       TInterlocked.Increment(Lent.Holders);
 {$ENDIF}
     end;
-    if APlanes.PixelFormat IN [mpfRGB24, mpfBGRA32] then
+    if RGBPixelBytes(APlanes.PixelFormat) > 0 then
     begin
       Frame.colorspace:=AVCOL_SPC_RGB;
       Frame.color_range:=AVCOL_RANGE_JPEG;
       Frame.color_primaries:=AVCOL_PRI_BT709;
       Frame.color_trc:=AVCOL_TRC_IEC61966_2_1;
     end else
-      TagFrame(Frame, NativeColor(AColor));
+      TagFrame(Frame, PictureColor(APlanes.PixelFormat, AColor));
     if NOT SafeToReadOn(APlanes, Known) then
       DetachFrame(Frame);
     Result:=TMediaNativeVideo.Create(Frame, ATimestamp, ADuration, AStreamIndex, False);
@@ -652,11 +652,9 @@ var
 begin
   if (AWidth <= 0) OR (AHeight <= 0) OR (Int64(AWidth) * AHeight > MEDIA_MAX_PIXELS) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'Invalid dimensions or pixel limit exceeded');
-  case APixelFormat of
-    mpfRGB24: BytesPerPixel:=3;
-    mpfBGRA32: BytesPerPixel:=4;
-    else raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'An explicit supported pixel format is required');
-  end;
+  BytesPerPixel:=RGBPixelBytes(APixelFormat);
+  if BytesPerPixel = 0 then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'An explicit supported pixel format is required');
   Required:=Int64(AStride) * AHeight;
   if (AStride < Int64(AWidth) * BytesPerPixel) OR (Required > MEDIA_MAX_BUFFER_BYTES) OR (Required <> Length(ABytes)) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Copy video', 'Buffer size/positive stride mismatch or allocation limit exceeded');
@@ -999,8 +997,8 @@ end;
 function CreateVideoCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
   const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
 begin
-  if APixelFormat IN [mpfYUV420P..mpfP010] then
-    Exit(CreateColorCopy(ABytes, AWidth, AHeight, AStride, APixelFormat, NativeColor(Default(TMediaColorInfo)), ATimestamp, AStreamIndex,
+  if IsNamedYUV(APixelFormat) then
+    Exit(CreateColorCopy(ABytes, AWidth, AHeight, AStride, APixelFormat, PictureColor(APixelFormat, Default(TMediaColorInfo)), ATimestamp, AStreamIndex,
       AFormatChanged));
   Result:=TMediaOwnedVideo.Create(ABytes, AWidth, AHeight, AStride, APixelFormat, ATimestamp, AStreamIndex, AFormatChanged);
 end;
@@ -1060,14 +1058,13 @@ begin
   end;
 
   // Pictures of the application's own classes; YUV planes are taken as a copy.
-  if AFrame.PixelFormat IN [mpfYUV420P..mpfP010] then
-    Exit(CopyYUV(AFrame.CopyBytes, AFrame.Width, AFrame.Height, AFrame.Stride, AFrame.PixelFormat, NativeColor(Default(TMediaColorInfo))));
+  if IsNamedYUV(AFrame.PixelFormat) then
+    Exit(CopyYUV(AFrame.CopyBytes, AFrame.Width, AFrame.Height, AFrame.Stride, AFrame.PixelFormat,
+      PictureColor(AFrame.PixelFormat, Default(TMediaColorInfo))));
 
-  case AFrame.PixelFormat of
-    mpfRGB24: BytesPerPixel:=3;
-    mpfBGRA32: BytesPerPixel:=4;
-    else raise EFFmpegMediaError.Create(mecInvalidSettings, 'Reference video', 'A frame with a named pixel format is required');
-  end;
+  BytesPerPixel:=RGBPixelBytes(AFrame.PixelFormat);
+  if BytesPerPixel = 0 then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Reference video', 'A frame with a named pixel format is required');
   if (AFrame.Width < 1) OR (AFrame.Height < 1) OR (Int64(AFrame.Width) * AFrame.Height > MEDIA_MAX_PIXELS) OR
     (AFrame.Stride < Int64(AFrame.Width) * BytesPerPixel) OR (Int64(AFrame.Stride) * AFrame.Height > MEDIA_MAX_BUFFER_BYTES) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Reference video', 'Invalid frame geometry/stride or buffer limit exceeded');
@@ -1081,9 +1078,7 @@ begin
   Result.height:=AFrame.Height;
   Result.linesize[0]:=AFrame.Stride;
   Result.data[0]:=@ABackingBytes[0];
-  Result.format:=Ord(AV_PIX_FMT_BGRA);
-  if AFrame.PixelFormat = mpfRGB24 then
-    Result.format:=Ord(AV_PIX_FMT_RGB24);
+  Result.format:=Ord(NativePixelFormat(AFrame.PixelFormat));
   Result.colorspace:=AVCOL_SPC_RGB;
   Result.color_range:=AVCOL_RANGE_JPEG;
   Result.color_primaries:=AVCOL_PRI_BT709;

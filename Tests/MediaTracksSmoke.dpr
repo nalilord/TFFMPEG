@@ -4,6 +4,9 @@ program MediaTracksSmoke;
 
 uses
 {$IFDEF FPC}
+  {$IFDEF UNIX}
+  cthreads,
+  {$ENDIF}
   SysUtils,
   Classes,
 {$ELSE}
@@ -258,7 +261,7 @@ begin
   CheckSound(Name, 3, 1320, 1, 5);
   Text:=Subtitles(ADirectory, Name, 4);
   CheckHas(Text, '00:00:00,500 --> 00:00:01,500'#10'Guten Tag', 'MP4');
-  CheckHas(Text, '00:00:02,000 --> 00:00:04,000'#10'Zw' + Char($F6) + 'lf <i>Boxk' + Char($E4) + 'mpfer</i>'#10'jagen', 'MP4');
+  CheckHas(Text, '00:00:02,000 --> 00:00:04,000'#10'Zw' + O_UMLAUT + 'lf <i>Boxk' + A_UMLAUT + 'mpfer</i>'#10'jagen', 'MP4');
   CheckHas(Text, '00:00:05,000 --> 00:00:05,600'#10'Ende', 'MP4');
   // MP4 cannot overlap texts, so both share the first second.
   Text:=Subtitles(ADirectory, Name, 5);
@@ -414,7 +417,7 @@ begin
   Streams:=TMediaProbe.ProbeFile(Name, TMediaInputSettings.Default).Streams;
   Check((Length(Streams) = 4) AND Streams[2].DefaultTrack AND NOT Streams[3].DefaultTrack AND (Streams[3].Language = 'deu'), 'Added files: ' + Tracks(Name));
   CheckHas(Subtitles(ADirectory, Name, 2), '00:00:00,000 --> 00:00:00,500'#10'Guten Tag', 'Offset');
-  CheckHas(Subtitles(ADirectory, Name, 3), 'Gr' + Char($FC) + 'n', 'Code page');
+  CheckHas(Subtitles(ADirectory, Name, 3), 'Gr' + U_UMLAUT + 'n', 'Code page');
 end;
 
 // Bright pixels in the lower half at a time.
