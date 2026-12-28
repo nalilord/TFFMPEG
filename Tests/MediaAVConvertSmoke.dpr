@@ -118,7 +118,7 @@ end;
 procedure TestVFR(const AFilename: String; AConstant: Boolean);
 const
   Times: Array[0..4] of Int64 = (0, 100000, 350000, 400000, 900000);
-  ConstantIDs: Array[0..9] of Integer = (0, 1, 1, 1, 3, 3, 3, 3, 3, 4);
+  ConstantIDs: Array[0..9] of Integer = (0, 1, 1, 2, 3, 3, 3, 3, 3, 4);
 var
   Settings: TMediaAVConvertSettings;
   Converted: TMediaConversionResult;
@@ -134,7 +134,7 @@ begin
     Settings.VideoTiming:=mvpConstantRate;
   Converted:=TMediaConvert.MediaFile(Fixture('vfr.mp4'), AFilename, Settings);
   if AConstant then
-    Check((Converted.VideoFrames = 10) AND (Converted.DuplicatedFrames = 6) AND (Converted.DroppedFrames = 1), 'CFR duplicate/drop rules and counters')
+    Check((Converted.VideoFrames = 10) AND (Converted.DuplicatedFrames = 5) AND (Converted.DroppedFrames = 0), 'CFR duplicate/drop rules and counters')
   else
     Check((Converted.VideoFrames = 5) AND (Converted.DuplicatedFrames = 0) AND (Converted.DroppedFrames = 0), 'Preserved VFR counters');
   Check((Converted.AudioSamples = 0) AND (Converted.AudioEncoderName = ''), 'Absent default audio is omitted explicitly');
@@ -369,7 +369,7 @@ begin
       Settings.VideoTiming:=mvpConstantRate;
       Converted:=TMediaConvert.MediaFile(ASource, AConstant, Settings);
       Reader:=TMediaReader.OpenFile(AConstant, TMediaReaderSettings.Default);
-      Check(Converted.Duration.Microseconds = 1500000, 'CFR endpoint extends by less than one frame');
+      Check(Converted.Duration.Microseconds = 1400000, 'CFR endpoint is within half a frame');
     end;
     FirstVideo:=TMediaTime.Unknown;
     FirstAudio:=TMediaTime.Unknown;
@@ -391,7 +391,7 @@ begin
     if Pass = 0 then
       Check(Abs(FirstVideo.Subtract(FirstAudio).Microseconds - 250000) <= 1000, 'Video retains later 250-ms start')
     else
-      Check(Abs(FirstVideo.Subtract(FirstAudio).Microseconds - 300000) <= 1000, 'CFR starts on the first global grid point at/after video start');
+      Check(Abs(FirstVideo.Subtract(FirstAudio).Microseconds - 200000) <= 1000, 'CFR starts on the global grid point nearest to the video start');
     Reader.Close;
   end;
 end;

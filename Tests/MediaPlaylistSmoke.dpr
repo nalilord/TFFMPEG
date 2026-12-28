@@ -612,12 +612,6 @@ begin
   end;
 end;
 
-// FFV1 cannot be sent.
-function CanSend: Boolean;
-begin
-  Result:=VideoEncoder = 'libx264';
-end;
-
 procedure TestLive;
 var
   List: IMediaPlaylist;
@@ -628,8 +622,6 @@ var
   Network: TMediaReceiveSettings;
   Address: String;
 begin
-  if NOT CanSend then
-    Exit;
   EnterCriticalSection(Lock);
   Inc(Port, 3);
   Address:='udp://127.0.0.1:' + IntToStr(Port);
@@ -674,8 +666,6 @@ var
   Address, Picture, Sound: String;
   Count: Integer;
 begin
-  if NOT CanSend then
-    Exit;
   EnterCriticalSection(Lock);
   Inc(Port, 3);
   Address:='udp://127.0.0.1:' + IntToStr(Port);
@@ -745,7 +735,7 @@ begin
 {$ENDIF}
     Randomize;
     Port:=21000 + Random(20000);
-    VideoEncoder:=Available('libx264', 'ffv1');
+    VideoEncoder:=Available('libx264', 'mpeg2video');
     AudioEncoder:=Available('aac', 'mp2');
     if (VideoEncoder = '') OR (AudioEncoder = '') then
     begin

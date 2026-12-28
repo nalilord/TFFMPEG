@@ -240,8 +240,10 @@ Sync use common values and are untested. Other hardware codecs target a bitrate.
 `mebMediaFoundation` normally runs Windows' software encoder.
 
 Video conversion preserves source timing by default. Set
-`Settings.VideoTiming:=mvpConstantRate` to request constant-rate output. Use
-`ConvertURL` for HTTP/HTTPS input or a [live source](#receive-from-the-network).
+`Settings.VideoTiming:=mvpConstantRate` for constant-rate output, which repeats or
+drops pictures as needed and allows B-frames. MPEG-1 and MPEG-2 always use it, at
+the nearest standard rate (23.976 to 60) that shows every picture unless you set one.
+Use `ConvertURL` for HTTP/HTTPS input or a [live source](#receive-from-the-network).
 
 Pictures stay in the decoder's YUV format from source to encoder and keep the
 source's color. Output is 8 bit 4:2:0 unless you ask for more:

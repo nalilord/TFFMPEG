@@ -148,6 +148,11 @@ begin
   end;
   if ASettings.Timing = mwtPreserve then
     FOutput.FormatContext.avoid_negative_ts:=AVFMT_AVOID_NEG_TS_DISABLED;
+  // The first packets decide how far times are moved to avoid negative ones, so wait
+  // for a picture that needs longer than the sound. Live output cannot wait as long.
+  FOutput.FormatContext.max_interleave_delta:=10000000;
+  if ASettings.Network.Enabled then
+    FOutput.FormatContext.max_interleave_delta:=3000000;
   Metadata:=ASettings.Metadata;
   for I:=0 to Length(Metadata) - 1 do
   begin

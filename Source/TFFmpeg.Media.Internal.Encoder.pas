@@ -119,6 +119,10 @@ function ClosestPixelFormat(const AEncoderName: String; ASource: TAVPixelFormat)
 // About 0.1 bits per pixel, twice that for the older codecs.
 function DefaultVideoBitRate(const AEncoderName: String; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): Int64;
 function HasQualityLevels(const AEncoderName: String): Boolean;
+// MPEG-1 and MPEG-2 cannot store other picture times than those of one of eight rates.
+function NeedsFixedRate(const AEncoderName: String): Boolean;
+// The one that shows every picture of the source; the highest is 60.
+function StandardFrameRate(const ARate: TMediaRate): TMediaRate;
 // Encodes a picture, since drivers are only involved from there on.
 function EncoderWorks(const AVideo: TMediaVideoEncoding): Boolean;
 // Gives MP4/MOV files with AAC a clock that represents every track exactly.
@@ -342,6 +346,34 @@ begin
     (AEncoderName = 'libvpx-vp9');
   if StartsWith(AEncoderName, 'h264_') OR StartsWith(AEncoderName, 'hevc_') then
     Result:=EndsWith(AEncoderName, '_nvenc') OR EndsWith(AEncoderName, '_qsv') OR EndsWith(AEncoderName, '_amf');
+end;
+
+function NeedsFixedRate(const AEncoderName: String): Boolean;
+var
+  Codec: PAVCodec;
+begin
+  Codec:=avcodec_find_encoder_by_name(PAnsiChar(StringToUTF8String(AEncoderName)));
+  Result:=Assigned(Codec);
+  if Result then
+    Result:=(Codec.id = AV_CODEC_ID_MPEG1VIDEO) OR (Codec.id = AV_CODEC_ID_MPEG2VIDEO);
+end;
+
+function StandardFrameRate(const ARate: TMediaRate): TMediaRate;
+const
+  NUMERATORS: Array[0..7] of Integer = (24000, 24, 25, 30000, 30, 50, 60000, 60);
+  DENOMINATORS: Array[0..7] of Integer = (1001, 1, 1, 1001, 1, 1, 1001, 1);
+var
+  Rate: TMediaRate;
+  I: Integer;
+begin
+  Result:=TMediaRate.Create(60, 1);
+  // Containers with coarse clocks only give an approximate rate.
+  for I:=High(NUMERATORS) downto 0 do
+  begin
+    Rate:=TMediaRate.Create(NUMERATORS[I], DENOMINATORS[I]);
+    if Rate.Value >= ARate.Value * 0.9995 then
+      Result:=Rate;
+  end;
 end;
 
 function DefaultVideoBitRate(const AEncoderName: String; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): Int64;
@@ -791,7 +823,7 @@ procedure TMediaEncoderCore.SubmitNextVideo(const AFrame: IMediaVideoFrame);
 begin
   if NOT Assigned(AFrame) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'A video frame is required');
-  if FTiming = mwtPreserve then
+  if FTiming <> mwtGenerate then
     SubmitVideoAt(AFrame, AFrame.Timestamp, AFrame.Duration)
   else
     SubmitVideo(AFrame, FVideoFrames, 1);
@@ -802,17 +834,29 @@ var
   EndTime: TMediaTime;
   Clock: TMediaRate;
   First, Next: Int64;
+
+  // Conversion to ticks rounds down, and microseconds are a little too small already.
+  function Nearest(const ATime: TMediaTime): Int64;
+  begin
+    Result:=(ATime.ToTicks(TMediaRate.Create(Clock.Numerator, Clock.Denominator * 2)) + 1) DIV 2;
+  end;
+
 begin
-  if FTiming <> mwtPreserve then
-    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Explicit timing requires the preserve timestamp policy');
+  if FTiming = mwtGenerate then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Explicit timing requires the preserve or fixed rate policy');
   if NOT ATimestamp.Valid OR (ATimestamp.Microseconds < 0) OR NOT ADuration.Valid OR (ADuration.Microseconds < 1) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Known nonnegative timestamp and positive duration are required');
   EndTime:=ATimestamp.Add(ADuration);
   if EndTime.Compare(ATimestamp) <= 0 then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit timed video', 'Video interval must advance');
-  Clock:=TMediaRate.Create(1, FEncoder.CodecContext.time_base.den);
+  Clock:=TMediaRate.Create(FEncoder.CodecContext.time_base.num, FEncoder.CodecContext.time_base.den);
   First:=ATimestamp.ToTicks(Clock);
   Next:=EndTime.ToTicks(Clock);
+  if FTiming = mwtFixedRate then
+  begin
+    First:=Nearest(ATimestamp);
+    Next:=Nearest(EndTime);
+  end;
   if Next <= First then
     Next:=First + 1;
   if (FVideoFrames > 0) AND (First <= FLastVideoPTS) then
@@ -992,7 +1036,7 @@ var
   Missing, Done: Int64;
   Count, SampleBytes: Integer;
 begin
-  if NOT Assigned(ABuffer) OR AudioStarted OR (FTiming <> mwtPreserve) OR NOT ABuffer.Timestamp.Valid OR (ABuffer.SampleRate < 8000) then
+  if NOT Assigned(ABuffer) OR AudioStarted OR (FTiming = mwtGenerate) OR NOT ABuffer.Timestamp.Valid OR (ABuffer.SampleRate < 8000) then
     Exit;
   Rate:=TMediaRate.Create(1, ABuffer.SampleRate);
   SampleBytes:=ABuffer.ChannelLayout.Channels * 2;
@@ -1052,7 +1096,7 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'PCM byte count does not match its descriptor');
   if FAudioInputSamples > High(Int64) - ABuffer.SampleCount then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Input sample count overflow');
-  if FTiming = mwtPreserve then
+  if FTiming <> mwtGenerate then
   begin
     if NOT ABuffer.Timestamp.Valid OR (ABuffer.Timestamp.Microseconds < 0) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Timestamp preservation requires known nonnegative audio timestamps');
@@ -1084,7 +1128,7 @@ begin
       FInputRate:=ABuffer.SampleRate;
       FInputChannels:=Layout.Channels;
       FInputFormat:=ABuffer.SampleFormat;
-      if FTiming = mwtPreserve then
+      if FTiming <> mwtGenerate then
       begin
         FAudioAnchor:=ABuffer.Timestamp;
         FAudioStartTicks:=FAudioAnchor.ToTicks(TMediaRate.Create(1, FAudio.SampleRate));

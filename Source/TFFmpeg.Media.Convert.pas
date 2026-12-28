@@ -14,6 +14,8 @@ uses
 
 type
   TMediaMetadataPolicy = (mmpStripSource, mmpCopyContainerText);
+  // Constant rate repeats or drops pictures as needed. It is always used for MPEG-1
+  // and MPEG-2, which then get the next standard rate unless one is set.
   TMediaVideoTimingPolicy = (mvpPreserveTiming, mvpConstantRate);
 
   TMediaAudioConvertSettings = record
@@ -632,7 +634,7 @@ var
   Status: TMediaReadStatus;
   Streams: TMediaStreams;
   Stream: TMediaStreamInfo;
-  TotalDuration, ProcessedTime, EndTime, FramePeriod: TMediaTime;
+  TotalDuration, ProcessedTime, EndTime, FramePeriod, HalfPeriod: TMediaTime;
   FrameBase: TMediaRate;
   SelectedVideo, SelectedAudio, I: Integer;
   NextFrameIndex, ProcessedBytes: Int64;
@@ -640,7 +642,7 @@ var
   PendingStream: TMediaStreamInfo;
   Range: TMediaAudioRange;
   RangeStart, RangeOrigin: TMediaTime;
-  VideoDone, AutomaticSize, SkipsEarly: Boolean;
+  VideoDone, AutomaticSize, SkipsEarly, FixedRate: Boolean;
   SourceWidth, SourceHeight: Integer;
   TargetFormat: TAVPixelFormat;
   TargetColor: TMediaNativeColor;
@@ -696,6 +698,12 @@ var
         if NOT VideoEncoding.FrameRate.Known then
         begin
           Rate:=Streams[I].FrameRate;
+          if NeedsFixedRate(VideoEncoding.EncoderName) then
+          begin
+            if NOT Rate.Known then
+              Rate:=TMediaRate.Create(25, 1);
+            Rate:=StandardFrameRate(Rate);
+          end;
           if NOT Rate.Known OR (Rate.Value > 240) then
           begin
             if ASettings.VideoTiming = mvpConstantRate then
@@ -767,17 +775,19 @@ var
     if (Result.FVideoFrames = 0) AND (Result.FDroppedFrames = 0) then
     begin
       NextFrameIndex:=StartTime.ToTicks(FrameBase);
-      if TMediaTime.FromTicks(NextFrameIndex, FrameBase).Compare(StartTime) < 0 then
+      if TMediaTime.FromTicks(NextFrameIndex, FrameBase).Add(HalfPeriod).Compare(StartTime) < 0 then
         Inc(NextFrameIndex);
     end;
     Rendered:=nil;
-    if ASettings.VideoTiming = mvpPreserveTiming then
+    if NOT FixedRate then
       EmitFrame(StartTime, EndTime.Subtract(StartTime))
     else
     begin
+      // Each output picture shows what the source shows in its middle. Its beginning
+      // would double and lose pictures when the source's times are rounded.
       Emitted:=0;
       GridTime:=TMediaTime.FromTicks(NextFrameIndex, FrameBase);
-      while GridTime.Compare(EndTime) < 0 do
+      while GridTime.Add(HalfPeriod).Compare(EndTime) < 0 do
       begin
         if NextFrameIndex = High(Int64) then
           raise EFFmpegMediaError.Create(mecEncode, 'AV conversion', 'Constant-rate frame grid overflow');
@@ -906,6 +916,15 @@ begin
     AutomaticSize:=False;
     if VideoEncoding.Enabled then
       ResolveVideo;
+    FixedRate:=ASettings.VideoTiming = mvpConstantRate;
+    if VideoEncoding.Enabled AND NOT FixedRate AND NeedsFixedRate(VideoEncoding.EncoderName) then
+    begin
+      FixedRate:=True;
+      PostMediaMessage(mmlInfo, 'The video codec needs a constant rate; using ' + FloatToStr(Round(VideoEncoding.FrameRate.Value * 100) / 100) +
+        ' pictures per second');
+    end;
+    if FixedRate then
+      WriterSettings.Timing:=mwtFixedRate;
     WriterSettings.Video:=VideoEncoding;
     if SelectedAudio >= 0 then
       ResolveAudio(Reader.Info, SelectedAudio, WriterSettings);
@@ -926,10 +945,12 @@ begin
     VideoDone:=SelectedVideo < 0;
     FrameBase:=TMediaRate.Unknown;
     FramePeriod:=TMediaTime.Unknown;
+    HalfPeriod:=TMediaTime.Unknown;
     if VideoEncoding.Enabled then
     begin
       FrameBase:=TMediaRate.Create(VideoEncoding.FrameRate.Denominator, VideoEncoding.FrameRate.Numerator);
       FramePeriod:=TMediaTime.FromTicks(1, FrameBase);
+      HalfPeriod:=TMediaTime.FromMicroseconds(FramePeriod.Microseconds DIV 2);
     end;
     NextFrameIndex:=0;
     Writer:=TMediaWriter.OpenFile(ADestination, WriterSettings, AToken);

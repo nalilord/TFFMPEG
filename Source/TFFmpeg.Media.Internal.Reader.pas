@@ -107,6 +107,8 @@ type
     FAudioInputFormat: Integer;
     FAudioInputRate: Integer;
     FAudioAnchor: TMediaTime;
+    // After seeking until the first picture or sound of each stream.
+    FResuming: Array[0..1] of Boolean;
     FAudioOutputSamples: Int64;
     FAudioInputSamples: Int64;
     FAudioPacketDuration: Boolean;
@@ -122,6 +124,12 @@ type
     FDeinterlacerFinished: Boolean;
     FDeinterlacerFormat: Array[0..2] of Integer;
     FVideoSourceBase: TMediaRate;
+    // Where the next picture belongs, in the decoder's time base.
+    FNextPicture: Int64;
+    FProgramStream, FDeviates: Boolean;
+    FDeviation: Int64;
+    procedure CheckPictureTime;
+    function ReceivePicture: Integer;
     function ReceiveVideo: Integer;
     procedure CheckColor;
     procedure OpenDeinterlacer;
@@ -132,6 +140,7 @@ type
     procedure NextGapFrame;
     procedure ResetPump;
     function SkipDamage(ACode: Integer): Boolean;
+    function SkipRemainder(ADecoder, ACode: Integer): Boolean;
     function Pump(out ASample: IMediaSample): TMediaReadStatus;
   public
     constructor Create(const AFilename: String; const ABytes: TBytes; AUseBytes: Boolean;
@@ -589,7 +598,10 @@ begin
         raise EFFmpegMediaError.Create(mecUnsupported, 'Open reader', 'Selected audio exceeds the 32-channel input limit');
       FTimeBases[I]:=PublicRate(Stream.time_base);
       if I = 0 then
+      begin
         FVideoSourceBase:=FTimeBases[0];
+        FProgramStream:=UTF8PtrToString(FInput.FormatContext.iformat.name) = 'mpeg';
+      end;
       if I = 1 then
         FAudioPacketDuration:=(Stream.codecpar.codec_id = AV_CODEC_ID_AAC) AND
           (Pos(',mov,', ',' + UTF8PtrToString(FInput.FormatContext.iformat.name) + ',') > 0);
@@ -676,6 +688,8 @@ begin
   FResamplerOpen:=False;
   FAudioDrained:=FStreamIndexes[1] < 0;
   av_channel_layout_uninit(@FAudioInputLayout);
+  FNextPicture:=AV_NOPTS_VALUE;
+  FDeviates:=False;
   FAudioAnchor:=TMediaTime.Unknown;
   FAudioOutputSamples:=0;
   FAudioInputSamples:=0;
@@ -713,6 +727,45 @@ begin
   FDeinterlacerFormat[2]:=FFrame.format;
 end;
 
+// A packet may begin between the headers of a picture and the picture itself. FFmpeg
+// then gives it the time of the next one, so a single deviating time is not believed.
+procedure TMediaReaderSession.CheckPictureTime;
+var
+  Deviation: Int64;
+begin
+  if NOT FProgramStream OR (FNextPicture = AV_NOPTS_VALUE) OR (FFrame.best_effort_timestamp = AV_NOPTS_VALUE) then
+    Exit;
+  Deviation:=FFrame.best_effort_timestamp - FNextPicture;
+  if Abs(Deviation) <= FFrame.duration DIV 2 then
+  begin
+    FDeviates:=False;
+    Exit;
+  end;
+  if FDeviates AND (Abs(Deviation - FDeviation) <= FFrame.duration DIV 2) then
+  begin
+    FDeviates:=False;
+    Exit;
+  end;
+  FDeviates:=True;
+  FDeviation:=Deviation;
+  FFrame.best_effort_timestamp:=FNextPicture;
+end;
+
+// Program streams only store a time now and then; the pictures between follow on.
+function TMediaReaderSession.ReceivePicture: Integer;
+begin
+  Result:=FDecoders[0].ReceiveFrame(FFrame);
+  if Result < 0 then
+    Exit;
+  CheckPictureTime;
+  if FFrame.best_effort_timestamp = AV_NOPTS_VALUE then
+    FFrame.best_effort_timestamp:=FNextPicture;
+  FNextPicture:=AV_NOPTS_VALUE;
+  if (FFrame.best_effort_timestamp <> AV_NOPTS_VALUE) AND (FFrame.duration > 0) AND
+    (FFrame.best_effort_timestamp <= High(Int64) - FFrame.duration) then
+    FNextPicture:=FFrame.best_effort_timestamp + FFrame.duration;
+end;
+
 // Returns decoder codes: a deinterlaced picture in FFrame, EAGAIN or EOF.
 function TMediaReaderSession.ReceiveVideo: Integer;
 var
@@ -730,7 +783,7 @@ begin
       if Ended then
         Exit(AVERROR_EOF);
     end;
-    Result:=FDecoders[0].ReceiveFrame(FFrame);
+    Result:=ReceivePicture;
     if (Result = AVERROR_EOF) AND Assigned(FDeinterlacer) AND NOT FDeinterlacerFinished then
     begin
       FDeinterlacerFinished:=True;
@@ -1024,6 +1077,12 @@ begin
   FDamaged:=FDamaged OR Result;
 end;
 
+// Seeking may land within a packet, whose remainder cannot be decoded.
+function TMediaReaderSession.SkipRemainder(ADecoder, ACode: Integer): Boolean;
+begin
+  Result:=FResuming[ADecoder] AND (ACode = AVERROR_INVALIDDATA);
+end;
+
 function TMediaReaderSession.Pump(out ASample: IMediaSample): TMediaReadStatus;
 var
   I, Code: Integer;
@@ -1055,14 +1114,20 @@ begin
         if (I = 0) AND (FSettings.Deinterlace <> mdiOff) then
           Code:=ReceiveVideo
         else
+        if I = 0 then
+          Code:=ReceivePicture
+        else
           Code:=FDecoders[I].ReceiveFrame(FFrame);
         if Code = AVERROR_EOF then
           FDecoderDone[I]:=True
         else
         if Code <> AVERROR_EAGAIN then
         begin
-          if SkipDamage(Code) then
+          if SkipRemainder(I, Code) OR SkipDamage(Code) then
+          begin
+            ReceivedFrame:=True;
             Continue;
+          end;
           if Code < 0 then
             raise EFFmpegMediaError.Create(mecDecode, 'Receive sample', FFmpegErrorText(Code), Code);
           if (FFrame.decode_error_flags <> 0) AND SkipDamage(AVERROR_INVALIDDATA) then
@@ -1073,6 +1138,7 @@ begin
           end;
           if FFrame.decode_error_flags <> 0 then
             raise EFFmpegMediaError.Create(mecDecode, 'Receive sample', 'Decoder reported damaged frame data');
+          FResuming[I]:=False;
           ReceivedFrame:=True;
           Backpressure:=0;
           try
@@ -1110,7 +1176,7 @@ begin
           raise EFFmpegMediaError.Create(mecDecode, 'Send sample packet', 'Decoder send/receive made no progress');
         Continue;
       end;
-      if (Code < 0) AND NOT SkipDamage(Code) then
+      if (Code < 0) AND NOT SkipRemainder(FPendingDecoder, Code) AND NOT SkipDamage(Code) then
         raise EFFmpegMediaError.Create(mecDecode, 'Send sample packet', FFmpegErrorText(Code), Code);
       av_packet_unref(FPacket);
       FPendingDecoder:=-1;
@@ -1225,6 +1291,8 @@ begin
       if Assigned(FDecoders[I]) then
         FDecoders[I].Reset;
     ResetPump;
+    for I:=0 to 1 do
+      FResuming[I]:=True;
   except
     on E: EMediaCancelled do
     begin

@@ -15,7 +15,10 @@ const
 
 type
   TMediaWriterState = (mwsConfiguring, mwsWriting, mwsFinished, mwsAborted, mwsFailed);
-  TMediaWriterTiming = (mwtGenerate, mwtPreserve);
+  // Generated times count the pictures and sound samples. Preserved ones are kept to
+  // the microsecond, without B-frames. A fixed rate keeps them too, but moves every
+  // picture to the nearest tick of FrameRate; this suits B-frames and MPEG-2.
+  TMediaWriterTiming = (mwtGenerate, mwtPreserve, mwtFixedRate);
   TMediaFrameIndices = Array of Int64;
   TMediaVideoCodec = (mvcH264, mvcHEVC, mvcAV1, mvcVP9, mvcVP8, mvcMPEG2, mvcMPEG4);
   TMediaAudioCodec = (macAAC, macMP3, macOpus, macVorbis, macFLAC, macPCM, macAC3, macEAC3, macMP2);
@@ -169,7 +172,7 @@ type
   end;
 
   // Thread-confined. Submission borrows immutable samples only for the call.
-  // Generated timing starts at zero; preservation requires explicit presentation times.
+  // Generated timing starts at zero; the others require explicit presentation times.
   IMediaWriter = interface
     ['{96D8C656-057A-4999-B4DE-6E6B803C3777}']
     function GetState: TMediaWriterState;
@@ -501,7 +504,7 @@ var
 begin
   ValidateChapters(FChapters);
   ValidateName(FMuxerName, 'Muxer');
-  if NOT (FTiming IN [mwtGenerate, mwtPreserve]) then
+  if NOT (FTiming IN [mwtGenerate, mwtPreserve, mwtFixedRate]) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Unsupported timestamp policy');
   if NOT FVideo.Enabled AND NOT FAudio.Enabled then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Enable at least one stream');
