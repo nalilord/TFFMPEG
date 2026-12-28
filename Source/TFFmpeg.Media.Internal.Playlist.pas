@@ -990,6 +990,13 @@ begin
     FLayout:=TMediaChannelLayout.Mono;
   Video:=ASettings.Convert.Output.Video;
   FFrameRate:=Video.FrameRate;
+  // Interlaced output is built from one picture per field.
+  if Video.Scan IN [mscTopFieldFirst, mscBottomFieldFirst] then
+  begin
+    FFrameRate:=TMediaRate.Create(Int64(Video.FrameRate.Numerator) * 2, Video.FrameRate.Denominator);
+    if FReaderSettings.Deinterlace = mdiOff then
+      FReaderSettings.Deinterlace:=mdiFields;
+  end;
 
   // Black in the size of the output, or the nearest that 4:2:0 allows.
   Video.Width:=(Video.Width + 1) DIV 2 * 2;

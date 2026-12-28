@@ -25,6 +25,8 @@ function RenderImageControlled(const AFrame: IMediaVideoFrame; const AStream: TM
 // layout than AFormat after rotation or blending, or be the given picture itself.
 function RenderNative(const AFrame: IMediaVideoFrame; const AStream: TMediaStreamInfo; const ASettings: TMediaImageSettings;
   AFormat: TAVPixelFormat; const AColor: TMediaNativeColor; const AToken: IMediaCancellationToken): IMediaVideoFrame;
+// One picture with the even lines of the first and the odd lines of the second.
+function WeaveFields(const ATop, ABottom: IMediaVideoFrame): IMediaVideoFrame;
 function EncodeImage(const AFrame: IMediaVideoFrame; const ASettings: TMediaImageWriteSettings;
   const AToken: IMediaCancellationToken): TBytes;
 procedure SaveImageFile(const AFrame: IMediaVideoFrame; const AFilename: String; const ASettings: TMediaImageWriteSettings;
@@ -472,6 +474,61 @@ begin
     AOffset:=-((-AOffset + Mask) AND NOT Mask)
   else
     AOffset:=AOffset AND NOT Mask;
+end;
+
+function WeaveFields(const ATop, ABottom: IMediaVideoFrame): IMediaVideoFrame;
+var
+  Top, Bottom, Woven, Source: PAVFrame;
+  TopBytes, BottomBytes: TBytes;
+  Plane, Line, Lines, LineBytes, ShiftX, ShiftY: Integer;
+  Input, Output: PByte;
+begin
+  if ATop = ABottom then
+    Exit(ATop);
+  Top:=nil;
+  Bottom:=nil;
+  Woven:=nil;
+  try
+    Top:=ReferenceVideo(ATop, TopBytes);
+    Bottom:=ReferenceVideo(ABottom, BottomBytes);
+    if (Top.width <> Bottom.width) OR (Top.height <> Bottom.height) OR (Top.format <> Bottom.format) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Interlace', 'Both fields need the same size and format');
+    Woven:=av_frame_alloc;
+    if NOT Assigned(Woven) then
+      raise EFFmpegMediaError.Create(mecDecode, 'Interlace', 'Cannot allocate picture');
+    Woven.width:=Top.width;
+    Woven.height:=Top.height;
+    Woven.format:=Top.format;
+    CheckCode(av_frame_get_buffer(Woven, 0), mecDecode, 'Interlace');
+    CheckCode(av_frame_copy_props(Woven, Top), mecDecode, 'Interlace');
+    ChromaShifts(TAVPixelFormat(Top.format), ShiftX, ShiftY);
+    for Plane:=0 to 3 do
+    begin
+      if NOT Assigned(Woven.data[Plane]) then
+        Break;
+      LineBytes:=av_image_get_linesize(TAVPixelFormat(Top.format), Top.width, Plane);
+      CheckCode(LineBytes, mecDecode, 'Interlace');
+      Lines:=Top.height;
+      if Plane IN [1, 2] then
+        Lines:=(Lines + (1 SHL ShiftY) - 1) SHR ShiftY;
+      for Line:=0 to Lines - 1 do
+      begin
+        Source:=Top;
+        if Odd(Line) then
+          Source:=Bottom;
+        Input:=Source.data[Plane];
+        Inc(Input, NativeInt(Line) * Source.linesize[Plane]);
+        Output:=Woven.data[Plane];
+        Inc(Output, NativeInt(Line) * Woven.linesize[Plane]);
+        Move(Input^, Output^, LineBytes);
+      end;
+    end;
+    Result:=TakeVideoFrame(Woven, ATop.Timestamp, ATop.Duration, ATop.StreamIndex, False);
+  finally
+    av_frame_free(@Woven);
+    av_frame_free(@Bottom);
+    av_frame_free(@Top);
+  end;
 end;
 
 function RenderNative(const AFrame: IMediaVideoFrame; const AStream: TMediaStreamInfo; const ASettings: TMediaImageSettings;

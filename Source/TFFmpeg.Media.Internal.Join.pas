@@ -160,7 +160,7 @@ begin
   SetLength(Streams, Ord(FHasVideo) + Ord(FHasAudio));
   if FHasVideo then
   begin
-    Streams[0]:=FindStream(ASources[0].Info, ASources[0].Video);
+    Streams[0]:=DeinterlacedStream(FindStream(ASources[0].Info, ASources[0].Video), ASettings.Deinterlace);
     Streams[0].Index:=0;
     Inc(Count);
   end;
@@ -933,6 +933,11 @@ begin
     Audio.Channels:=Channels;
   end;
   Output.Audio:=Audio;
+  if Video.Enabled AND (Video.Scan = mscSource) then
+    Video.Scan:=FindStream(ASources[0].Info, ASources[0].Video).Scan;
+  // Interlaced output is built from one picture per field.
+  if (Video.Scan IN [mscTopFieldFirst, mscBottomFieldFirst]) AND (Settings.Deinterlace = mdiOff) then
+    Settings.Deinterlace:=mdiFields;
   Output.Video:=Video;
   Settings.Output:=Output;
   Settings.VideoStreamIndex:=-1;

@@ -259,6 +259,34 @@ Set `TMediaReaderSettings.PixelFormat` to `mpfNative` or a YUV format to read su
 pictures yourself, and pass your own planes to `TMediaFrames.CopyVideo`. HDR needs
 10 bit output; tone mapping to SDR is not supported.
 
+### Encode interlaced video
+
+Set `Scan` for interlaced output with `libx264`, `mpeg2video` or `prores_ks`:
+
+```pascal
+Settings:=TMediaAVConvertSettings.H264AACMP4;
+Output:=Settings.Output;
+Output.MuxerName:='mpegts';
+Video:=TMediaVideoEncoding.Create(mvcMPEG2, 720, 576, TMediaRate.Create(25, 1));
+Video.Scan:=mscTopFieldFirst;                 // 25 frames, 50 fields: 576i
+Video.PixelAspect:=TMediaRate.Create(64, 45); // 16:9 in 720x576
+Video.BitRate:=8000000;
+Output.Video:=Video;
+Output.Audio:=TMediaAudioEncoding.Create(macMP2);
+Settings.Output:=Output;
+TMediaConvert.MediaFile('input.mxf', 'output.ts', Settings);
+```
+
+`FrameRate` counts frames. The conversion takes a new picture for every field, so a
+source of 50 pictures per second keeps its motion, and one of 25 shows each picture in
+both fields. Interlaced sources of the same size, rate and field order keep their own
+fields; others are separated into pictures first, so scaling and filters never mix two
+fields. `mscSource` follows the source. Joining and playlists work the same way.
+Fine horizontal lines of progressive sources may flicker on interlaced screens.
+
+`TMediaStreamInfo.Scan` reports what a file claims. Pictures given to a writer or an
+encoder directly must already contain both fields.
+
 ### Apply filters
 
 Add [typed filters](Source/TFFmpeg.Media.Filters.pas) to a conversion. They run in

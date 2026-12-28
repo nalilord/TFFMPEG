@@ -39,6 +39,7 @@ type
     FWidth: Integer;
     FHeight: Integer;
     FFrameRate: TMediaRate;
+    FScan: TMediaScan;
     FPixelAspect: TMediaRate;
     FBitRate: Int64;
     FQuality: TMediaVideoQuality;
@@ -70,6 +71,11 @@ type
     property Width: Integer read FWidth write FWidth;
     property Height: Integer read FHeight write FHeight;
     property FrameRate: TMediaRate read FFrameRate write FFrameRate;
+    // Interlaced video for broadcast: libx264, mpeg2video and prores_ks, in heights
+    // that are multiples of 4. FrameRate counts frames of two fields. A conversion
+    // builds the fields itself and shows motion at twice FrameRate where the source
+    // has it; pictures given to a writer or an encoder must contain both fields.
+    property Scan: TMediaScan read FScan write FScan;
     // Unknown retains square pixels, preserving existing writer behavior.
     property PixelAspect: TMediaRate read FPixelAspect write FPixelAspect;
     // Zero derives it from the picture size and rate.
@@ -521,6 +527,9 @@ begin
       (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) OR
       (FVideo.KeyframeInterval < 0) OR (FVideo.BFrames < MEDIA_NO_BFRAMES) OR (FVideo.BFrames > 16) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level, at most 64 threads, a nonnegative keyframe interval and at most 16 B-frames');
+    if (FVideo.Scan < Low(TMediaScan)) OR (FVideo.Scan > High(TMediaScan)) OR
+      ((FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst]) AND ((FVideo.Height MOD 4) <> 0)) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Interlaced video requires a height that is a multiple of 4');
     if FVideo.PixelFormat IN [mpfRGB24, mpfBGRA32] then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video is encoded in a YUV pixel format');
     NativeColor(FVideo.Color);

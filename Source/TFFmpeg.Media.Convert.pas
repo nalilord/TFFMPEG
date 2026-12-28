@@ -358,7 +358,7 @@ begin
   if Video.Width = 0 then
     Video.Width:=2;
   if Video.Height = 0 then
-    Video.Height:=2;
+    Video.Height:=4;
   if NOT Video.FrameRate.Known then
     Video.FrameRate:=TMediaRate.Create(25, 1);
   Output.Video:=Video;
@@ -629,7 +629,8 @@ var
   VideoEncoding: TMediaVideoEncoding;
   AudioEncoding: TMediaAudioEncoding;
   Sample: IMediaSample;
-  Video, Pending, Rendered: IMediaVideoFrame;
+  Video, Pending, Rendered, FirstField: IMediaVideoFrame;
+  Fields: IMediaFieldReader;
   Audio: IMediaAudioBuffer;
   Status: TMediaReadStatus;
   Streams: TMediaStreams;
@@ -642,7 +643,10 @@ var
   PendingStream: TMediaStreamInfo;
   Range: TMediaAudioRange;
   RangeStart, RangeOrigin: TMediaTime;
-  VideoDone, AutomaticSize, SkipsEarly, FixedRate: Boolean;
+  VideoDone, AutomaticSize, SkipsEarly, FixedRate, Filtered, Weaves, FieldsStarted: Boolean;
+  Scan, SourceScan: TMediaScan;
+  FieldBase: TMediaRate;
+  FieldIndex, FieldPhase, FieldPeriod: Int64;
   SourceWidth, SourceHeight: Integer;
   TargetFormat: TAVPixelFormat;
   TargetColor: TMediaNativeColor;
@@ -679,6 +683,56 @@ var
       TargetFormat:=AV_PIX_FMT_YUV420P;
   end;
 
+  function Interlaced: Boolean;
+  begin
+    Result:=Scan IN [mscTopFieldFirst, mscBottomFieldFirst];
+  end;
+
+  // Relative to the pixels of the output, so that fitting keeps the proportions.
+  function OutputAspect(const AStream: TMediaStreamInfo): TMediaStreamInfo;
+  var
+    Aspect: TMediaRate;
+    Numerator, Denominator: Int64;
+  begin
+    Result:=AStream;
+    if NOT VideoEncoding.PixelAspect.Known then
+      Exit;
+    Aspect:=TMediaRate.Create(1, 1);
+    if AStream.PixelAspect.Known then
+      Aspect:=AStream.PixelAspect;
+    Numerator:=Int64(Aspect.Numerator) * VideoEncoding.PixelAspect.Denominator;
+    Denominator:=Int64(Aspect.Denominator) * VideoEncoding.PixelAspect.Numerator;
+    while (Numerator > High(Integer)) OR (Denominator > High(Integer)) do
+    begin
+      Numerator:=(Numerator + 1) DIV 2;
+      Denominator:=(Denominator + 1) DIV 2;
+    end;
+    Result.PixelAspect:=TMediaRate.Create(Numerator, Denominator);
+  end;
+
+  // Whether the source's own fields can be kept without touching them.
+  function KeepsFields(const AStream: TMediaStreamInfo): Boolean;
+  var
+    Shown: TMediaStreamInfo;
+    Source, Target: PAVPixFmtDescriptor;
+  begin
+    Result:=False;
+    if Filtered OR (SourceScan <> Scan) OR NOT AStream.FrameRate.Known then
+      Exit;
+    Shown:=OutputAspect(AStream);
+    if (ASettings.Image.Fit = mfStretch) OR (ASettings.Image.Geometry <> migDisplay) then
+      Shown.PixelAspect:=TMediaRate.Unknown;
+    if ASettings.Image.Geometry <> migDisplay then
+      Shown.DisplayTransform:=Default(TMediaDisplayTransform);
+    Source:=av_pix_fmt_desc_get(av_get_pix_fmt(PAnsiChar(AnsiString(AStream.PixelFormatName))));
+    Target:=av_pix_fmt_desc_get(TargetFormat);
+    if NOT Assigned(Source) OR NOT Assigned(Target) then
+      Exit;
+    Result:=(AStream.Width = VideoEncoding.Width) AND (AStream.Height = VideoEncoding.Height) AND IsUpright(Shown) AND
+      (Source.log2_chroma_h = Target.log2_chroma_h) AND
+      (Abs(AStream.FrameRate.Value - VideoEncoding.FrameRate.Value) < VideoEncoding.FrameRate.Value * 0.0005);
+  end;
+
   procedure ResolveVideo;
   var
     Streams: TMediaStreams;
@@ -692,12 +746,21 @@ var
         Width:=VideoEncoding.Width;
         Height:=VideoEncoding.Height;
         AutomaticSize:=(Width = 0) OR (Height = 0);
-        ResolveOutputSize(Streams[I], ASettings.Image.Geometry, Width, Height);
+        ResolveOutputSize(OutputAspect(Streams[I]), ASettings.Image.Geometry, Width, Height);
         VideoEncoding.Width:=Width;
         VideoEncoding.Height:=Height;
         if NOT VideoEncoding.FrameRate.Known then
         begin
           Rate:=Streams[I].FrameRate;
+          if Interlaced AND Rate.Known then
+          begin
+            // Every frame holds two pictures of a fast source, and film is spread
+            // over the fields of 29.97 frames.
+            if Rate.Value > 30.5 then
+              Rate:=TMediaRate.Create(Rate.Numerator, Int64(Rate.Denominator) * 2);
+            if Rate.Value < 24.5 then
+              Rate:=TMediaRate.Create(30000, 1001);
+          end;
           if NeedsFixedRate(VideoEncoding.EncoderName) then
           begin
             if NOT Rate.Known then
@@ -714,6 +777,7 @@ var
           VideoEncoding.FrameRate:=Rate;
         end;
         ResolvePixels(Streams[I]);
+        Weaves:=Interlaced AND NOT KeepsFields(Streams[I]);
       end;
   end;
 
@@ -727,7 +791,7 @@ var
     Report(mpsProcessing, False);
   end;
 
-  procedure EmitFrame(const ATimestamp, ADuration: TMediaTime);
+  procedure RenderPending;
   begin
     if NOT Assigned(Rendered) then
     begin
@@ -737,17 +801,85 @@ var
         // Rounding to even dimensions must not add one-pixel borders.
         SourceWidth:=ASettings.Output.Video.Width;
         SourceHeight:=ASettings.Output.Video.Height;
-        ResolveOutputSize(PendingStream, ImageSettings.Geometry, SourceWidth, SourceHeight);
+        ResolveOutputSize(OutputAspect(PendingStream), ImageSettings.Geometry, SourceWidth, SourceHeight);
         if (SourceWidth = ImageSettings.Width) AND (SourceHeight = ImageSettings.Height) then
           ImageSettings.Fit:=mfStretch;
       end;
-      Rendered:=RenderNative(Pending, PendingStream, ImageSettings, TargetFormat, TargetColor, AToken);
+      Rendered:=RenderNative(Pending, OutputAspect(PendingStream), ImageSettings, TargetFormat, TargetColor, AToken);
     end;
+  end;
+
+  procedure EmitPicture(const APicture: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
+  begin
     if Result.FVideoFrames = High(Int64) then
       raise EFFmpegMediaError.Create(mecEncode, 'AV conversion', 'Output frame count overflow');
-    Writer.SubmitVideoAt(Rendered, ATimestamp, ADuration);
+    Writer.SubmitVideoAt(APicture, ATimestamp, ADuration);
     Inc(Result.FVideoFrames);
-    MarkProcessed(Int64(Rendered.Stride) * Rendered.Height, ATimestamp.Add(ADuration));
+    MarkProcessed(Int64(APicture.Stride) * APicture.Height, ATimestamp.Add(ADuration));
+  end;
+
+  procedure EmitFrame(const ATimestamp, ADuration: TMediaTime);
+  begin
+    RenderPending;
+    EmitPicture(Rendered, ATimestamp, ADuration);
+  end;
+
+  procedure EmitWoven(const ASecond: IMediaVideoFrame);
+  var
+    Woven: IMediaVideoFrame;
+    Time: TMediaTime;
+  begin
+    if Scan = mscTopFieldFirst then
+      Woven:=WeaveFields(FirstField, ASecond)
+    else
+      Woven:=WeaveFields(ASecond, FirstField);
+    FirstField:=nil;
+    Time:=TMediaTime.FromTicks(FieldIndex DIV 2, FrameBase);
+    EmitPicture(Woven, Time, TMediaTime.FromTicks(FieldIndex DIV 2 + 1, FrameBase).Subtract(Time));
+  end;
+
+  // Takes a field from what the source shows at its time, so motion keeps the field
+  // rate where the source has it. The phase keeps the source's own field times
+  // together when it begins between two frames of the output.
+  procedure EmitFields(const AEnd: TMediaTime);
+  var
+    Emitted: Int64;
+  begin
+    if NOT FieldsStarted then
+    begin
+      FieldsStarted:=True;
+      FieldIndex:=NextFrameIndex * 2;
+      FieldPhase:=Pending.Timestamp.Subtract(RangeStart).Microseconds - TMediaTime.FromTicks(NextFrameIndex, FrameBase).Microseconds;
+      while FieldPhase <= -FieldPeriod do
+        Inc(FieldPhase, FieldPeriod * 2);
+    end;
+    Emitted:=0;
+    while TMediaTime.FromTicks(FieldIndex, FieldBase).Microseconds + FieldPhase + FieldPeriod DIV 2 < AEnd.Microseconds do
+    begin
+      RenderPending;
+      if Odd(FieldIndex) then
+        EmitWoven(Rendered)
+      else
+        FirstField:=Rendered;
+      Inc(FieldIndex);
+      Inc(Emitted);
+    end;
+    if Emitted = 0 then
+      Inc(Result.FDroppedFrames)
+    else
+    if Emitted > 3 then
+      Inc(Result.FDuplicatedFrames, Emitted DIV 2 - 1);
+  end;
+
+  // The source ended between the fields of a frame.
+  procedure CompleteFields;
+  begin
+    if NOT Assigned(FirstField) then
+      Exit;
+    if Limit.Valid AND (TMediaTime.FromTicks(FieldIndex DIV 2, FrameBase).Compare(Limit) >= 0) then
+      FirstField:=nil
+    else
+      EmitWoven(FirstField);
   end;
 
   procedure EmitPending(const AEnd: TMediaTime);
@@ -779,6 +911,9 @@ var
         Inc(NextFrameIndex);
     end;
     Rendered:=nil;
+    if Weaves then
+      EmitFields(EndTime)
+    else
     if NOT FixedRate then
       EmitFrame(StartTime, EndTime.Subtract(StartTime))
     else
@@ -803,6 +938,41 @@ var
         Inc(Result.FDuplicatedFrames, Emitted - 1);
     end;
     Pending:=nil;
+  end;
+
+  procedure SeparateFields;
+  begin
+    if NOT Assigned(AReader) AND (ASettings.Deinterlace = mdiOff) AND Supports(Reader, IMediaFieldReader, Fields) then
+      Fields.SeparateFields;
+  end;
+
+  function FindVideo: TMediaStreamInfo;
+  var
+    Streams: TMediaStreams;
+    I: Integer;
+  begin
+    Result:=Default(TMediaStreamInfo);
+    Streams:=Reader.Info.Streams;
+    for I:=0 to Length(Streams) - 1 do
+      if Streams[I].Index = SelectedVideo then
+        Result:=Streams[I];
+  end;
+
+  procedure ResolveScan;
+  begin
+    Weaves:=False;
+    FieldsStarted:=False;
+    Scan:=mscProgressive;
+    if NOT ASettings.Output.Video.Enabled OR (SelectedVideo < 0) then
+      Exit;
+    Scan:=ASettings.Output.Video.Scan;
+    if (Scan <> mscProgressive) AND NOT Assigned(AReader) AND Supports(Reader, IMediaFieldReader, Fields) then
+      Fields.DetectScan;
+    SourceScan:=FindVideo.Scan;
+    if Scan = mscSource then
+      Scan:=SourceScan;
+    if Interlaced AND Filtered then
+      SeparateFields;
   end;
 
   function ExtraPlan: TMediaExtraPlan;
@@ -892,7 +1062,9 @@ begin
       SetLength(VideoFilters, Length(VideoFilters) + 1);
       VideoFilters[High(VideoFilters)]:=Extras.BurnFilter(Reader.PresentationOrigin);
     end;
-    if (Length(VideoFilters) > 0) OR (Length(ASettings.AudioFilters) > 0) OR (EffectiveSpeed(ASettings.Speed) <> 1) then
+    Filtered:=(Length(VideoFilters) > 0) OR (Length(ASettings.AudioFilters) > 0) OR (EffectiveSpeed(ASettings.Speed) <> 1);
+    ResolveScan;
+    if Filtered then
     begin
       Stage:=Default(TMediaFilterStage);
       Stage.Video:=VideoFilters;
@@ -916,7 +1088,10 @@ begin
     AutomaticSize:=False;
     if VideoEncoding.Enabled then
       ResolveVideo;
-    FixedRate:=ASettings.VideoTiming = mvpConstantRate;
+    // With filters the fields were separated before them.
+    if Weaves AND NOT Filtered then
+      SeparateFields;
+    FixedRate:=(ASettings.VideoTiming = mvpConstantRate) OR Interlaced;
     if VideoEncoding.Enabled AND NOT FixedRate AND NeedsFixedRate(VideoEncoding.EncoderName) then
     begin
       FixedRate:=True;
@@ -925,6 +1100,7 @@ begin
     end;
     if FixedRate then
       WriterSettings.Timing:=mwtFixedRate;
+    VideoEncoding.Scan:=Scan;
     WriterSettings.Video:=VideoEncoding;
     if SelectedAudio >= 0 then
       ResolveAudio(Reader.Info, SelectedAudio, WriterSettings);
@@ -951,6 +1127,8 @@ begin
       FrameBase:=TMediaRate.Create(VideoEncoding.FrameRate.Denominator, VideoEncoding.FrameRate.Numerator);
       FramePeriod:=TMediaTime.FromTicks(1, FrameBase);
       HalfPeriod:=TMediaTime.FromMicroseconds(FramePeriod.Microseconds DIV 2);
+      FieldPeriod:=HalfPeriod.Microseconds;
+      FieldBase:=TMediaRate.Create(FrameBase.Numerator, Int64(FrameBase.Denominator) * 2);
     end;
     NextFrameIndex:=0;
     Writer:=TMediaWriter.OpenFile(ADestination, WriterSettings, AToken);
@@ -1030,6 +1208,7 @@ begin
           EndTime:=Pending.Duration;
         EmitPending(Pending.Timestamp.Add(EndTime));
       end;
+      CompleteFields;
       if (ASettings.Start.Valid OR ASettings.Duration.Valid) AND
         ((VideoEncoding.Enabled AND (Result.FVideoFrames = 0)) OR (AudioEncoding.Enabled AND (Result.FAudioSamples = 0))) then
         raise EFFmpegMediaError.Create(mecPositionUnavailable, 'AV conversion', 'A selected stream has no media in the range; disable it or change the range');

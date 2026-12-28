@@ -140,6 +140,7 @@ uses
 {$ENDIF}
   FFTypes,
   libavcodec_codec,
+  libavcodec_codec_defs,
   libavcodec_codec_id,
   libavutil,
   libavutil_channel_layout,
@@ -626,6 +627,17 @@ begin
   // Frame.duration is expressed in this encoder's time base. Without this flag
   // native send discards it and muxing falls back to the nominal frame-rate hint.
   Context.flags:=Context.flags OR AV_CODEC_FLAG_FRAME_DURATION;
+  if FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst] then
+  begin
+    if (FEncoderName <> 'libx264') AND (FEncoderName <> 'mpeg2video') AND (FEncoderName <> 'prores_ks') then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Configure video', 'Encoder ' + FEncoderName +
+        ' cannot encode interlaced video; use libx264, mpeg2video or prores_ks, or deinterlace the source');
+    Context.flags:=Context.flags OR AV_CODEC_FLAG_INTERLACED_DCT OR AV_CODEC_FLAG_INTERLACED_ME;
+    // Both fields are coded in one frame; the first letter is the one shown first.
+    Context.field_order:=AV_FIELD_TB;
+    if FVideo.Scan = mscBottomFieldFirst then
+      Context.field_order:=AV_FIELD_BT;
+  end;
   if FVideo.ClosedGOP then
     Context.flags:=Context.flags OR AV_CODEC_FLAG_CLOSED_GOP;
   Context.thread_count:=FVideo.Threads;
@@ -915,6 +927,11 @@ begin
       Converted.pts:=APTS;
       Converted.duration:=ADuration;
       TagFrame(Converted, FColor);
+      Converted.flags:=Converted.flags AND NOT (AV_FRAME_FLAG_INTERLACED OR AV_FRAME_FLAG_TOP_FIELD_FIRST);
+      if FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst] then
+        Converted.flags:=Converted.flags OR AV_FRAME_FLAG_INTERLACED;
+      if FVideo.Scan = mscTopFieldFirst then
+        Converted.flags:=Converted.flags OR AV_FRAME_FLAG_TOP_FIELD_FIRST;
       ForceIntra:=False;
       if FNextIntraFrame < Length(FIntraFrames) then
         ForceIntra:=FIntraFrames[FNextIntraFrame] = FVideoFrames;

@@ -15,6 +15,16 @@ uses
   TFFmpeg.Media.Streams,
   TFFmpeg.Media.Reader;
 
+type
+  // Lets a conversion ask for one picture per field once it knows the source.
+  IMediaFieldReader = interface
+    ['{5B1B0C0E-6C1D-4C55-9C2E-0D1A7E3F4B62}']
+    // Both only before the first sample is read. The first decoded picture knows the
+    // field order better than the container; everything read for it is kept.
+    procedure DetectScan;
+    procedure SeparateFields;
+  end;
+
 function ProbeLocalFile(const AFilename: String; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken): TMediaInfo;
 function ProbeOwnedBytes(const ABytes: TBytes; const ASettings: TMediaInputSettings; const AToken: IMediaCancellationToken): TMediaInfo;
 function OpenMediaFile(const AFilename: String; const ASettings: TMediaReaderSettings; const AToken: IMediaCancellationToken): IMediaReader;
@@ -26,6 +36,8 @@ function ProbeRemoteURL(const AURL: String; const ASettings: TMediaInputSettings
 function OpenMediaDevice(const ADeviceName, AFormatName: String; const ASettings: TMediaReaderSettings;
   const AToken: IMediaCancellationToken): IMediaReader;
 
+// How a stream looks behind the deinterlacer.
+function DeinterlacedStream(const AStream: TMediaStreamInfo; AMode: TMediaDeinterlace): TMediaStreamInfo;
 // Shared native helpers. The caller owns the returned dictionary.
 function Snapshot(AContext: PAVFormatContext): TMediaInfo;
 function InputOptions(const ASettings: TMediaInputSettings): PAVDictionary;
@@ -41,6 +53,7 @@ uses
   System.Math,
 {$ENDIF}
   libavcodec_codec,
+  libavcodec_codec_defs,
   libavcodec_codec_id,
   libavcodec_codec_par,
   libavcodec_packet,
@@ -78,7 +91,9 @@ const
   MAX_GAP = Int64(12) * 3600 * 1000000;
 
 type
-  TMediaReaderSession = class(TInterfacedObject, IMediaReader)
+  TMediaSamples = Array of IMediaSample;
+
+  TMediaReaderSession = class(TInterfacedObject, IMediaReader, IMediaFieldReader)
   private
     FInput: TFFmpegInput;
     FOperation: TMediaOperation;
@@ -120,6 +135,9 @@ type
     FVideoHeight: Integer;
     FVideoFormat: Integer;
     // Runs on decoded fields, before their colors are mixed by conversion.
+    FPeeking: Boolean;
+    FPeeked: TMediaSamples;
+    FHeldFrame: PAVFrame;
     FDeinterlacer: TMediaFilterGraph;
     FDeinterlacerFinished: Boolean;
     FDeinterlacerFormat: Array[0..2] of Integer;
@@ -133,6 +151,11 @@ type
     function ReceiveVideo: Integer;
     procedure CheckColor;
     procedure OpenDeinterlacer;
+    procedure DetectScan;
+    procedure SeparateFields;
+    procedure ReportScan(AScan: TMediaScan);
+    procedure ReportDeinterlaced;
+    procedure DropPeeked;
     function FrameTime(ADecoder: Integer; AValue: Int64): TMediaTime;
     function VideoSample: IMediaSample;
     function AudioSample(AFlush: Boolean): IMediaSample;
@@ -327,6 +350,11 @@ begin
   Result.Width:=Parameters.width;
   Result.Height:=Parameters.height;
   Result.FrameRate:=PublicRate(AStream.avg_frame_rate);
+  // The first letter is the field shown first, whatever FFmpeg's comments say.
+  if Parameters.field_order IN [AV_FIELD_TT, AV_FIELD_TB] then
+    Result.Scan:=mscTopFieldFirst;
+  if Parameters.field_order IN [AV_FIELD_BB, AV_FIELD_BT] then
+    Result.Scan:=mscBottomFieldFirst;
   Result.PixelAspect:=PublicRate(AStream.sample_aspect_ratio);
   if NOT Result.PixelAspect.Known then
     Result.PixelAspect:=PublicRate(Parameters.sample_aspect_ratio);
@@ -566,6 +594,8 @@ begin
   if (FStreamIndexes[0] < 0) AND (FStreamIndexes[1] < 0) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Open reader', 'No selected decodable audio/video stream');
   FOrigin:=TMediaTime.Unknown;
+  if ASettings.Deinterlace <> mdiOff then
+    ReportDeinterlaced;
   Streams:=FInfo.Streams;
   for I:=0 to Length(Streams) - 1 do
     if ((Streams[I].Index = FStreamIndexes[0]) OR (Streams[I].Index = FStreamIndexes[1])) AND Streams[I].StartTime.Valid then
@@ -616,7 +646,8 @@ begin
   FPacket:=av_packet_alloc;
   FFrame:=av_frame_alloc;
   FGapFrame:=av_frame_alloc;
-  if NOT Assigned(FPacket) OR NOT Assigned(FFrame) OR NOT Assigned(FGapFrame) then
+  FHeldFrame:=av_frame_alloc;
+  if NOT Assigned(FPacket) OR NOT Assigned(FFrame) OR NOT Assigned(FGapFrame) OR NOT Assigned(FHeldFrame) then
     raise EFFmpegMediaError.Create(mecDecode, 'Open reader', 'Cannot allocate decode buffers');
   ResetPump;
   FOperation.Check('Open reader');
@@ -643,6 +674,7 @@ begin
   av_packet_free(@FPacket);
   av_frame_free(@FFrame);
   av_frame_free(@FGapFrame);
+  av_frame_free(@FHeldFrame);
   FResampler.Free;
   FResampler:=nil;
   FreeAndNil(FDeinterlacer);
@@ -708,6 +740,87 @@ begin
     Result:=Result.Subtract(FOrigin);
 end;
 
+function DeinterlacedStream(const AStream: TMediaStreamInfo; AMode: TMediaDeinterlace): TMediaStreamInfo;
+begin
+  Result:=AStream;
+  if AMode = mdiOff then
+    Exit;
+  if (AMode = mdiFields) AND (AStream.Scan <> mscProgressive) AND AStream.FrameRate.Known then
+    Result.FrameRate:=TMediaRate.Create(Int64(AStream.FrameRate.Numerator) * 2, AStream.FrameRate.Denominator);
+  Result.Scan:=mscProgressive;
+end;
+
+procedure TMediaReaderSession.ReportScan(AScan: TMediaScan);
+var
+  Streams: TMediaStreams;
+  I: Integer;
+begin
+  Streams:=FInfo.Streams;
+  for I:=0 to Length(Streams) - 1 do
+    if Streams[I].Index = FStreamIndexes[0] then
+      Streams[I].Scan:=AScan;
+  FInfo.Streams:=Streams;
+end;
+
+procedure TMediaReaderSession.ReportDeinterlaced;
+var
+  Streams: TMediaStreams;
+  I: Integer;
+begin
+  Streams:=FInfo.Streams;
+  for I:=0 to Length(Streams) - 1 do
+    if Streams[I].Index = FStreamIndexes[0] then
+      Streams[I]:=DeinterlacedStream(Streams[I], FSettings.Deinterlace);
+  FInfo.Streams:=Streams;
+end;
+
+procedure TMediaReaderSession.DropPeeked;
+begin
+  FPeeked:=nil;
+  av_frame_unref(FHeldFrame);
+end;
+
+procedure TMediaReaderSession.DetectScan;
+const
+  MAX_PEEKED = 1000;
+var
+  Samples: TMediaSamples;
+  Sample: IMediaSample;
+begin
+  if (FStreamIndexes[0] < 0) OR (FSettings.Deinterlace <> mdiOff) OR Assigned(FPeeked) then
+    Exit;
+  Samples:=nil;
+  FPeeking:=True;
+  try
+    while (Length(Samples) < MAX_PEEKED) AND (ReadSample(Sample) = mrsSample) do
+    begin
+      SetLength(Samples, Length(Samples) + 1);
+      Samples[High(Samples)]:=Sample;
+      if Sample.Kind = mkVideo then
+        Break;
+    end;
+  finally
+    FPeeking:=False;
+  end;
+  FPeeked:=Samples;
+  if Assigned(FHeldFrame.buf[0]) AND ((FHeldFrame.flags AND AV_FRAME_FLAG_INTERLACED) <> 0) then
+    if (FHeldFrame.flags AND AV_FRAME_FLAG_TOP_FIELD_FIRST) <> 0 then
+      ReportScan(mscTopFieldFirst)
+    else
+      ReportScan(mscBottomFieldFirst);
+end;
+
+procedure TMediaReaderSession.SeparateFields;
+begin
+  FSettings.Deinterlace:=mdiFields;
+  ReportDeinterlaced;
+  if NOT Assigned(FHeldFrame.buf[0]) then
+    Exit;
+  // The picture that was looked at goes through the deinterlacer after all.
+  SetLength(FPeeked, Length(FPeeked) - 1);
+  FDecoderDone[0]:=False;
+end;
+
 procedure TMediaReaderSession.OpenDeinterlacer;
 const
   MODES: Array[TMediaDeinterlace] of UTF8String = ('', 'send_frame', 'send_field');
@@ -754,6 +867,11 @@ end;
 // Program streams only store a time now and then; the pictures between follow on.
 function TMediaReaderSession.ReceivePicture: Integer;
 begin
+  if Assigned(FHeldFrame.buf[0]) AND (FSettings.Deinterlace <> mdiOff) then
+  begin
+    av_frame_move_ref(FFrame, FHeldFrame);
+    Exit(0);
+  end;
   Result:=FDecoders[0].ReceiveFrame(FFrame);
   if Result < 0 then
     Exit;
@@ -833,6 +951,8 @@ begin
   Result:=nil;
   if FSettings.PixelFormat <> mpfNative then
     CheckColor;
+  if FPeeking then
+    CheckNative(av_frame_ref(FHeldFrame, FFrame), 'Read video');
 
   Changed:=(FVideoWidth <> 0) AND ((FVideoWidth <> FFrame.width) OR (FVideoHeight <> FFrame.height) OR (FVideoFormat <> FFrame.format));
   Aspect:=PublicRate(FFrame.sample_aspect_ratio);
@@ -1232,6 +1352,8 @@ begin
 end;
 
 function TMediaReaderSession.ReadSample(out ASample: IMediaSample): TMediaReadStatus;
+var
+  I: Integer;
 begin
   Result:=mrsEndOfInput;
   ASample:=nil;
@@ -1239,6 +1361,16 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidState, 'Read sample', 'Reader is closed or failed');
   if FTerminal IN [mrsCancelled, mrsTimedOut] then
     Exit(FTerminal);
+  if Assigned(FPeeked) then
+  begin
+    ASample:=FPeeked[0];
+    for I:=1 to High(FPeeked) do
+      FPeeked[I - 1]:=FPeeked[I];
+    SetLength(FPeeked, Length(FPeeked) - 1);
+    if (FSettings.Deinterlace = mdiOff) AND NOT Assigned(FPeeked) then
+      av_frame_unref(FHeldFrame);
+    Exit(mrsSample);
+  end;
   FOperation.RestartTimeout;
   try
     Result:=Pump(ASample);
@@ -1270,6 +1402,7 @@ procedure TMediaReaderSession.Seek(const APosition: TMediaTime);
 var
   I, Code: Integer;
   Target: TMediaTime;
+  Name: String;
 begin
   if NOT FOpened OR FFailed OR (FTerminal IN [mrsCancelled, mrsTimedOut]) then
     raise EFFmpegMediaError.Create(mecInvalidState, 'Seek reader', 'Reader is closed, failed or interrupted');
@@ -1283,13 +1416,19 @@ begin
   FOperation.RestartTimeout;
   try
     FOperation.Check('Seek reader');
-    Code:=avformat_seek_file(FInput.FormatContext, -1, Low(Int64), Target.Microseconds, Target.Microseconds, 0);
+    Name:=UTF8PtrToString(FInput.FormatContext.iformat.name);
+    if (APosition.Microseconds = 0) AND ((Name = 'mpegts') OR (Name = 'mpeg')) then
+      // Searching for the first time may find the second keyframe instead.
+      Code:=avformat_seek_file(FInput.FormatContext, -1, 0, 0, 0, AVSEEK_FLAG_BYTE)
+    else
+      Code:=avformat_seek_file(FInput.FormatContext, -1, Low(Int64), Target.Microseconds, Target.Microseconds, 0);
     FOperation.Check('Seek reader');
     if Code < 0 then
       raise EFFmpegMediaError.Create(mecInputOutput, 'Seek reader', FFmpegErrorText(Code), Code);
     for I:=0 to 1 do
       if Assigned(FDecoders[I]) then
         FDecoders[I].Reset;
+    DropPeeked;
     ResetPump;
     for I:=0 to 1 do
       FResuming[I]:=True;

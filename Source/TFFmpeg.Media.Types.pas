@@ -42,6 +42,10 @@ type
     property Values[AIndex: Integer]: Double read GetValue;
   end;
 
+  // How the lines of a picture were taken: all at once, or in two fields of every
+  // other line. mscSource is only for encoding and means like the converted source.
+  TMediaScan = (mscProgressive, mscTopFieldFirst, mscBottomFieldFirst, mscSource);
+
   TMediaColorInfo = record
   private
     FMatrix: String;
@@ -248,6 +252,7 @@ type
     FStartTime: TMediaTime;
     FTimeBase: TMediaRate;
     FFrameRate: TMediaRate;
+    FScan: TMediaScan;
     FPixelAspect: TMediaRate;
     FWidth: Integer;
     FHeight: Integer;
@@ -282,6 +287,8 @@ type
     property StartTime: TMediaTime read FStartTime write FStartTime;
     property TimeBase: TMediaRate read FTimeBase write FTimeBase;
     property FrameRate: TMediaRate read FFrameRate write FFrameRate;
+    // Progressive also where the source does not say. Single pictures may differ.
+    property Scan: TMediaScan read FScan write FScan;
     property PixelAspect: TMediaRate read FPixelAspect write FPixelAspect;
     property Width: Integer read FWidth write FWidth;
     property Height: Integer read FHeight write FHeight;
