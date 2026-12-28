@@ -3,6 +3,7 @@ unit TFFmpeg.VideoScaler;
 interface
 
 uses
+  libavutil_buffer,
   libavutil_frame,
   libavutil_pixfmt,
   libswscale;
@@ -25,11 +26,15 @@ type
     Flags: Integer;
   end;
 
-  // Scales many pictures. The native context is kept until the task changes.
+  // Scales many pictures. The native context is kept until the task changes, and
+  // the memory of released pictures is used again.
   TFFmpegScaleContext = class sealed
   private
     FContext: PSwsContext;
     FTask: TFFmpegScaleTask;
+    FPool: PAVBufferPool;
+    FPoolBytes: Integer;
+    function Allocate(AFrame: PAVFrame): Integer;
     function Open(const ATask: TFFmpegScaleTask): Integer;
   public
     destructor Destroy; override;
@@ -159,6 +164,8 @@ end;
 destructor TFFmpegScaleContext.Destroy;
 begin
   sws_freeContext(FContext);
+  // Lives on until the last picture from it is released.
+  av_buffer_pool_uninit(@FPool);
   inherited Destroy;
 end;
 
@@ -247,6 +254,33 @@ begin
     Result:=AVERROR_EINVAL;
 end;
 
+// New memory costs more than scaling into it, because the system clears it first.
+function TFFmpegScaleContext.Allocate(AFrame: PAVFrame): Integer;
+var
+  Width, Height, Bytes: Integer;
+begin
+  // Leaves room for what FFmpeg writes past the rows and below the last one.
+  Width:=(AFrame.width + 63) AND NOT 63;
+  Height:=(AFrame.height + 31) AND NOT 31;
+  Bytes:=av_image_get_buffer_size(TAVPixelFormat(AFrame.format), Width, Height, 64);
+  if Bytes < 0 then
+    Exit(Bytes);
+  Inc(Bytes, 256);
+  if NOT Assigned(FPool) OR (FPoolBytes <> Bytes) then
+  begin
+    av_buffer_pool_uninit(@FPool);
+    FPool:=av_buffer_pool_init(Bytes, nil);
+    if NOT Assigned(FPool) then
+      Exit(AVERROR_ENOMEM);
+    FPoolBytes:=Bytes;
+  end;
+  AFrame.buf[0]:=av_buffer_pool_get(FPool);
+  if NOT Assigned(AFrame.buf[0]) then
+    Exit(AVERROR_ENOMEM);
+  Result:=av_image_fill_arrays(@AFrame.data[0], @AFrame.linesize[0], AFrame.buf[0].data, TAVPixelFormat(AFrame.format), Width, Height, 64);
+  AFrame.extended_data:=@AFrame.data[0];
+end;
+
 function TFFmpegScaleContext.Scale(ASource: PAVFrame; const ATask: TFFmpegScaleTask; out ADestination: PAVFrame): Integer;
 var
   Frame: PAVFrame;
@@ -257,9 +291,8 @@ begin
   if Result < 0 then
     Exit;
 
-  // av_frame_get_buffer can pad both dimensions, not just each row's byte
-  // count. Include a conservative bound plus per-plane padding before allocation.
-  BufferSize:=av_image_get_buffer_size(ATask.Format, (ATask.Width + 31) AND NOT 31, (ATask.Height + 31) AND NOT 31, 32);
+  // Bound the allocation with its padding in both dimensions.
+  BufferSize:=av_image_get_buffer_size(ATask.Format, (ATask.Width + 63) AND NOT 63, (ATask.Height + 31) AND NOT 31, 64);
   if BufferSize < 0 then
     Exit(BufferSize);
   if BufferSize > 256 * 1024 * 1024 - 4096 then
@@ -272,7 +305,7 @@ begin
     Frame.width:=ATask.Width;
     Frame.height:=ATask.Height;
     Frame.format:=Ord(ATask.Format);
-    Result:=av_frame_get_buffer(Frame, 32);
+    Result:=Allocate(Frame);
     if Result < 0 then
       Exit;
     Result:=ScaleInto(ASource, Frame, ATask);

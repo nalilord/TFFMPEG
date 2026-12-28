@@ -12,6 +12,7 @@ uses
   libavutil_pixfmt,
   libswresample,
   TFFmpeg.Encoder,
+  TFFmpeg.VideoScaler,
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
@@ -62,6 +63,7 @@ type
     FAudioStartTicks: Int64;
     FResampler: PSwrContext;
     FFifo: PAVAudioFifo;
+    FScaler: TFFmpegScaleContext;
     FInputRate: Integer;
     FInputChannels: Integer;
     FInputFormat: TMediaSampleFormat;
@@ -148,8 +150,8 @@ uses
   libavutil_imgutils,
   libavutil_rational,
   libavutil_samplefmt,
+  libswscale,
   TFFmpeg.Utils,
-  TFFmpeg.VideoScaler,
   TFFmpeg.Media.Internal.Frames;
 
 const
@@ -271,6 +273,7 @@ destructor TMediaEncoderCore.Destroy;
 begin
   FreeAndNil(FEncoder);
   av_packet_free(@FPacket);
+  FScaler.Free;
   swr_free(@FResampler);
   if Assigned(FFifo) then
     av_audio_fifo_free(FFifo);
@@ -898,8 +901,10 @@ begin
     Result.sample_aspect_ratio.den:=1;
     Exit;
   end;
-  CheckNative(TFFmpegVideoScaler.ScaleToYUV(ASource, ASource.width, ASource.height, FPixelFormat, FColor.Matrix, FColor.ColorRange, Result),
-    mecEncode, 'Convert video');
+  if NOT Assigned(FScaler) then
+    FScaler:=TFFmpegScaleContext.Create;
+  CheckNative(FScaler.Scale(ASource, TFFmpegScaleContext.CreateTask(ASource, ASource.width, ASource.height, FPixelFormat, True, FColor.Matrix,
+    FColor.ColorRange, SWS_AREA), Result), mecEncode, 'Convert video');
 end;
 
 procedure TMediaEncoderCore.SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);

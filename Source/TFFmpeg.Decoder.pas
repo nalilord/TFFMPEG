@@ -32,6 +32,10 @@ type
       AMaxPixels, AMaxSamples: Int64): Integer; overload;
     function OpenLimited(const ACodec: PAVCodec; const ACodecParameters: PAVCodecParameters;
       AMaxPixels, AMaxSamples: Int64; const APacketTimeBase: TAVRational): Integer; overload;
+    // Zero threads use all processors. AThreadType is a set of FF_THREAD_xx; only
+    // FF_THREAD_FRAME holds more pictures back.
+    function OpenLimited(const ACodec: PAVCodec; const ACodecParameters: PAVCodecParameters;
+      AMaxPixels, AMaxSamples: Int64; const APacketTimeBase: TAVRational; AThreads, AThreadType: Integer): Integer; overload;
     procedure Close;
     function SendPacket(const Packet: PAVPacket): Integer;
     function ReceiveFrame(Frame: PAVFrame): Integer;
@@ -84,6 +88,12 @@ end;
 function TFFmpegDecoder.OpenLimited(const ACodec: PAVCodec; const ACodecParameters: PAVCodecParameters;
   AMaxPixels, AMaxSamples: Int64; const APacketTimeBase: TAVRational): Integer;
 begin
+  Result:=OpenLimited(ACodec, ACodecParameters, AMaxPixels, AMaxSamples, APacketTimeBase, 1, FF_THREAD_FRAME OR FF_THREAD_SLICE);
+end;
+
+function TFFmpegDecoder.OpenLimited(const ACodec: PAVCodec; const ACodecParameters: PAVCodecParameters;
+  AMaxPixels, AMaxSamples: Int64; const APacketTimeBase: TAVRational; AThreads, AThreadType: Integer): Integer;
+begin
   Close;
   Result:=AVERROR_EINVAL;
   if NOT Assigned(ACodecParameters) OR (AMaxPixels < 0) OR (AMaxSamples < 0) then
@@ -104,6 +114,8 @@ begin
     // Native skip-sample handling adjusts PTS/duration in this time base. Set it
     // before opening, so trimmed audio timestamps describe the retained samples.
     FCodecContext.pkt_timebase:=APacketTimeBase;
+    FCodecContext.thread_count:=AThreads;
+    FCodecContext.thread_type:=AThreadType;
     Result:=TFFmpegApi.OpenDecoder(FCodecContext, ACodec);
   end;
 

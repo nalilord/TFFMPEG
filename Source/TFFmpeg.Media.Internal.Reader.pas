@@ -52,6 +52,7 @@ uses
 {$ELSE}
   System.Math,
 {$ENDIF}
+  libavcodec,
   libavcodec_codec,
   libavcodec_codec_defs,
   libavcodec_codec_id,
@@ -68,6 +69,7 @@ uses
   libavutil_pixfmt,
   libavutil_rational,
   libavutil_samplefmt,
+  libswscale,
   TFFmpeg.Decoder,
   TFFmpeg.AudioResampler,
   TFFmpeg.VideoScaler,
@@ -116,6 +118,7 @@ type
     FDamaged: Boolean;
     FTerminal: TMediaReadStatus;
     FResampler: TFFmpegAudioResampler;
+    FScaler: TFFmpegScaleContext;
     FResamplerOpen: Boolean;
     FAudioDrained: Boolean;
     FAudioInputLayout: TAVChannelLayout;
@@ -534,7 +537,7 @@ var
   Entry: PAVDictionaryEntry;
   Stream: PAVStream;
   Streams: TMediaStreams;
-  I, Code: Integer;
+  I, Code, Threads, ThreadType: Integer;
   PresentationStart: TMediaTime;
   SampleRate, Channels: Integer;
 begin
@@ -636,13 +639,22 @@ begin
         FAudioPacketDuration:=(Stream.codecpar.codec_id = AV_CODEC_ID_AAC) AND
           (Pos(',mov,', ',' + UTF8PtrToString(FInput.FormatContext.iformat.name) + ',') > 0);
       FDecoders[I]:=TFFmpegDecoder.Create;
+      Threads:=1;
+      ThreadType:=FF_THREAD_FRAME OR FF_THREAD_SLICE;
+      if I = 0 then
+        Threads:=0;
+      // Pictures decoded side by side come later, which matters while they arrive,
+      // and report damage later, which the start inside a program stream causes.
+      if FLive OR (ADeviceFormat <> '') OR FProgramStream then
+        ThreadType:=FF_THREAD_SLICE;
       Code:=FDecoders[I].OpenLimited(avcodec_find_decoder(Stream.codecpar.codec_id), Stream.codecpar,
-        MEDIA_MAX_PIXELS, MEDIA_MAX_BUFFER_BYTES DIV (MEDIA_MAX_CHANNELS * 8), Stream.time_base);
+        MEDIA_MAX_PIXELS, MEDIA_MAX_BUFFER_BYTES DIV (MEDIA_MAX_CHANNELS * 8), Stream.time_base, Threads, ThreadType);
       if Code < 0 then
         raise EFFmpegMediaError.Create(mecDecode, 'Open decoder', FFmpegErrorText(Code), Code);
     end;
 
   FResampler:=TFFmpegAudioResampler.Create;
+  FScaler:=TFFmpegScaleContext.Create;
   FPacket:=av_packet_alloc;
   FFrame:=av_frame_alloc;
   FGapFrame:=av_frame_alloc;
@@ -677,6 +689,7 @@ begin
   av_frame_free(@FHeldFrame);
   FResampler.Free;
   FResampler:=nil;
+  FreeAndNil(FScaler);
   FreeAndNil(FDeinterlacer);
   av_channel_layout_uninit(@FAudioInputLayout);
   for I:=0 to 1 do
@@ -935,6 +948,7 @@ end;
 function TMediaReaderSession.VideoSample: IMediaSample;
 var
   Converted: PAVFrame;
+  Task: TFFmpegScaleTask;
   PixelFormat: TAVPixelFormat;
   Changed, FullRange: Boolean;
   Duration: TMediaTime;
@@ -1018,12 +1032,14 @@ begin
     end else
     begin
       if NOT IsYUVFormat(PixelFormat) then
-        Code:=TFFmpegVideoScaler.Scale(FFrame, FFrame.width, FFrame.height, PixelFormat, Converted)
+        Task:=TFFmpegScaleContext.CreateTask(FFrame, FFrame.width, FFrame.height, PixelFormat, False, AVCOL_SPC_UNSPECIFIED,
+          AVCOL_RANGE_UNSPECIFIED, SWS_AREA)
       else
       if IsYUVFormat(TAVPixelFormat(FFrame.format)) then
-        Code:=TFFmpegVideoScaler.ScaleToYUV(FFrame, FFrame.width, FFrame.height, PixelFormat, FFrame.colorspace, FFrame.color_range, Converted)
+        Task:=TFFmpegScaleContext.CreateTask(FFrame, FFrame.width, FFrame.height, PixelFormat, True, FFrame.colorspace, FFrame.color_range, SWS_AREA)
       else
-        Code:=TFFmpegVideoScaler.ScaleToYUV(FFrame, FFrame.width, FFrame.height, PixelFormat, AVCOL_SPC_SMPTE170M, AVCOL_RANGE_MPEG, Converted);
+        Task:=TFFmpegScaleContext.CreateTask(FFrame, FFrame.width, FFrame.height, PixelFormat, True, AVCOL_SPC_SMPTE170M, AVCOL_RANGE_MPEG, SWS_AREA);
+      Code:=FScaler.Scale(FFrame, Task, Converted);
       if Code < 0 then
         raise EFFmpegMediaError.Create(mecDecode, 'Convert video', FFmpegErrorText(Code), Code);
       Converted.sample_aspect_ratio:=FFrame.sample_aspect_ratio;
