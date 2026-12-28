@@ -945,6 +945,7 @@ begin
   Reader:=Joined;
   try
     Result:=Default(TMediaJoinResult);
+    ContinueMediaScope;
     Converted:=TMediaConvert.FromReader(Reader, ADestination, Settings, AProgress, AToken);
     Result.Duration:=Converted.Duration;
     Tracks:=Copy(Converted.Tracks);

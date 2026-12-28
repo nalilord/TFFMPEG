@@ -414,6 +414,48 @@ Every container must hold the codecs, otherwise the files are encoded.
 destination an address; `Network.Destinations` sends to several there too. Set `Network.LiveSource` for sources that are live
 already, such as a camera: nothing is held back then, but an outage is still skipped.
 
+### Send a playlist
+
+A playlist can be changed while it is sent, from any thread:
+
+```pascal
+uses
+  TFFmpeg.Media.Types,
+  TFFmpeg.Media.Playlist,
+  TFFmpeg.Media.Live;
+
+var
+  List: IMediaPlaylist;
+  Settings: TMediaPlaylistSettings;
+...
+List:=TMediaPlaylists.Create;
+List.Add(TMediaPlaylistItem.FromFile('opening.mp4'));
+List.Add(TMediaPlaylistItem.FromAddress('srt://studio.example.com:9000', TMediaTime.FromSeconds(1800)));
+List.Add(TMediaPlaylistItem.FromFile('logo.png', TMediaTime.Unknown, TMediaTime.FromSeconds(10)));
+
+Settings:=TMediaPlaylistSettings.Create(1280, 720, TMediaRate.Create(25, 1));
+Settings.Filler:='please-wait.mp4';
+TMediaLive.SendPlaylist(List, 'rtmp://example.com/live/stream-key', Settings);   // returns at the end
+```
+
+Meanwhile use `Add`, `InsertBefore`, `MoveBefore`, `Remove`, `PlayNow`, `Skip` and
+`Clear`; `Entries`, `Current`, `Position` and `Remaining` tell what is going on, and
+`Settings.OnChange` reports every item that begins, ends or fails. `Repeats` plays the
+list again and again. `Finish` ends after the last item and `Stop` at once.
+
+Everything is encoded in one size and rate, so items of any format follow each other
+without a gap; they change at a full picture. The filler, a repeated video or a
+picture, is shown while the list is empty and accompanies items without video; without
+one the output is black and silent. An item that cannot be played is left out with a
+warning.
+
+A live item with a duration takes exactly that long. If its sender is away, the filler
+steps in and the connection is tried again; without a duration the item ends instead.
+Live sources run about a second late, to bridge short interruptions.
+
+`TMediaLive.SendPlaylistTo` sends to several destinations, and recordings among them.
+Only the main sound track of each item is used, and no subtitle tracks.
+
 ### Receive from the network
 
 ```pascal
@@ -646,6 +688,7 @@ Every high-level example is a complete console program using public units.
 | [FilterVideo](Examples/FilterVideo.dpr) | Deinterlace, change speed, add text, a logo, fades and loudness |
 | [JoinFiles](Examples/JoinFiles.dpr) | Join files, copying if their formats match |
 | [SendLive](Examples/SendLive.dpr) | Send files in real time over UDP, SRT or RTMP |
+| [SendPlaylist](Examples/SendPlaylist.dpr) | Change a playlist by typing commands while it is sent |
 | [ReceiveLive](Examples/ReceiveLive.dpr) | Record a live stream or pass it on to several destinations |
 | [ConvertTracks](Examples/ConvertTracks.dpr) | Keep all sound and subtitle tracks, add or burn in a subtitle file |
 | [BroadcastMux](Examples/BroadcastMux.dpr) | Combine files into one DVB transport stream, one service each, without re-encoding |

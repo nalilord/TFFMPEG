@@ -62,6 +62,9 @@ type
     procedure Deliver;
   end;
 
+// The next operation this thread starts is a part of the current one, whose handlers
+// then get its messages.
+procedure ContinueMediaScope;
 // Adds a library message to the innermost operation on this thread, if any.
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
 
@@ -90,6 +93,7 @@ threadvar
   GCurrentScope: TMediaEventScope;
   GCurrentRelay: TMediaMessageRelay;
   GRelayPrefix: String;
+  GContinue: Boolean;
 
 var
   GLogLock: TCriticalSection;
@@ -143,6 +147,11 @@ begin
     Progress.Percent:=TMediaOptionalInt64.Create(Percent, AStage <> mpsCompleted);
   end;
   AProgress(Progress);
+end;
+
+procedure ContinueMediaScope;
+begin
+  GContinue:=True;
 end;
 
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
@@ -310,7 +319,9 @@ begin
   FPrevious:=GCurrentScope;
   // A scope without handlers still shadows an outer operation, so a nested call
   // made by a handler is not mistaken for the operation being observed.
-  GCurrentScope:=Self;
+  if NOT GContinue OR Assigned(AEvents) then
+    GCurrentScope:=Self;
+  GContinue:=False;
   if Assigned(FEvents) AND Assigned(FEvents.OnMessage) AND FEvents.NativeMessages then
   begin
     AcquireNativeLog;

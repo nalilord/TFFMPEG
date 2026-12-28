@@ -8,6 +8,8 @@ uses
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Network,
   TFFmpeg.Media.Join,
+  TFFmpeg.Media.Convert,
+  TFFmpeg.Media.Playlist,
   TFFmpeg.Media.Remux;
 
 type
@@ -35,6 +37,14 @@ type
     class function SendTo(const AParts: Array of TMediaJoinPart; const ADestinations: IMediaDestinations; const ASettings: TMediaJoinSettings;
       AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
       AEvents: TMediaEvents = nil): TMediaJoinResult; static;
+    // Sends a list that can change meanwhile, always encoded and without gaps, until
+    // it is finished or stopped. See IMediaPlaylist.
+    class function SendPlaylist(const APlaylist: IMediaPlaylist; const AURL: String; const ASettings: TMediaPlaylistSettings;
+      AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaConversionResult; static;
+    class function SendPlaylistTo(const APlaylist: IMediaPlaylist; const ADestinations: IMediaDestinations;
+      const ASettings: TMediaPlaylistSettings; AProgress: TMediaProgressCallback = nil; const AToken: IMediaCancellationToken = nil;
+      AEvents: TMediaEvents = nil): TMediaConversionResult; static;
     // Copies all tracks and waits up to 15 seconds for the source.
     class function RelaySettings: TMediaRemuxSettings; static;
     // Passes a received stream on without encoding, until it ends or the StopToken
@@ -50,7 +60,8 @@ implementation
 uses
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Errors,
-  TFFmpeg.Media.Convert;
+  TFFmpeg.Media.Internal.Events,
+  TFFmpeg.Media.Internal.Playlist;
 
 const
   TIMEOUT_MILLISECONDS = 10000;
@@ -146,6 +157,49 @@ begin
   Convert.Output:=Output;
   Settings.Convert:=Convert;
   Result:=TMediaJoin.Parts(AParts, '', Settings, AProgress, AToken, AEvents);
+end;
+
+class function TMediaLive.SendPlaylist(const APlaylist: IMediaPlaylist; const AURL: String; const ASettings: TMediaPlaylistSettings;
+  AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken; AEvents: TMediaEvents): TMediaConversionResult;
+var
+  Scope: TMediaEventScope;
+begin
+  Scope:=TMediaEventScope.Create('Send playlist', AEvents, AProgress);
+  try
+    try
+      Result:=TFFmpeg.Media.Internal.Playlist.SendPlaylist(APlaylist, AURL, ASettings, Scope.Callback, AToken);
+    except
+      Scope.Fail;
+      raise;
+    end;
+    Scope.Complete;
+  finally
+    Scope.Free;
+  end;
+end;
+
+class function TMediaLive.SendPlaylistTo(const APlaylist: IMediaPlaylist; const ADestinations: IMediaDestinations;
+  const ASettings: TMediaPlaylistSettings; AProgress: TMediaProgressCallback; const AToken: IMediaCancellationToken;
+  AEvents: TMediaEvents): TMediaConversionResult;
+var
+  Settings: TMediaPlaylistSettings;
+  Convert: TMediaAVConvertSettings;
+  Output: TMediaWriterSettings;
+  Network: TMediaNetworkSettings;
+begin
+  if NOT Assigned(ADestinations) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Send playlist', 'Destinations are required');
+  Settings:=ASettings;
+  Convert:=Settings.Convert;
+  Output:=Convert.Output;
+  Network:=Output.Network;
+  if NOT Network.Enabled then
+    Network:=TMediaNetworkSettings.Live;
+  Network.Destinations:=ADestinations;
+  Output.Network:=Network;
+  Convert.Output:=Output;
+  Settings.Convert:=Convert;
+  Result:=SendPlaylist(APlaylist, '', Settings, AProgress, AToken, AEvents);
 end;
 
 class function TMediaLive.RelaySettings: TMediaRemuxSettings;
