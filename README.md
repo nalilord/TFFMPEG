@@ -417,6 +417,10 @@ cancelled. With UDP and RTP
 nobody notices whether anyone receives. `TMediaCapabilities.HasOutputProtocol('srt')`
 tells whether the installed runtime has a protocol; small builds often lack SRT.
 
+The SRT library inside the Windows build of FFmpeg that was tested loses two
+handles with every SRT connection that sent pictures, however FFmpeg is called. That
+only matters for a program that reconnects many thousand times.
+
 The first connection must succeed. If it is lost later, it is restored for up to a
 minute, or as long as you like:
 
@@ -729,6 +733,8 @@ sound really jumps, the next block says so with `FollowsGap`. 8-bit, 16-bit, 32-
 and 64-bit samples, whole or float, are supported, packed or planar.
 [MediaFileCheck](Tests/MediaFileCheck.dpr) runs your own files through these blocks
 and the reader and compares every picture and sample.
+[MediaEndurance](Tests/MediaEndurance.dpr) sends, receives, plays lists and converts
+for as many minutes as you like and watches memory, handles and missing pictures.
 
 Encoders take your own memory without a copy, and can be steered while they run:
 
