@@ -16,6 +16,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Transform,
   TFFmpeg.Media.Capabilities,
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Writer,
@@ -201,6 +202,95 @@ begin
   end;
 end;
 
+procedure TestAudioPlanes;
+var
+  Encoder: IMediaAudioEncoder;
+  Input: TMediaAudioFormat;
+  Planes: TMediaSoundPlanes;
+  Track: IMediaTrackFormat;
+  Packet: IMediaPacket;
+  L, R: Array[0..1343] of Single;
+  PCM: Array[0..35] of SmallInt;
+  Data: TBytes;
+  I, Count, Rejected: Integer;
+
+  procedure Submit(ASamples: Integer; ATicks: Int64);
+  begin
+    Planes:=Input.Planes(ASamples);
+    Planes.Planes[0]:=@L[0];
+    Planes.Planes[1]:=@R[0];
+    Encoder.SubmitAudioTicks(Planes, ATicks);
+  end;
+
+begin
+  Encoder:=TMediaEncoder.CreateAudioFrames(TMediaAudioEncoding.Create(macPCM, 44100, 2));
+  Input:=Encoder.InputFormat;
+  Check((Input.SampleFormat = msfS16) AND NOT Input.Planar, 'Packed PCM input');
+  Planes:=Input.Planes(18);
+  Planes.Planes[0]:=@PCM[0];
+  for I:=0 to High(PCM) do
+    PCM[I]:=100 - I;
+  Encoder.SubmitAudioTicks(Planes, -34);
+  FillChar(PCM, SizeOf(PCM), 0);
+  Encoder.SubmitAudioTicks(Planes, 128);
+  Encoder.Finish;
+  Check(Encoder.Receive(Packet) AND (Packet.PresentationTicks.Value = -34) AND (Packet.DurationTicks = 18), 'Negative PCM clock');
+  Data:=Packet.CopyBytes;
+  Check((Length(Data) = SizeOf(PCM)) AND (Data[0] = 100) AND (Data[70] = 65), 'PCM input released after submission');
+  Check(Encoder.Receive(Packet) AND (Packet.PresentationTicks.Value = 128) AND NOT Encoder.Receive(Packet), 'PCM gap');
+
+  if NOT TMediaCapabilities.HasEncoder('aac') then
+    Exit;
+  Encoder:=TMediaEncoder.CreateAudioFrames(TMediaAudioEncoding.Create(macAAC, 48000, 2));
+  Input:=Encoder.InputFormat;
+  Check((Input.SampleFormat = msfFloat32) AND Input.Planar AND (Encoder.FrameSamples = 1024) AND
+    (Encoder.InitialPadding = 1024), 'Planar AAC input and priming');
+  Track:=TMediaTrackFormats.Audio('aac', 48000, 2, Encoder.Format.TimeBase, Encoder.Format.CopyExtraData,
+    Encoder.FrameSamples, Encoder.InitialPadding);
+  Check(Track.CodecName = 'aac', 'External frame size and encoder delay');
+  FillChar(L, SizeOf(L), 0);
+  FillChar(R, SizeOf(R), 0);
+  Submit(777, -96);
+  Rejected:=0;
+  for I:=0 to 6 do
+    try
+      case I of
+        0: Submit(1, High(Int64));
+        1: Submit(1, Low(Int64));
+        2: Encoder.SubmitAudio(Tone(10, 48000, 2));
+        3: TMediaTrackFormats.Audio('aac', 48000, 2, Track.TimeBase, nil, -1, 0);
+        4: TMediaTrackFormats.Audio('aac', 48000, 2, Track.TimeBase, nil, 1024, -1);
+        5: begin
+          Planes.PlaneBytes:=0;
+          Encoder.SubmitAudioTicks(Planes, 681);
+        end;
+        6: begin
+          Planes:=Input.Planes(1);
+          Planes.Planes[0]:=@L[0];
+          Encoder.SubmitAudioTicks(Planes, 681);
+        end;
+      end;
+    except
+      on E: EFFmpegMediaError do
+        Inc(Rejected);
+    end;
+  Check(Rejected = 7, 'Invalid audio descriptors and clock refused');
+  Submit(1344, 681);
+  Encoder.Finish;
+  Count:=0;
+  while Encoder.Receive(Packet) do
+  begin
+    Check((Packet.PresentationTicks.Value = -1120 + Count * 1024) AND
+      (Packet.PresentationTicks.Value = Packet.DecodeTicks.Value), 'Exact AAC packet clock');
+    if Count < 3 then
+      Check(Packet.DurationTicks = 1024, 'Whole audio frame')
+    else
+      Check(Packet.DurationTicks = 73, 'Short final frame');
+    Inc(Count);
+  end;
+  Check(Count = 4, 'Priming, two whole frames and a short frame');
+end;
+
 // Packets written one after another form a playable raw stream.
 procedure TestRawStream(ADirectory: TMediaTestDirectory);
 var
@@ -371,6 +461,7 @@ begin
   try
     TestVideoCodecs;
     TestAudioCodecs;
+    TestAudioPlanes;
     TestRawStream(Directory);
     TestStructure;
     TestReader('remux.mp4');

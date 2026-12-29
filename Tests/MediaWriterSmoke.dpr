@@ -303,7 +303,7 @@ begin
   Reader.Close;
 end;
 
-procedure TestHeaderFailure(const ADirectory: String);
+procedure TestHeaderFailure(const ADirectory: String; AStartOnFirstBlock: Boolean);
 var
   Writer: IMediaWriter;
   Search: TSearchRec;
@@ -317,7 +317,10 @@ begin
   FindClose(Search);
   Check(DeleteFile(Temporary) AND RemoveDir(ADirectory), 'Remove destination directory before header IO');
   try
-    Writer.Start;
+    if AStartOnFirstBlock then
+      Writer.SubmitAudio(Audio(0, 40, 48000))
+    else
+      Writer.Start;
     Check(False, 'Header IO failure must surface');
   except
     on E: EFFmpegMediaError do
@@ -500,7 +503,8 @@ begin
       TestCompressedAudio(Directory.FileName('planar.m4a'), True);
       TestCompressedAudio(Directory.FileName('opus.ogg'), False);
       TestCombined(Directory.FileName('combined.mkv'));
-      TestHeaderFailure(Directory.FileName('missing-directory'));
+      TestHeaderFailure(Directory.FileName('missing-directory'), False);
+      TestHeaderFailure(Directory.FileName('implicit-start'), True);
       TestTimeout(Directory.FileName('timeout.wav'));
       TestFailures(Directory.FileName('failure.wav'));
       TestTypedOptionAliases(Directory.FileName('typed-conflict.tmp'));

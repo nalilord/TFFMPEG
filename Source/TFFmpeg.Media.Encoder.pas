@@ -6,6 +6,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Transform,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Packets;
 
@@ -53,6 +54,22 @@ type
     procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
   end;
 
+  IMediaAudioEncoder = interface(IMediaEncoder)
+    ['{3669B91B-5944-41BC-8AA3-3D8AE72CBA20}']
+    function GetInputFormat: TMediaAudioFormat;
+    function GetFrameSamples: Integer;
+    function GetInitialPadding: Integer;
+    // Exact sample ticks, including negative positions. Supply InputFormat
+    // planes at the encoder rate. Reads only during this call, directly into
+    // codec frames. A gap sends a partial frame before the new run. Finish
+    // sends the last short frame. Do not mix with SubmitAudio.
+    procedure SubmitAudioTicks(const APlanes: TMediaSoundPlanes; APresentationTicks: Int64);
+    property InputFormat: TMediaAudioFormat read GetInputFormat;
+    // Zero for an encoder with no fixed frame size.
+    property FrameSamples: Integer read GetFrameSamples;
+    property InitialPadding: Integer read GetInitialPadding;
+  end;
+
   TMediaEncoder = class sealed
   public
     class function CreateVideo(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): IMediaVideoEncoder; overload; static;
@@ -62,6 +79,8 @@ type
       ABitRate: Int64 = 0): IMediaEncoder; overload; static;
     class function CreateAudio(const ASettings: TMediaAudioEncoding; ATiming: TMediaWriterTiming = mwtGenerate;
       AHeaders: TMediaCodecHeaders = mchTrackFormat; const AToken: IMediaCancellationToken = nil): IMediaEncoder; overload; static;
+    class function CreateAudioFrames(const ASettings: TMediaAudioEncoding; AHeaders: TMediaCodecHeaders = mchTrackFormat;
+      const AToken: IMediaCancellationToken = nil): IMediaAudioEncoder; static;
   end;
 
 implementation
@@ -116,6 +135,14 @@ type
     procedure RequestKeyframe;
     function ChangeBitRate(ABitRate: Int64): Boolean;
     procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
+  end;
+
+  TMediaAudioEncoderSession = class(TMediaEncoderSession, IMediaAudioEncoder)
+  public
+    function GetInputFormat: TMediaAudioFormat;
+    function GetFrameSamples: Integer;
+    function GetInitialPadding: Integer;
+    procedure SubmitAudioTicks(const APlanes: TMediaSoundPlanes; APresentationTicks: Int64);
   end;
 
 constructor TMediaEncoderSession.Create(const AToken: IMediaCancellationToken);
@@ -217,6 +244,27 @@ procedure TMediaEncoderSession.SubmitAudio(const ABuffer: IMediaAudioBuffer);
 begin
   RequireActive('Submit audio');
   FCore.SubmitAudio(ABuffer);
+end;
+
+function TMediaAudioEncoderSession.GetInputFormat: TMediaAudioFormat;
+begin
+  Result:=FCore.DirectInput;
+end;
+
+function TMediaAudioEncoderSession.GetFrameSamples: Integer;
+begin
+  Result:=FCore.Context.frame_size;
+end;
+
+function TMediaAudioEncoderSession.GetInitialPadding: Integer;
+begin
+  Result:=FCore.Context.initial_padding;
+end;
+
+procedure TMediaAudioEncoderSession.SubmitAudioTicks(const APlanes: TMediaSoundPlanes; APresentationTicks: Int64);
+begin
+  RequireActive('Submit audio');
+  FCore.SubmitAudioTicks(APlanes, APresentationTicks);
 end;
 
 function TMediaEncoderSession.Receive(out APacket: IMediaPacket): Boolean;
@@ -324,6 +372,18 @@ begin
   Session:=TMediaEncoderSession.Create(AToken);
   Result:=Session;
   Session.FCore:=TMediaEncoderCore.CreateAudio(ASettings, ATiming, AHeaders = mchTrackFormat, Session.FOperation, Session.AcceptPacket);
+  Session.DescribeFormat;
+end;
+
+class function TMediaEncoder.CreateAudioFrames(const ASettings: TMediaAudioEncoding; AHeaders: TMediaCodecHeaders;
+  const AToken: IMediaCancellationToken): IMediaAudioEncoder;
+var
+  Session: TMediaAudioEncoderSession;
+begin
+  RequireSettings(Default(TMediaVideoEncoding), ASettings, mwtPreserve);
+  Session:=TMediaAudioEncoderSession.Create(AToken);
+  Result:=Session;
+  Session.FCore:=TMediaEncoderCore.CreateAudio(ASettings, mwtPreserve, AHeaders = mchTrackFormat, Session.FOperation, Session.AcceptPacket);
   Session.DescribeFormat;
 end;
 

@@ -11,6 +11,7 @@ uses
   TFFmpeg.Media.Transform;
 
 function DescribeSamples(const AFormat: TMediaAudioFormat; ASampleCount: Integer): TMediaSoundPlanes;
+procedure CheckPlanes(const APlanes: TMediaSoundPlanes; const AFormat: TMediaAudioFormat; AMinimum: Integer);
 function OpenResampler(const ASource, ATarget: TMediaAudioFormat): IMediaAudioResampler;
 
 // Shared by the clocked converter and the caller-buffer API.

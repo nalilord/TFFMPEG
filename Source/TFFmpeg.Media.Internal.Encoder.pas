@@ -16,6 +16,7 @@ uses
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Transform,
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Native;
@@ -64,6 +65,10 @@ type
     FAudioStartTicks: Int64;
     FResampler: PSwrContext;
     FFifo: PAVAudioFifo;
+    FDirectInput: TMediaAudioFormat;
+    FPendingSound: PAVFrame;
+    FPendingSamples: Integer;
+    FNextSample: Int64;
     FScaler: TFFmpegScaleContext;
     FInputRate: Integer;
     FInputChannels: Integer;
@@ -83,6 +88,7 @@ type
     function AudioFrame(ASampleCount: Integer): PAVFrame;
     procedure ConvertAudio(AData: PByte; ASampleCount: Integer);
     procedure WriteAudioFrames(AFinal: Boolean);
+    procedure SendPendingSound;
     function GetContext: PAVCodecContext;
     function GetHasInput: Boolean;
     function GetAudioStarted: Boolean;
@@ -101,6 +107,8 @@ type
     procedure RequestKeyframe;
     function ChangeBitRate(ABitRate: Int64): Boolean;
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
+    function DirectInput: TMediaAudioFormat;
+    procedure SubmitAudioTicks(const APlanes: TMediaSoundPlanes; APresentationTicks: Int64);
     // Call before the first buffer: silence from zero up to it, for containers
     // that cannot begin sound later.
     procedure FillStart(const ABuffer: IMediaAudioBuffer);
@@ -161,6 +169,8 @@ uses
   TFFmpeg.Utils,
   TFFmpeg.Media.Internal.FloatGuard,
   TFFmpeg.Media.Internal.Frames,
+  TFFmpeg.Media.Internal.Resampler,
+  TFFmpeg.Media.Internal.Samples,
   TFFmpeg.Media.Internal.Packets;
 
 const
@@ -289,6 +299,7 @@ begin
     Guard.Leave;
   end;
   av_packet_free(@FPacket);
+  av_frame_free(@FPendingSound);
   FScaler.Free;
   swr_free(@FResampler);
   if Assigned(FFifo) then
@@ -1172,6 +1183,87 @@ begin
   until Count = 0;
 end;
 
+function TMediaEncoderCore.DirectInput: TMediaAudioFormat;
+var
+  SampleFormat: TMediaSampleFormat;
+  Planar: Boolean;
+begin
+  if FKind <> mkAudio then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Describe audio', 'Audio encoder required');
+  if FDirectInput.SampleRate = 0 then
+  begin
+    SampleFormat:=PublicSampleFormat(Context.sample_fmt, Planar);
+    FDirectInput:=TMediaAudioFormat.Create(SampleFormat, Context.sample_rate, PublicLayout(Context.ch_layout), Planar);
+  end;
+  Result:=FDirectInput;
+end;
+
+procedure TMediaEncoderCore.SendPendingSound;
+begin
+  if NOT Assigned(FPendingSound) then
+    Exit;
+  try
+    FPendingSound.nb_samples:=FPendingSamples;
+    FPendingSound.duration:=FPendingSamples;
+    SendFrame(FPendingSound);
+  finally
+    av_frame_free(@FPendingSound);
+    FPendingSamples:=0;
+  end;
+end;
+
+procedure TMediaEncoderCore.SubmitAudioTicks(const APlanes: TMediaSoundPlanes; APresentationTicks: Int64);
+var
+  Format: TMediaAudioFormat;
+  I, Bytes, Capacity, Count, Offset: Integer;
+begin
+  Format:=DirectInput;
+  if Assigned(FResampler) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Submit audio', 'Cannot mix direct and converted input');
+  if (APlanes.SampleCount < 1) OR (APlanes.SampleCount > MAX_AUDIO_SAMPLES) OR
+    (FAudioInputSamples > High(Int64) - APlanes.SampleCount) OR (APresentationTicks <= Low(Int64) + MAX_AUDIO_SAMPLES) OR
+    (APresentationTicks > High(Int64) - APlanes.SampleCount) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Invalid sample count or timestamp');
+  CheckPlanes(APlanes, Format, 1);
+  Bytes:=av_get_bytes_per_sample(Context.sample_fmt);
+  if NOT Format.Planar then
+    Bytes:=Bytes * APlanes.Channels;
+  Capacity:=Context.frame_size;
+  if Capacity = 0 then
+    Capacity:=Min(APlanes.SampleCount, AUDIO_INPUT_CHUNK);
+  FOperation.RestartTimeout;
+  try
+    FOperation.Check('Submit audio');
+    if Assigned(FOnStart) then
+      FOnStart;
+    // Keep distinct runs separate, even when the previous block was short.
+    if FNextSample <> APresentationTicks then
+      SendPendingSound;
+    Offset:=0;
+    while Offset < APlanes.SampleCount do
+    begin
+      if NOT Assigned(FPendingSound) then
+      begin
+        FPendingSound:=AudioFrame(Capacity);
+        FPendingSound.pts:=APresentationTicks + Offset;
+      end;
+      Count:=Min(Capacity - FPendingSamples, APlanes.SampleCount - Offset);
+      for I:=0 to APlanes.Count - 1 do
+        Move(PByte(NativeUInt(APlanes.Planes[I]) + NativeUInt(Offset * Bytes))^,
+          PByte(NativeUInt(FPendingSound.data[I]) + NativeUInt(FPendingSamples * Bytes))^, Count * Bytes);
+      Inc(Offset, Count);
+      Inc(FPendingSamples, Count);
+      if (FPendingSamples = Capacity) OR (Context.frame_size = 0) then
+        SendPendingSound;
+    end;
+    FNextSample:=APresentationTicks + APlanes.SampleCount;
+    Inc(FAudioInputSamples, APlanes.SampleCount);
+  except
+    FFailed:=True;
+    raise;
+  end;
+end;
+
 procedure TMediaEncoderCore.FillStart(const ABuffer: IMediaAudioBuffer);
 var
   Silence: TBytes;
@@ -1218,6 +1310,8 @@ var
 begin
   if (FKind <> mkAudio) OR NOT Assigned(ABuffer) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Audio stream and buffer are required');
+  if (FAudioInputSamples > 0) AND NOT Assigned(FResampler) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Submit audio', 'Cannot mix direct and converted input');
   Layout:=ABuffer.ChannelLayout;
   Layout.Validate;
   if (ABuffer.SampleCount < 1) OR (ABuffer.SampleCount > MAX_AUDIO_SAMPLES) OR (ABuffer.SampleRate < 8000) OR
@@ -1307,7 +1401,9 @@ end;
 procedure TMediaEncoderCore.Finish;
 begin
   try
-    if FKind = mkAudio then
+    if (FKind = mkAudio) AND NOT Assigned(FResampler) then
+      SendPendingSound
+    else if FKind = mkAudio then
     begin
       ConvertAudio(nil, 0);
       WriteAudioFrames(True);

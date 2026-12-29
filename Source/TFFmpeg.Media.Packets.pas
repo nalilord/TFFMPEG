@@ -93,7 +93,10 @@ type
     class function Video(const ACodecName: String; AWidth, AHeight: Integer; const AFrameRate, ATimeBase: TMediaRate;
       const AExtraData: TBytes = nil): IMediaTrackFormat; static;
     class function Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
-      const AExtraData: TBytes = nil): IMediaTrackFormat; static;
+      const AExtraData: TBytes = nil): IMediaTrackFormat; overload; static;
+    // Fixed frame size and encoder delay in samples per channel, zero when unknown.
+    class function Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
+      const AExtraData: TBytes; AFrameSamples, AInitialPadding: Integer): IMediaTrackFormat; overload; static;
     // For decoding audio or video when the headers describe the picture or
     // sound. Pass the codec initialization bytes, without a container header.
     // Read dimensions, sample rate and channel layout from the decoded output.
@@ -166,7 +169,14 @@ end;
 class function TMediaTrackFormats.Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
   const AExtraData: TBytes): IMediaTrackFormat;
 begin
-  Result:=CreateTrackFormat(mkAudio, ACodecName, 0, 0, ASampleRate, AChannels, TMediaRate.Unknown, ATimeBase, AExtraData);
+  Result:=Audio(ACodecName, ASampleRate, AChannels, ATimeBase, AExtraData, 0, 0);
+end;
+
+class function TMediaTrackFormats.Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
+  const AExtraData: TBytes; AFrameSamples, AInitialPadding: Integer): IMediaTrackFormat;
+begin
+  Result:=CreateTrackFormat(mkAudio, ACodecName, 0, 0, ASampleRate, AChannels, TMediaRate.Unknown, ATimeBase,
+    AExtraData, AFrameSamples, AInitialPadding);
 end;
 
 class function TMediaTrackFormats.DecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;

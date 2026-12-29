@@ -77,6 +77,7 @@ type
     procedure WriteAudioPacket(APacket: PAVPacket);
     procedure TagVideo;
     procedure RequireActive(const AOperation: String);
+    procedure StartFromEncoder;
     procedure FailWith(AIndex: Integer);
     procedure Cleanup;
     procedure Fail;
@@ -210,7 +211,7 @@ begin
     FEncoders[0]:=TMediaEncoderCore.CreateVideo(FSettings.Video, FSettings.Timing, FOutput.RequiresGlobalHeader, FOperation, WriteVideoPacket)
   else
     FEncoders[1]:=TMediaEncoderCore.CreateAudio(FSettings.Audio, FSettings.Timing, FOutput.RequiresGlobalHeader, FOperation, WriteAudioPacket);
-  FEncoders[AIndex].OnStart:=Start;
+  FEncoders[AIndex].OnStart:=StartFromEncoder;
   FEncoderNames[AIndex]:=FEncoders[AIndex].EncoderName;
   FCodecNames[AIndex]:=FEncoders[AIndex].CodecName;
 end;
@@ -247,27 +248,35 @@ begin
 end;
 
 procedure TMediaWriterSession.Start;
+begin
+  RequireActive('Start writer');
+  try
+    StartFromEncoder;
+  except
+    Fail;
+    raise;
+  end;
+end;
+
+// When the first submission starts the writer, the calling encoder still
+// has to record a failure. Let SubmitAudio or SubmitVideo release it after
+// the call has unwound, just as on a failure while writing a packet.
+procedure TMediaWriterSession.StartFromEncoder;
 var
   Options: PAVDictionary;
 begin
-  RequireActive('Start writer');
   if FState = mwsWriting then
     Exit;
   FOperation.RestartTimeout;
   Options:=nil;
   try
-    try
-      FOperation.Check('Start writer');
-      MakeOptions(FSettings.Options, Options);
-      AddChapters(FOutput.FormatContext, FSettings.Chapters);
-      SetMovieClock(FSettings.MuxerName, FOutput.FormatContext, Options);
-      CheckNative(FOutput.WriteHeader(Options, FOperation.Interrupt), mecInputOutput, 'Write header');
-      RequireConsumed(Options, 'Write header');
-      FState:=mwsWriting;
-    except
-      Fail;
-      raise;
-    end;
+    FOperation.Check('Start writer');
+    MakeOptions(FSettings.Options, Options);
+    AddChapters(FOutput.FormatContext, FSettings.Chapters);
+    SetMovieClock(FSettings.MuxerName, FOutput.FormatContext, Options);
+    CheckNative(FOutput.WriteHeader(Options, FOperation.Interrupt), mecInputOutput, 'Write header');
+    RequireConsumed(Options, 'Write header');
+    FState:=mwsWriting;
   finally
     av_dict_free(@Options);
   end;

@@ -18,7 +18,7 @@ uses
 // Unknown rates become 0/1.
 function NativeRate(const ARate: TMediaRate): TAVRational;
 function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
-  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes; AFrameSamples: Integer = 0; AInitialPadding: Integer = 0): IMediaTrackFormat;
 function CreateDecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
   const AExtraData: TBytes): IMediaTrackFormat;
 // Copies the native parameters.
@@ -340,7 +340,7 @@ begin
 end;
 
 function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
-  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes; AFrameSamples, AInitialPadding: Integer): IMediaTrackFormat;
 var
   Format: TMediaTrackFormat;
 begin
@@ -361,7 +361,11 @@ begin
   begin
     if (ASampleRate < 1) OR (ASampleRate > 768000) OR (AChannels < 1) OR (AChannels > MEDIA_MAX_CHANNELS) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'Audio requires a sample rate and 1 to 32 channels');
+    if (AFrameSamples < 0) OR (AInitialPadding < 0) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'Negative frame size or encoder delay');
     Format.FParameters.sample_rate:=ASampleRate;
+    Format.FParameters.frame_size:=AFrameSamples;
+    Format.FParameters.initial_padding:=AInitialPadding;
     av_channel_layout_default(@Format.FParameters.ch_layout, AChannels);
   end;
   SetExtraData(Format.FParameters, AExtraData);

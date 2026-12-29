@@ -672,6 +672,16 @@ Audio.Finish;
 Mux.Finish;                          // publishes the file
 ```
 
+For PCM already in the encoder layout, `TMediaEncoder.CreateAudioFrames`
+returns an `IMediaAudioEncoder`. Call `InputFormat.Planes(SampleCount)`,
+supply the plane addresses and call `SubmitAudioTicks(Planes, FirstSample)`.
+The encoder reads the planes during submission and fills codec frames directly.
+Sample positions can be negative. Keep blocks consecutive for a continuous run.
+A jump sends the previous partial frame and starts at the new position. Choose
+either this input or `SubmitAudio` for the session. `Finish` drains a short
+last frame. When describing an external track, `TMediaTrackFormats.Audio`
+also accepts the frame size and the initial encoder padding in samples.
+
 Submit tracks roughly in parallel. `TMediaMultiplexer.CreateStream` writes to
 application code and `CreateURL` to the network, as [shown below](#send-to-the-network).
 To copy existing media,
