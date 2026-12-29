@@ -12,11 +12,14 @@ uses
   System.SysUtils,
 {$ENDIF}
   TFFmpeg.Media.Types,
+  TFFmpeg.Media.Errors,
   TFFmpeg.Media.Packets,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Decoder;
 
 type
+  TInput = (inputContainer, inputPayload, inputHeadersOnly);
+
   TOutput = record
     Bytes: TBytes;
     Base: TMediaRate;
@@ -66,7 +69,7 @@ end;
 
 // Every pass opens its own reader. The retained control can never extend the
 // lifetime of a packet in the run that releases immediately.
-function Decode(AIndex, AThreads: Integer; AKeep, ABurst: Boolean): TRun;
+function Decode(AIndex, AThreads: Integer; AKeep, ABurst: Boolean; AInput: TInput = inputContainer): TRun;
 var
   Reader: IMediaPacketReader;
   Input: TMediaInputSettings;
@@ -75,6 +78,8 @@ var
   Video: IMediaVideoDecoder;
   Audio: IMediaAudioDecoder;
   Packet: IMediaPacket;
+  Format: IMediaTrackFormat;
+  Headers: TBytes;
   Held: Array of IMediaPacket;
   Run: TRun;
   Status: TMediaReadStatus;
@@ -130,14 +135,23 @@ begin
   Reader.SelectStreams([AIndex]);
   Settings:=TMediaDecoderSettings.Default;
   Settings.Threads:=AThreads;
+  Format:=Reader.Formats[AIndex];
+  if AInput = inputHeadersOnly then
+  begin
+    Headers:=Format.CopyExtraData;
+    Format:=TMediaTrackFormats.DecoderInput(Format.Kind, Format.CodecName, Format.TimeBase, Headers);
+    FillChar(Headers[0], Length(Headers), 0);
+    Check((Format.Width = 0) AND (Format.Height = 0) AND (Format.SampleRate = 0) AND (Format.Channels = 0),
+      'Unexpected decoder input geometry');
+  end;
   if AIndex = 0 then
   begin
     Check(Reader.Info.Streams[AIndex].Level.Known AND (Reader.Info.Streams[AIndex].Level.Value = 10), 'H.264 level');
-    Video:=TMediaDecoder.CreateVideo(Reader.Formats[AIndex], Settings);
+    Video:=TMediaDecoder.CreateVideo(Format, Settings);
     Decoder:=Video;
   end else
   begin
-    Audio:=TMediaDecoder.CreateAudio(Reader.Formats[AIndex], Settings);
+    Audio:=TMediaDecoder.CreateAudio(Format, Settings);
     Decoder:=Audio;
   end;
 
@@ -145,6 +159,10 @@ begin
     Status:=Reader.ReadPacket(Packet);
     if Status <> mrsSample then
       Break;
+    // A raw access unit does not contain Matroska's skip-samples side data.
+    // Rebuild it on both sides of the comparison, preserving signed timestamps.
+    if AInput <> inputContainer then
+      Packet:=TMediaPackets.Create(Format, Packet.CopyBytes, Packet.PresentationTicks, Packet.DecodeTicks, Packet.DurationTicks, Packet.Keyframe);
     if AKeep then
     begin
       SetLength(Held, Run.Packets + 1);
@@ -192,15 +210,47 @@ begin
   end;
 end;
 
+procedure CheckBadHeaders;
+var
+  Base: TMediaRate;
+  I: Integer;
+begin
+  Base:=TMediaRate.Create(1, 1000);
+  for I:=1 to 5 do
+  begin
+    try
+      case I of
+        1: TMediaTrackFormats.DecoderInput(mkAudio, 'h264', Base, TBytes.Create(1));
+        2: TMediaTrackFormats.DecoderInput(mkVideo, 'h264', Base, nil);
+        3: TMediaTrackFormats.DecoderInput(mkSubtitle, 'subrip', Base, TBytes.Create(1));
+        4: TMediaTrackFormats.Video('h264', 0, 0, TMediaRate.Unknown, Base);
+        5: TMediaTrackFormats.Audio('aac', 0, 0, Base);
+      end;
+    except
+      on E: EFFmpegMediaError do
+      begin
+        Check(E.Category = mecInvalidSettings, 'Unexpected format error');
+        Continue;
+      end;
+    end;
+    raise Exception.Create('Invalid input format accepted');
+  end;
+end;
+
 procedure CheckStream(AIndex: Integer);
 var
-  Reference, Threaded, Burst: TRun;
+  Reference, Threaded, Burst, Payload: TRun;
 begin
   Reference:=Decode(AIndex, 1, True, False);
   Threaded:=Decode(AIndex, 4, False, False);
   Burst:=Decode(AIndex, 4, False, True);
   Compare(Reference, Threaded);
   Compare(Reference, Burst);
+  Payload:=Decode(AIndex, 1, True, False, inputPayload);
+  Compare(Payload, Decode(AIndex, 4, False, True, inputHeadersOnly));
+  if AIndex = 1 then
+    Check((Length(Payload.Output) = Length(Reference.Output) + 1) AND (Payload.Output[0].Ticks.Value = -21),
+      'Raw AAC must retain the priming block');
   Check((Length(Reference.Output) >= 100) AND (Burst.Refusals > 0), 'Missing output or backpressure');
   if AIndex = 0 then
     Check((Threaded.FirstOutput > Reference.FirstOutput) AND (Threaded.Tail > Reference.Tail), 'No frame threading delay observed');
@@ -211,6 +261,7 @@ end;
 begin
   try
     CheckDecodeTimes;
+    CheckBadHeaders;
     CheckStream(0);
     CheckStream(1);
     WriteLn('PASS: packet lifetime, threaded decode, backpressure and drain');

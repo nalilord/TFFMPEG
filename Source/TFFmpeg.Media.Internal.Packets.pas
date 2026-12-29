@@ -19,6 +19,8 @@ uses
 function NativeRate(const ARate: TMediaRate): TAVRational;
 function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
   const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+function CreateDecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
+  const AExtraData: TBytes): IMediaTrackFormat;
 // Copies the native parameters.
 function WrapTrackFormat(AParameters: PAVCodecParameters; const ATimeBase, AFrameRate: TAVRational): IMediaTrackFormat;
 // Caller frees the result with avcodec_parameters_free.
@@ -306,10 +308,9 @@ begin
   end;
 end;
 
-function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
-  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+function NewTrackFormat(AKind: TMediaKind; const ACodecName: String; const AFrameRate, ATimeBase: TMediaRate;
+  out Format: TMediaTrackFormat): IMediaTrackFormat;
 var
-  Format: TMediaTrackFormat;
   Descriptor: PAVCodecDescriptor;
   Name: UTF8String;
 begin
@@ -325,6 +326,25 @@ begin
   Format.FParameters.codec_id:=Descriptor.id;
   if ((AKind = mkVideo) <> (Result.Kind = mkVideo)) OR ((AKind = mkAudio) <> (Result.Kind = mkAudio)) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Track format', 'The codec belongs to a different media kind: ' + ACodecName);
+end;
+
+function CreateDecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
+  const AExtraData: TBytes): IMediaTrackFormat;
+var
+  Format: TMediaTrackFormat;
+begin
+  if NOT (AKind IN [mkVideo, mkAudio]) OR (Length(AExtraData) = 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Decoder input', 'Audio or video codec headers are required');
+  Result:=NewTrackFormat(AKind, ACodecName, TMediaRate.Unknown, ATimeBase, Format);
+  SetExtraData(Format.FParameters, AExtraData);
+end;
+
+function CreateTrackFormat(AKind: TMediaKind; const ACodecName: String; AWidth, AHeight, ASampleRate, AChannels: Integer;
+  const AFrameRate, ATimeBase: TMediaRate; const AExtraData: TBytes): IMediaTrackFormat;
+var
+  Format: TMediaTrackFormat;
+begin
+  Result:=NewTrackFormat(AKind, ACodecName, AFrameRate, ATimeBase, Format);
   if AKind = mkVideo then
   begin
     if (AWidth < 1) OR (AHeight < 1) OR (Int64(AWidth) * AHeight > MEDIA_MAX_PIXELS) then

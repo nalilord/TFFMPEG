@@ -714,6 +714,16 @@ one in our test; small pictures gain nothing.
 `PresentationTicks` with `TimeBase` gives the exact time. Settings choose the decoder,
 its threads and pictures to skip.
 
+For a live stream that supplies codec headers before the decoded format
+is known, call `TMediaTrackFormats.DecoderInput` with the media kind,
+codec name, packet time base and initialization bytes. For example, pass
+the AVC configuration record for H.264 or AudioSpecificConfig for AAC.
+Use that format with `TMediaPackets.Create` and the decoder. The first
+decoded picture or sound gives the actual dimensions or sample layout.
+Raw access units do not carry a file's trimming instructions. Keep
+original reader packets when the container supplies them. The `Video`
+and `Audio` track factories still require complete settings for writers.
+
 After `Submit` succeeds you can release your packet immediately, including
 with frame threading. If submission returns false, receive output and retry
 that same packet. The [packet lifetime test](Tests/MediaPacketLifetimeSmoke.dpr)

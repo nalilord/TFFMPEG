@@ -94,6 +94,11 @@ type
       const AExtraData: TBytes = nil): IMediaTrackFormat; static;
     class function Audio(const ACodecName: String; ASampleRate, AChannels: Integer; const ATimeBase: TMediaRate;
       const AExtraData: TBytes = nil): IMediaTrackFormat; static;
+    // For decoding audio or video when the headers describe the picture or
+    // sound. Pass the codec initialization bytes, without a container header.
+    // Read dimensions, sample rate and channel layout from the decoded output.
+    class function DecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
+      const AExtraData: TBytes): IMediaTrackFormat; static;
     // Subtitles and data.
     class function Other(const ACodecName: String; const ATimeBase: TMediaRate;
       const AExtraData: TBytes = nil): IMediaTrackFormat; static;
@@ -162,6 +167,12 @@ class function TMediaTrackFormats.Audio(const ACodecName: String; ASampleRate, A
   const AExtraData: TBytes): IMediaTrackFormat;
 begin
   Result:=CreateTrackFormat(mkAudio, ACodecName, 0, 0, ASampleRate, AChannels, TMediaRate.Unknown, ATimeBase, AExtraData);
+end;
+
+class function TMediaTrackFormats.DecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
+  const AExtraData: TBytes): IMediaTrackFormat;
+begin
+  Result:=CreateDecoderInput(AKind, ACodecName, ATimeBase, AExtraData);
 end;
 
 class function TMediaTrackFormats.Other(const ACodecName: String; const ATimeBase: TMediaRate;
