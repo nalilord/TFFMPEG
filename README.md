@@ -550,6 +550,15 @@ stream may take as long as the distance between two keyframes, plus about a seco
 to recognize the tracks. There is no seeking, and converting is limited to one sound
 track without the source's subtitles; copying keeps all tracks.
 
+For packet applications that manage their own startup and clock, set
+`Network.KeepAllPackets:=True` before assigning `Input.Network`.
+This keeps earlier sound, partial groups of pictures and untimed keyframes
+as the demuxer delivers them. A stop token or silence limit allows a last
+complete packet from the interrupted read. Cancellation of the operation
+still aborts the read. A receiver must then decide what it can
+decode and how to handle missing times. The default still waits for a
+timed keyframe on live streams.
+
 `Input.Network` holds the connection settings:
 
 ```pascal

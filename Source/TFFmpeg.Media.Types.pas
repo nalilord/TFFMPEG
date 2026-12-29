@@ -187,6 +187,7 @@ type
     FLocalAddress: String;
     FBufferBytes: Integer;
     FEndAfterMilliseconds: Cardinal;
+    FKeepAllPackets: Boolean;
     FStopToken: IMediaCancellationToken;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
@@ -213,6 +214,10 @@ type
     // Ends the input when cancelled, so that recording or converting completes
     // normally. The token of the operation itself discards the output instead.
     property StopToken: IMediaCancellationToken read FStopToken write FStopToken;
+    // Let a live packet consumer decide when decoding may begin. Keeps
+    // earlier sound and pictures including keyframes without a time, and
+    // the final packet if it completes when a graceful stop interrupts a read.
+    property KeepAllPackets: Boolean read FKeepAllPackets write FKeepAllPackets;
     // Raw protocol options with the scope mosProtocol.
     property Options: TMediaOptions read GetOptions write SetOptions;
   end;

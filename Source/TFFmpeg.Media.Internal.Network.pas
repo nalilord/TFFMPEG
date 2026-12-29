@@ -252,6 +252,7 @@ begin
     Add(Network.Options[I].Key, Network.Options[I].Value);
   Watch:=TSourceWatch.Create;
   Watch.FToken:=Network.StopToken;
+  Watch.KeepAllPackets:=Network.KeepAllPackets;
   Watch.FEndAfter:=Network.EndAfterMilliseconds;
   Result:=AInput.ProbeLive(ASource, AOptions, AOperation.Interrupt, Protocols, IsLiveAddress(ASource), Watch);
   AOperation.Check('Open URL');

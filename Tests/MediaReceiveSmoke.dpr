@@ -91,11 +91,12 @@ type
   private
     FURL: String;
     FCode: Integer;
+    FHold: Boolean;
     FStarted: UInt64;
   protected
     procedure Execute; override;
   public
-    constructor Create(const AURL: String);
+    constructor Create(const AURL: String; AHold: Boolean = False);
     destructor Destroy; override;
   end;
 
@@ -294,8 +295,9 @@ begin
   end;
 end;
 
-constructor TRTSPSender.Create(const AURL: String);
+constructor TRTSPSender.Create(const AURL: String; AHold: Boolean);
 begin
+  FHold:=AHold;
   FURL:=AURL;
   inherited Create(False);
 end;
@@ -361,6 +363,8 @@ begin
       end;
       av_packet_unref(Packet);
     end;
+    if FHold then
+      Sleep(1500);
     av_write_trailer(Output);
   finally
     av_dict_free(@Options);
@@ -729,6 +733,10 @@ end;
 
 procedure TestRTSP;
 var
+  Settings: TMediaInputSettings;
+  Network: TMediaReceiveSettings;
+  Packets: IMediaPacketReader;
+  Packet: IMediaPacket;
   Sender: TRTSPSender;
   Address: String;
   Last: Double;
@@ -747,6 +755,31 @@ begin
   Report('RTSP: ' + IntToStr(Pictures) + ' pictures up to ' + FloatToStrF(Last, ffFixed, 8, 2) + ' s');
   // The first picture carries no time yet, so everything starts at the second keyframe.
   Check(Pictures >= 75, 'RTSP: pictures are missing');
+
+  // A packet reader can use that first keyframe without assigning a time.
+  Settings:=Input(True, 600);
+  Network:=Settings.Network;
+  Check(NOT Network.KeepAllPackets, 'Live startup changed by default');
+  Network.KeepAllPackets:=True;
+  Settings.Network:=Network;
+  Address:=NextAddress('rtsp') + '/original';
+  // Keep the connection open until the reader ends on silence. A parser
+  // can release its final complete picture on that interrupted read.
+  Sender:=TRTSPSender.Create(Address, True);
+  try
+    Packets:=TMediaPacketReader.OpenURL(Address, Settings);
+    Check((Packets.ReadPacket(Packet) = mrsSample) AND Packet.Keyframe, 'Missing leading RTSP keyframe');
+    Check(NOT Packet.PresentationTicks.Known, 'The leading keyframe acquired a timestamp');
+    Pictures:=1;
+    while Packets.ReadPacket(Packet) = mrsSample do
+      Inc(Pictures);
+    Packets.Close;
+    Sender.WaitFor;
+    Check(Pictures = 100, 'Missing RTSP packets before the second keyframe');
+    Report('RTSP: all 100 packets including the untimed keyframe');
+  finally
+    Sender.Free;
+  end;
 end;
 
 procedure TestFailures;

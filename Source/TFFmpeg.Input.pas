@@ -22,7 +22,10 @@ uses
 type
   // Decides from outside when an input ends early.
   TInputWatch = class
+  private
+    FKeepAllPackets: Boolean;
   public
+    property KeepAllPackets: Boolean read FKeepAllPackets write FKeepAllPackets;
     // Called while the library waits; AWaited is the time since the last packet.
     function Ends(AWaited: UInt64): Boolean; virtual; abstract;
     function Clock: UInt64; virtual; abstract;
@@ -89,7 +92,8 @@ type
     function ProbeURL(const AURL: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
       const AProtocols: String = 'http,https,tcp,tls'): Integer;
     // A source that is running already. Begins at the next keyframe and sets the
-    // start times accordingly. Takes ownership of AWatch.
+    // start times accordingly unless AWatch.KeepAllPackets asks to
+    // preserve the original beginning. Takes ownership of AWatch.
     function ProbeLive(const AURL: String; var AOptions: PAVDictionary; const AInterrupt: TAVIOInterruptCB;
       const AProtocols: String; ALive: Boolean; AWatch: TInputWatch): Integer;
     // The caller registers its device backend and owns the COM apartment.
@@ -494,7 +498,7 @@ begin
   av_dict_set(@AOptions, 'protocol_whitelist', nil, 0);
   FLastPacket:=FWatch.Clock;
   FLive:=ALive;
-  if (Result >= 0) AND ALive then
+  if (Result >= 0) AND ALive AND NOT FWatch.KeepAllPackets then
     Result:=FindLiveStart;
   FOpening:=False;
 end;
@@ -625,6 +629,10 @@ begin
     Result:=TFFmpegApi.ReadFrame(FFormatContext, APacket);
     if FEnded then
     begin
+      // An interrupted read can still release one complete parser packet.
+      // Let the next read announce the end after that packet is delivered.
+      if FWatch.KeepAllPackets AND (Result >= 0) then
+        Exit;
       if Result >= 0 then
         av_packet_unref(APacket);
       Exit(EndLive(0));
