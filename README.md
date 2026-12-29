@@ -688,6 +688,14 @@ peak rate and buffer along with the target, use `ChangeRateLimits`. Reopen
 when the implementation declines. Set `maxrate` and `bufsize` at open for
 libx264 and avoid fixed HRD signalling for a changing rate.
 
+For a file built from decoded frames, find the container name with
+`TMediaCapabilities.FileMuxerName(Filename)` and set `Settings.MuxerName`.
+`TMediaWriter.OpenFrames` returns an `IMediaFrameWriter`. With generated
+timing, `SubmitSound` takes decoded `IMediaSound`, including planar samples.
+Matching input goes directly into codec frames. When the format differs,
+one converter processes the stream and drains before the audio encoder.
+Choose `SubmitSound` or `SubmitAudio` for the entire file.
+
 For PCM already in the encoder layout, `TMediaEncoder.CreateAudioFrames`
 returns an `IMediaAudioEncoder`. Call `InputFormat.Planes(SampleCount)`,
 supply the plane addresses and call `SubmitAudioTicks(Planes, FirstSample)`.

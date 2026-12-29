@@ -206,8 +206,17 @@ type
     property AudioCodecName: String read GetAudioCodecName;
   end;
 
+  IMediaFrameWriter = interface(IMediaWriter)
+    ['{9043CC0E-E764-4565-9713-87AF37674467}']
+    // Generated timing. Accept packed or planar decoded sound, convert when
+    // needed and count the output samples. Choose this input or SubmitAudio.
+    procedure SubmitSound(const ASound: IMediaSound);
+  end;
+
   TMediaWriter = class sealed
   public
+    class function OpenFrames(const AFilename: String; const ASettings: TMediaWriterSettings;
+      const AToken: IMediaCancellationToken = nil): IMediaFrameWriter; static;
     // Preflights all enabled encoders and reserves a sibling; header waits for Start/submission.
     class function OpenFile(const AFilename: String; const ASettings: TMediaWriterSettings;
       const AToken: IMediaCancellationToken = nil): IMediaWriter; static;
@@ -593,6 +602,12 @@ begin
       if SameText(FMetadata[J].Key, FMetadata[I].Key) then
         raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Duplicate metadata key: ' + FMetadata[I].Key);
   end;
+end;
+
+class function TMediaWriter.OpenFrames(const AFilename: String; const ASettings: TMediaWriterSettings;
+  const AToken: IMediaCancellationToken): IMediaFrameWriter;
+begin
+  Result:=OpenMediaOutput(AFilename, ASettings, AToken) AS IMediaFrameWriter;
 end;
 
 class function TMediaWriter.OpenFile(const AFilename: String; const ASettings: TMediaWriterSettings;

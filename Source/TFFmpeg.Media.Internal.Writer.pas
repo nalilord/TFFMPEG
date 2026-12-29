@@ -50,6 +50,7 @@ uses
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
+  TFFmpeg.Media.Transform,
   TFFmpeg.Media.Internal.Chapters,
   TFFmpeg.Media.Internal.Destinations,
   TFFmpeg.Media.Internal.Encoder,
@@ -58,7 +59,7 @@ uses
   TFFmpeg.Media.Internal.Network;
 
 type
-  TMediaWriterSession = class(TInterfacedObject, IMediaWriter, IMediaTrackOutput)
+  TMediaWriterSession = class(TInterfacedObject, IMediaWriter, IMediaFrameWriter, IMediaTrackOutput)
   private
     FSettings: TMediaWriterSettings;
     FState: TMediaWriterState;
@@ -69,7 +70,12 @@ type
     FEncoders: Array[0..1] of TMediaEncoderCore;
     FStreamIndexes: Array[0..1] of Integer;
     FEncoderNames: Array[0..1] of String;
+    FSoundConverter: IMediaAudioConverter;
+    FSoundSamples: Int64;
+    FSoundStarted: Boolean;
     FCodecNames: Array[0..1] of String;
+    procedure WriteSound(const ASound: IMediaSound);
+    procedure ReceiveSound(AFinal: Boolean);
     procedure CheckNative(ACode: Integer; ACategory: TMediaErrorCategory; const AOperation: String);
     procedure ConfigureEncoder(AIndex: Integer);
     procedure WritePacket(AIndex: Integer; APacket: PAVPacket);
@@ -99,6 +105,7 @@ type
     procedure Start;
     procedure SubmitVideo(const AFrame: IMediaVideoFrame);
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
+    procedure SubmitSound(const ASound: IMediaSound);
     procedure Finish;
     procedure Abort;
     procedure SubmitVideoAt(const AFrame: IMediaVideoFrame; const ATimestamp, ADuration: TMediaTime);
@@ -185,6 +192,7 @@ end;
 procedure TMediaWriterSession.Cleanup;
 begin
   // Close IO before releasing the interrupt bridge or deleting its sibling.
+  FSoundConverter:=nil;
   FreeAndNil(FOutput);
   FreeAndNil(FPacer);
   FreeAndNil(FEncoders[0]);
@@ -318,6 +326,8 @@ end;
 procedure TMediaWriterSession.SubmitAudio(const ABuffer: IMediaAudioBuffer);
 begin
   RequireActive('Submit audio');
+  if FSoundStarted then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Submit audio', 'Cannot mix SubmitSound with SubmitAudio');
   if NOT Assigned(FEncoders[1]) OR NOT Assigned(ABuffer) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit audio', 'Audio stream and buffer are required');
   try
@@ -332,6 +342,66 @@ begin
   end;
 end;
 
+procedure TMediaWriterSession.WriteSound(const ASound: IMediaSound);
+var
+  Planes: TMediaSoundPlanes;
+begin
+  Planes:=ASound.Planes;
+  FEncoders[1].SubmitAudioTicks(Planes, FSoundSamples);
+  Inc(FSoundSamples, Planes.SampleCount);
+end;
+
+procedure TMediaWriterSession.ReceiveSound(AFinal: Boolean);
+var
+  Sound: IMediaSound;
+  Status: TMediaStepStatus;
+begin
+  repeat
+    Status:=FSoundConverter.Receive(Sound);
+    if Status = mssOutput then
+      WriteSound(Sound);
+  until Status <> mssOutput;
+  if (Status = mssEnd) <> AFinal then
+    raise EFFmpegMediaError.Create(mecEncode, 'Convert sound', 'Unexpected end of sound conversion');
+end;
+
+procedure TMediaWriterSession.SubmitSound(const ASound: IMediaSound);
+var
+  Target: TMediaAudioFormat;
+  Settings: TMediaAudioConverterSettings;
+begin
+  RequireActive('Submit sound');
+  if NOT Assigned(FEncoders[1]) OR NOT Assigned(ASound) OR (FSettings.Timing <> mwtGenerate) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit sound', 'Sound, audio stream and generated timing are required');
+  if NOT FSoundStarted AND FEncoders[1].HasInput then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Submit sound', 'Cannot mix SubmitAudio with SubmitSound');
+  Target:=FEncoders[1].DirectInput;
+  FSoundStarted:=True;
+  try
+    if NOT Assigned(FSoundConverter) AND (ASound.SampleRate = Target.SampleRate) AND (ASound.SampleFormat = Target.SampleFormat) AND
+      (ASound.Planar = Target.Planar) AND (ASound.ChannelLayout.Channels = Target.ChannelLayout.Channels) AND
+      (ASound.ChannelLayout.Name = Target.ChannelLayout.Name) then
+    begin
+      WriteSound(ASound);
+      Exit;
+    end;
+    // Keep using the converter once started. Even a matching input may be
+    // preceded by a delayed tail from the previous format.
+    if NOT Assigned(FSoundConverter) then
+    begin
+      Settings:=TMediaAudioConverterSettings.Create(Target.SampleFormat, Target.SampleRate, Target.ChannelLayout.Channels);
+      Settings.Planar:=Target.Planar;
+      FSoundConverter:=TMediaTransform.CreateAudio(Settings);
+    end;
+    if NOT FSoundConverter.Submit(ASound) then
+      raise EFFmpegMediaError.Create(mecEncode, 'Submit sound', 'Converter refused input after drain');
+    ReceiveSound(False);
+  except
+    Fail;
+    raise;
+  end;
+end;
+
 procedure TMediaWriterSession.Finish;
 begin
   if FState = mwsFinished then
@@ -340,6 +410,11 @@ begin
   FOperation.RestartTimeout;
   try
     FOperation.Check('Finish writer');
+    if Assigned(FSoundConverter) then
+    begin
+      FSoundConverter.Finish;
+      ReceiveSound(True);
+    end;
     if (Assigned(FEncoders[0]) AND NOT FEncoders[0].HasInput) OR (Assigned(FEncoders[1]) AND NOT FEncoders[1].HasInput) then
       raise EFFmpegMediaError.Create(mecInvalidState, 'Finish writer', 'Each enabled stream requires at least one submitted sample');
     if Assigned(FEncoders[0]) then

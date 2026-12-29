@@ -19,6 +19,7 @@ uses
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Reader,
   TFFmpeg.Media.Writer,
+  TFFmpeg.Media.Capabilities,
   MediaTestSupport;
 
 type
@@ -234,7 +235,7 @@ begin
   Reader.Close;
 end;
 
-procedure TestCompressedAudio(const AFilename: String; APlanar: Boolean);
+procedure TestCompressedAudio(const AFilename: String; APlanar: Boolean; ASound: Boolean = False);
 var
   Writer: IMediaWriter;
   Reader: IMediaReader;
@@ -253,9 +254,17 @@ begin
     Encoding.EncoderName:='aac';
     Settings.Audio:=Encoding;
   end;
-  Writer:=TMediaWriter.OpenFile(AFilename, Settings);
-  Writer.SubmitAudio(Audio(0, 1177, 24000));
-  Writer.SubmitAudio(Audio(1177, 1223, 24000));
+  if ASound then
+  begin
+    Writer:=TMediaWriter.OpenFrames(AFilename, Settings);
+    (Writer AS IMediaFrameWriter).SubmitSound(TMediaFrames.Sound(Audio(0, 1177, 24000)));
+    (Writer AS IMediaFrameWriter).SubmitSound(TMediaFrames.Sound(Audio(1177, 1223, 24000)));
+  end else
+  begin
+    Writer:=TMediaWriter.OpenFile(AFilename, Settings);
+    Writer.SubmitAudio(Audio(0, 1177, 24000));
+    Writer.SubmitAudio(Audio(1177, 1223, 24000));
+  end;
   Writer.Finish;
   ReaderSettings:=TMediaReaderSettings.Default;
   ReaderSettings.VideoStreamIndex:=-2;
@@ -491,16 +500,62 @@ begin
   end;
 end;
 
+procedure TestSound(const AFilename, AResampled: String);
+var
+  Writer: IMediaFrameWriter;
+begin
+  Writer:=TMediaWriter.OpenFrames(AFilename, TMediaWriterSettings.PCMWave(48000, 1));
+  Writer.SubmitSound(TMediaFrames.Sound(Audio(0, 1201, 48000)));
+  try
+    Writer.SubmitAudio(Audio(0, 10, 48000));
+    Check(False, 'Mixed inputs');
+  except
+    on E: EFFmpegMediaError do
+      Check(E.Category = mecInvalidState, 'Cannot mix sound input methods');
+  end;
+  Writer.SubmitSound(TMediaFrames.Sound(Audio(1201, 1199, 48000)));
+  Writer.Finish;
+  CheckWave(AFilename, 2400, True);
+  Writer:=TMediaWriter.OpenFrames(AResampled, TMediaWriterSettings.PCMWave(48000, 1));
+  Writer.SubmitSound(TMediaFrames.Sound(Audio(0, 1201, 24000)));
+  Writer.SubmitSound(TMediaFrames.Sound(Audio(1201, 1199, 24000)));
+  Writer.Finish;
+  CheckWave(AResampled, 4800, False);
+end;
+
+procedure TestFileContainer;
+begin
+  Check(TMediaCapabilities.FileMuxerName('output.MKV') = 'matroska', 'File container from extension');
+  Check(TMediaCapabilities.FileMuxerName('subdir/movie.mp4') = 'mp4', 'Only use the final filename');
+  try
+    TMediaCapabilities.FileMuxerName('movie.zzz_unknown');
+    Check(False, 'Missing file container');
+  except
+    on E: EFFmpegMediaError do
+      Check(E.Category = mecUnsupported, 'Unknown file extension');
+  end;
+  try
+    TMediaCapabilities.FileMuxerName('movie.mp4'#0'.ogg');
+    Check(False, 'Truncated filename');
+  except
+    on E: EFFmpegMediaError do
+      Check(E.Category = mecInvalidSettings, 'NUL in filename');
+  end;
+end;
+
 var
   Directory: TMediaTestDirectory;
 begin
   try
     Directory:=TMediaTestDirectory.Create;
     try
+      TestFileContainer;
+      TestSound(Directory.FileName('sound.wav'), Directory.FileName('converted.wav'));
       TestPCM(Directory.FileName('pcm.wav'));
       TestResample(Directory.FileName('resampled.wav'));
       TestH264(Directory.FileName('video.mp4'));
       TestCompressedAudio(Directory.FileName('planar.m4a'), True);
+      TestCompressedAudio(Directory.FileName('from-sound.m4a'), True, True);
       TestCompressedAudio(Directory.FileName('opus.ogg'), False);
       TestCombined(Directory.FileName('combined.mkv'));
       TestHeaderFailure(Directory.FileName('missing-directory'), False);

@@ -16,6 +16,8 @@ type
     // The first of NVENC, AMF and Quick Sync that works, otherwise mebAutomatic.
     class function HardwareBackend(ACodec: TMediaVideoCodec): TMediaEncoderBackend; static;
     class function HasDecoder(const AName: String): Boolean; static;
+    // Choose the same file container as a recording destination. Does no I/O.
+    class function FileMuxerName(const AFilename: String): String; static;
     class function HasMuxer(const AName: String): Boolean; static;
     class function HasDemuxer(const AName: String): Boolean; static;
     class function HasFilter(const AName: String): Boolean; static;
@@ -96,6 +98,20 @@ end;
 class function TMediaCapabilities.HasDecoder(const AName: String): Boolean;
 begin
   Result:=Assigned(avcodec_find_decoder_by_name(PAnsiChar(CapabilityName(AName))));
+end;
+
+class function TMediaCapabilities.FileMuxerName(const AFilename: String): String;
+var
+  Format: PAVOutputFormat;
+begin
+  if (AFilename = '') OR (Pos(#0, AFilename) > 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Select file container', 'A filename without NUL is required');
+  Format:=av_guess_format(nil, PAnsiChar(StringToUTF8String(ExtractFileName(AFilename))), nil);
+  if NOT Assigned(Format) OR ((Format.flags AND AVFMT_NOFILE) <> 0) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Open destination', 'No container matches the extension of ' + ExtractFileName(AFilename));
+  Result:=UTF8PtrToString(Format.name);
+  if Pos(',', Result) > 0 then
+    Result:=Copy(Result, 1, Pos(',', Result) - 1);
 end;
 
 class function TMediaCapabilities.HasMuxer(const AName: String): Boolean;

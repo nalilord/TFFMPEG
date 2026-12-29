@@ -56,6 +56,7 @@ uses
   libavutil_error,
   TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Capabilities,
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Events,
   TFFmpeg.Media.Internal.Encoder,
@@ -176,20 +177,13 @@ type
   end;
 
 function DestinationMuxer(const AItem: TMediaDestination): String;
-var
-  Format: PAVOutputFormat;
 begin
   Result:=AItem.MuxerName;
   if Result <> '' then
     Exit;
   if NOT AItem.IsFile then
     Exit(NetworkMuxer(AItem.Address));
-  Format:=av_guess_format(nil, PAnsiChar(StringToUTF8String(ExtractFileName(AItem.Address))), nil);
-  if NOT Assigned(Format) OR ((Format.flags AND AVFMT_NOFILE) <> 0) then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Open destination', 'No container matches the extension of ' + ExtractFileName(AItem.Address));
-  Result:=UTF8PtrToString(Format.name);
-  if Pos(',', Result) > 0 then
-    Result:=Copy(Result, 1, Pos(',', Result) - 1);
+  Result:=TMediaCapabilities.FileMuxerName(AItem.Address);
 end;
 
 function FindMuxer(const AName: String): PAVOutputFormat;
