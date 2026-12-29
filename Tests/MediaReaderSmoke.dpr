@@ -62,6 +62,37 @@ begin
   Result:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + AName);
 end;
 
+procedure TestStreamTicks;
+var
+  Info: TMediaInfo;
+  Stream: TMediaStreamInfo;
+begin
+  Info:=TMediaProbe.ProbeFile(Fixture('markers-44.flac'), TMediaInputSettings.Default);
+  Stream:=Info.Streams[0];
+  Check(Stream.TimeBase.Compare(TMediaRate.Create(1, 44100)) = 0, 'Stream time base');
+  Check(Stream.DurationTicks.Known AND (Stream.DurationTicks.Value = 13230) AND
+    (Stream.Duration.Microseconds = 300000), 'Original stream duration');
+  Check(Stream.StartTicks.Known AND (Stream.StartTicks.Value = 0), 'Known zero start');
+
+  Stream.TimeBase:=TMediaRate.Create(1, 30000);
+  Check(NOT Stream.StartTicks.Known AND NOT Stream.DurationTicks.Known, 'Old clock discarded');
+  Stream.SetStartTicks(-1001);
+  Stream.SetDurationTicks(100100, True);
+  Check((Stream.StartTicks.Value = -1001) AND (Stream.StartTime.Microseconds = -33366), 'Signed stream start');
+  Check((Stream.DurationTicks.Value = 100100) AND Stream.DurationTicks.Estimated AND
+    Stream.Duration.Estimated AND (Stream.Duration.ToTicks(Stream.TimeBase) = 100099), 'Sub-microsecond precision');
+  Stream.StartTime:=TMediaTime.Unknown;
+  Check(NOT Stream.StartTicks.Known AND Stream.DurationTicks.Known, 'Replaced start');
+  Stream.Duration:=TMediaTime.FromSeconds(1);
+  Check(NOT Stream.DurationTicks.Known, 'Replaced duration');
+
+  Info:=TMediaProbe.ProbeFile(Fixture('multi.mkv'), TMediaInputSettings.Default);
+  Stream:=Info.Streams[0];
+  Check((Stream.BaseFrameRate.Compare(TMediaRate.Create(10, 1)) = 0) AND
+    (Stream.FrameRate.Compare(TMediaRate.Create(10, 1)) = 0), 'Video base and average rates');
+  Check(NOT Info.Streams[1].BaseFrameRate.Known, 'No picture rate for audio');
+end;
+
 procedure TestVideoAndMixed;
 var
   Reader: IMediaReader;
@@ -370,6 +401,7 @@ end;
 
 begin
   try
+    TestStreamTicks;
     TestVideoAndMixed;
     TestPCMAndCancellation;
     TestLifecycleAndLimits;

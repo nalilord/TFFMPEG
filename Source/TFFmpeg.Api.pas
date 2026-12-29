@@ -39,6 +39,9 @@ type
 
 implementation
 
+uses
+  TFFmpeg.Media.Internal.FloatGuard;
+
 class function TFFmpegApi.AllocDecoderContext(Codec: PAVCodec): PAVCodecContext;
 begin
   Result:=avcodec_alloc_context3(Codec);
@@ -72,8 +75,16 @@ begin
 end;
 
 class function TFFmpegApi.FindStreamInfo(FormatContext: PAVFormatContext): Integer;
+var
+  Guard: TMediaFloatGuard;
 begin
-  Result:=avformat_find_stream_info(FormatContext, nil);
+  // Stream discovery can run a decoder before the application has selected a track.
+  Guard.Enter;
+  try
+    Result:=avformat_find_stream_info(FormatContext, nil);
+  finally
+    Guard.Leave;
+  end;
 end;
 
 class procedure TFFmpegApi.FreeDecoderContext(var CodecContext: PAVCodecContext);
@@ -92,8 +103,15 @@ begin
 end;
 
 class function TFFmpegApi.OpenDecoder(CodecContext: PAVCodecContext; Codec: PAVCodec): Integer;
+var
+  Guard: TMediaFloatGuard;
 begin
-  Result:=avcodec_open2(CodecContext, Codec, nil);
+  Guard.Enter;
+  try
+    Result:=avcodec_open2(CodecContext, Codec, nil);
+  finally
+    Guard.Leave;
+  end;
 end;
 
 class function TFFmpegApi.OpenInput(var FormatContext: PAVFormatContext; const URL: UTF8String; var Options: PAVDictionary): Integer;
@@ -109,18 +127,32 @@ begin
 end;
 
 class function TFFmpegApi.ReceiveFrame(CodecContext: PAVCodecContext; Frame: PAVFrame): Integer;
+var
+  Guard: TMediaFloatGuard;
 begin
-  Result:=avcodec_receive_frame(CodecContext, Frame);
+  Guard.Enter;
+  try
+    Result:=avcodec_receive_frame(CodecContext, Frame);
+  finally
+    Guard.Leave;
+  end;
 end;
 
 class function TFFmpegApi.SendPacket(CodecContext: PAVCodecContext; Packet: PAVPacket): Integer;
+var
+  Guard: TMediaFloatGuard;
 begin
-  Result:=avcodec_send_packet(CodecContext, Packet);
+  Guard.Enter;
+  try
+    Result:=avcodec_send_packet(CodecContext, Packet);
+  finally
+    Guard.Leave;
+  end;
 end;
 
 class procedure TFFmpegApi.SendFlushPacket(CodecContext: PAVCodecContext);
 begin
-  avcodec_send_packet(CodecContext, nil);
+  SendPacket(CodecContext, nil);
 end;
 
 class procedure TFFmpegApi.UnrefFrame(Frame: PAVFrame);

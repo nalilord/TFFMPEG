@@ -95,6 +95,16 @@ Screenshot extraction selects the first displayed frame at or after the requeste
 time and reports the actual timestamp. Returned metadata and image buffers remain
 valid after the input closes.
 
+For exact stream timing, read `TMediaStreamInfo.StartTicks` and
+`DurationTicks` in the stream's `TimeBase`. Check `Known` before using
+`Value`. These values retain fractions lost in a round trip through
+microseconds. The existing `StartTime` and `Duration` keep their original
+precision. Replacing either invalidates its ticks. Changing the time base
+invalidates both. Use `SetStartTicks` or `SetDurationTicks` to supply a new
+value in stream units. `FrameRate` is the average picture rate. The
+optional `BaseFrameRate` describes the estimated rate used to represent
+timestamps and can differ from the average on variable-rate input.
+
 ### Change the container, trim or extract without re-encoding
 
 ```pascal

@@ -315,7 +315,7 @@ begin
     Result:=avformat_open_input(@FFormatContext, nil, nil, @AOptions);
 
   if Result >= 0 then
-    Result:=avformat_find_stream_info(FFormatContext, nil);
+    Result:=TFFmpegApi.FindStreamInfo(FFormatContext);
 
   if (Result >= 0) AND ASelectStream then
   begin
@@ -375,7 +375,7 @@ begin
   end;
 
   if Result >= 0 then
-    Result:=avformat_find_stream_info(FFormatContext, nil);
+    Result:=TFFmpegApi.FindStreamInfo(FFormatContext);
 
   if (Result >= 0) AND ASelectStream then
   begin
@@ -447,7 +447,7 @@ begin
   // this validated policy option unconsumed; it is owned/consumed by this wrapper.
   av_dict_set(@AOptions, 'tls_verify', nil, 0);
   if Result >= 0 then
-    Result:=avformat_find_stream_info(FFormatContext, nil);
+    Result:=TFFmpegApi.FindStreamInfo(FFormatContext);
   if Result < 0 then
     Close
   else
@@ -676,7 +676,7 @@ begin
   if Result >= 0 then
   begin
     FFormatContext.flags:=FFormatContext.flags OR AVFMT_FLAG_NONBLOCK;
-    Result:=avformat_find_stream_info(FFormatContext, nil);
+    Result:=TFFmpegApi.FindStreamInfo(FFormatContext);
   end;
   if Result < 0 then
     Close

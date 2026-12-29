@@ -263,10 +263,13 @@ type
     FDecoderAvailable: Boolean;
     FAttachedArt: Boolean;
     FDefaultTrack: Boolean;
+    FDurationTicks: TMediaOptionalInt64;
+    FStartTicks: TMediaOptionalInt64;
     FDuration: TMediaTime;
     FStartTime: TMediaTime;
     FTimeBase: TMediaRate;
     FFrameRate: TMediaRate;
+    FBaseFrameRate: TMediaRate;
     FScan: TMediaScan;
     FPixelAspect: TMediaRate;
     FWidth: Integer;
@@ -282,6 +285,9 @@ type
     FColor: TMediaColorInfo;
     FDispositions: TMediaStrings;
     FMetadata: TMediaMetadata;
+    procedure SetTimeBase(const AValue: TMediaRate);
+    procedure SetDuration(const AValue: TMediaTime);
+    procedure SetStartTime(const AValue: TMediaTime);
     function GetDispositions: TMediaStrings;
     procedure SetDispositions(const AValue: TMediaStrings);
     function GetMetadata: TMediaMetadata;
@@ -300,10 +306,17 @@ type
     property DecoderAvailable: Boolean read FDecoderAvailable write FDecoderAvailable;
     property AttachedArt: Boolean read FAttachedArt write FAttachedArt;
     property DefaultTrack: Boolean read FDefaultTrack write FDefaultTrack;
-    property Duration: TMediaTime read FDuration write FDuration;
-    property StartTime: TMediaTime read FStartTime write FStartTime;
-    property TimeBase: TMediaRate read FTimeBase write FTimeBase;
+    property Duration: TMediaTime read FDuration write SetDuration;
+    property StartTime: TMediaTime read FStartTime write SetStartTime;
+    property TimeBase: TMediaRate read FTimeBase write SetTimeBase;
+    // Original stream units, before conversion to microseconds.
+    property DurationTicks: TMediaOptionalInt64 read FDurationTicks;
+    property StartTicks: TMediaOptionalInt64 read FStartTicks;
+    procedure SetDurationTicks(ATicks: Int64; AEstimated: Boolean = False);
+    procedure SetStartTicks(ATicks: Int64);
     property FrameRate: TMediaRate read FFrameRate write FFrameRate;
+    // Estimated base rate for representing timestamps. The average may differ.
+    property BaseFrameRate: TMediaRate read FBaseFrameRate write FBaseFrameRate;
     // Progressive also where the source does not say. Single pictures may differ.
     property Scan: TMediaScan read FScan write FScan;
     property PixelAspect: TMediaRate read FPixelAspect write FPixelAspect;
@@ -823,6 +836,40 @@ end;
 procedure TMediaInputSettings.SetOptions(const AValue: TMediaOptions);
 begin
   FOptions:=Copy(AValue);
+end;
+
+procedure TMediaStreamInfo.SetTimeBase(const AValue: TMediaRate);
+begin
+  if (FTimeBase.Numerator <> AValue.Numerator) OR (FTimeBase.Denominator <> AValue.Denominator) then
+  begin
+    FDurationTicks:=TMediaOptionalInt64.Unknown;
+    FStartTicks:=TMediaOptionalInt64.Unknown;
+  end;
+  FTimeBase:=AValue;
+end;
+
+procedure TMediaStreamInfo.SetDuration(const AValue: TMediaTime);
+begin
+  FDuration:=AValue;
+  FDurationTicks:=TMediaOptionalInt64.Unknown;
+end;
+
+procedure TMediaStreamInfo.SetStartTime(const AValue: TMediaTime);
+begin
+  FStartTime:=AValue;
+  FStartTicks:=TMediaOptionalInt64.Unknown;
+end;
+
+procedure TMediaStreamInfo.SetDurationTicks(ATicks: Int64; AEstimated: Boolean);
+begin
+  FDuration:=TMediaTime.FromTicks(ATicks, FTimeBase, AEstimated);
+  FDurationTicks:=TMediaOptionalInt64.Create(ATicks, AEstimated);
+end;
+
+procedure TMediaStreamInfo.SetStartTicks(ATicks: Int64);
+begin
+  FStartTime:=TMediaTime.FromTicks(ATicks, FTimeBase);
+  FStartTicks:=TMediaOptionalInt64.Create(ATicks);
 end;
 
 function TMediaStreamInfo.GetMetadata: TMediaMetadata;

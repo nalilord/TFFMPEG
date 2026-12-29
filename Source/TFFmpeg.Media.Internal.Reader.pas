@@ -296,8 +296,13 @@ begin
   Result.Metadata:=PublicMetadata(AStream.metadata);
   Result.Language:=DictValue(AStream.metadata, 'language');
   Result.TimeBase:=PublicRate(AStream.time_base);
-  Result.Duration:=PublicTime(AStream.duration, Result.TimeBase, AEstimatedDuration);
-  Result.StartTime:=PublicTime(AStream.start_time, Result.TimeBase);
+  if Result.TimeBase.Known then
+  begin
+    if AStream.duration <> AV_NOPTS_VALUE then
+      Result.SetDurationTicks(AStream.duration, AEstimatedDuration);
+    if AStream.start_time <> AV_NOPTS_VALUE then
+      Result.SetStartTicks(AStream.start_time);
+  end;
   Result.AttachedArt:=(AStream.disposition AND AV_DISPOSITION_ATTACHED_PIC) <> 0;
   Result.DefaultTrack:=(AStream.disposition AND AV_DISPOSITION_DEFAULT) <> 0;
   Result.Dispositions:=PublicDispositions(AStream.disposition);
@@ -324,6 +329,7 @@ begin
   Result.Width:=Parameters.width;
   Result.Height:=Parameters.height;
   Result.FrameRate:=PublicRate(AStream.avg_frame_rate);
+  Result.BaseFrameRate:=PublicRate(AStream.r_frame_rate);
   // The first letter is the field shown first, whatever FFmpeg's comments say.
   if Parameters.field_order IN [AV_FIELD_TT, AV_FIELD_TB] then
     Result.Scan:=mscTopFieldFirst;

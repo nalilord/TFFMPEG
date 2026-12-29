@@ -8,9 +8,11 @@ uses
   cthreads,
   {$ENDIF}
   SysUtils,
+  Math,
   Classes,
 {$ELSE}
   System.SysUtils,
+  System.Math,
   System.Classes,
 {$ENDIF}
   TFFmpeg.Media.Types,
@@ -299,6 +301,8 @@ var
   Bytes: TBytes;
   First, Last: SmallInt;
   Track, Count: Integer;
+  Info: TMediaInfo;
+  Mask: TFPUExceptionMask;
 begin
   Settings:=TMediaReaderSettings.Default;
   Settings.VideoStreamIndex:=-2;
@@ -338,15 +342,29 @@ begin
   Settings:=TMediaReaderSettings.Default;
   Settings.SampleRate:=24000;
   Settings.Channels:=1;
-  Reader:=TMediaReader.OpenFile(Fixture('cover.mp3'), Settings);
-  Count:=0;
-  while Reader.ReadSample(Sample) = mrsSample do
-  begin
-    Check(Sample.Kind = mkAudio, 'Cover art must not become default decoded video');
-    Audio:=Sample AS IMediaAudioBuffer;
-    Inc(Count, Audio.SampleCount);
+  // Even the probe can decode MP3 samples. Keep the caller's traps enabled
+  // before and after each native operation.
+  Mask:=GetExceptionMask;
+  SetExceptionMask([exDenormalized, exUnderflow, exPrecision]);
+  try
+    Info:=TMediaProbe.ProbeFile(Fixture('cover.mp3'), TMediaInputSettings.Default);
+    Check(Length(Info.Streams) = 2, 'Expected audio and cover art');
+    Check(GetExceptionMask = [exDenormalized, exUnderflow, exPrecision], 'Probe changed floating-point traps');
+    Reader:=TMediaReader.OpenFile(Fixture('cover.mp3'), Settings);
+    Check(GetExceptionMask = [exDenormalized, exUnderflow, exPrecision], 'Open changed floating-point traps');
+    Count:=0;
+    while Reader.ReadSample(Sample) = mrsSample do
+    begin
+      Check(Sample.Kind = mkAudio, 'Cover art must not become default decoded video');
+      Audio:=Sample AS IMediaAudioBuffer;
+      Inc(Count, Audio.SampleCount);
+    end;
+    Check(Count = 2400, 'MP3 native skip/padding handling must not duplicate or omit decoded source samples');
+    Reader.Close;
+    Check(GetExceptionMask = [exDenormalized, exUnderflow, exPrecision], 'Decode changed floating-point traps');
+  finally
+    SetExceptionMask(Mask);
   end;
-  Check(Count = 2400, 'MP3 native skip/padding handling must not duplicate or omit decoded source samples');
   WriteLn('PASS: explicit audio/video selection by actual signal identity, default attached-art exclusion and MP3 drain count');
 end;
 
