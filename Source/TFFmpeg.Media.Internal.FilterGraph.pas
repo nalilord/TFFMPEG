@@ -33,7 +33,7 @@ type
     // rate and layout. The input is labelled "in", pictures "still0", "still1"
     // and so on, the output "out".
     constructor Create(AVideo: Boolean; AFormat: PAVFrame; const ATimeBase, ARate: TAVRational; const AFilters: UTF8String;
-      const AStills: Array of PAVFrame);
+      const AStills: Array of PAVFrame; AThreads: Integer = 0; AAutoConvert: Boolean = True);
     destructor Destroy; override;
     procedure Send(AFrame: PAVFrame);
     procedure Finish;
@@ -60,7 +60,8 @@ uses
   libavutil_mem,
   libavutil_samplefmt,
   TFFmpeg.Utils,
-  TFFmpeg.Media.Errors;
+  TFFmpeg.Media.Errors,
+  TFFmpeg.Media.Internal.FloatGuard;
 
 function Escaped(const AText, ASpecial: String): String;
 var
@@ -94,7 +95,7 @@ begin
 end;
 
 constructor TMediaFilterGraph.Create(AVideo: Boolean; AFormat: PAVFrame; const ATimeBase, ARate: TAVRational;
-  const AFilters: UTF8String; const AStills: Array of PAVFrame);
+  const AFilters: UTF8String; const AStills: Array of PAVFrame; AThreads: Integer; AAutoConvert: Boolean);
 var
   Inputs, Outputs, Last: PAVFilterInOut;
   Still, None: TAVRational;
@@ -124,6 +125,10 @@ begin
   FGraph:=avfilter_graph_alloc;
   if NOT Assigned(FGraph) then
     raise EFFmpegMediaError.Create(mecDecode, 'Open filters', 'Cannot allocate filter graph');
+  if AThreads > 0 then
+    FGraph.nb_threads:=AThreads;
+  if NOT AAutoConvert then
+    avfilter_graph_set_auto_convert(FGraph, AVFILTER_AUTO_CONVERT_NONE);
   Inputs:=nil;
   Outputs:=nil;
   Last:=nil;
@@ -250,8 +255,15 @@ end;
 function TMediaFilterGraph.Receive(AFrame: PAVFrame; out AEnded: Boolean): Boolean;
 var
   Code: Integer;
+  Guard: TMediaFloatGuard;
 begin
-  Code:=av_buffersink_get_frame(FSink, AFrame);
+  // Pulling a frame executes the filters, including subtitle rendering.
+  Guard.Enter;
+  try
+    Code:=av_buffersink_get_frame(FSink, AFrame);
+  finally
+    Guard.Leave;
+  end;
   AEnded:=Code = AVERROR_EOF;
   if AEnded OR (Code = AVERROR_EAGAIN) then
     Exit(False);

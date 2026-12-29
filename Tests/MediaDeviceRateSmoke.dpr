@@ -13,15 +13,17 @@ uses
 {$ELSE}
   System.SysUtils,
 {$ENDIF}
-{$IFDEF MSWINDOWS}
+{$IF Defined(MSWINDOWS) AND NOT Defined(FPC)}
   libavutil_rational,
   libavutil_parseutils,
+{$ELSE}
+  TFFmpeg.Media.Errors,
 {$ENDIF}
   TFFmpeg.Media.Types,
   TFFmpeg.Media.Internal.Capture.DShow;
 
 procedure Run;
-{$IFDEF MSWINDOWS}
+{$IF Defined(MSWINDOWS) AND NOT Defined(FPC)}
 var
   Rates: Array[0..7] of TMediaRate;
   Native: TAVRational;
@@ -30,7 +32,7 @@ var
   I: Integer;
 {$ENDIF}
 begin
-{$IFDEF MSWINDOWS}
+{$IF Defined(MSWINDOWS) AND NOT Defined(FPC)}
   Rates[0]:=TMediaRate.Create(30, 1);
   Rates[1]:=TMediaRate.Create(30000, 1001);
   Rates[2]:=TMediaRate.Create(10000000, 333333);
@@ -52,7 +54,15 @@ begin
   end;
   WriteLn('PASS: native DirectShow interval survives FFmpeg rate-parser reduction');
 {$ELSE}
-  WriteLn('DirectShow rate runtime test requires Delphi Windows; no native qualification on this platform.');
+  try
+    DShowFrameRateText(TMediaRate.Create(30, 1));
+    raise Exception.Create('Unexpected DirectShow rate support');
+  except
+    on E: EFFmpegMediaError do
+      if E.Category <> mecUnsupported then
+        raise;
+  end;
+  WriteLn('PASS: DirectShow rates explicitly unsupported outside Delphi Windows');
 {$ENDIF}
 end;
 

@@ -50,7 +50,9 @@ type
     ['{0C4B8E52-7F1D-4E36-9A2B-D85C3E7F6A10}']
     function GetFormat: IMediaTrackFormat;
     function GetDecoderName: String;
-    // False when output must be received first; the packet is then not taken and
+    // On success the caller can release its packet immediately, even when codec
+    // threads still need the payload. The codec keeps its own data references.
+    // False when output must be received first. The packet is then not taken and
     // must be submitted again. Packets with a different format, such as new codec
     // headers, continue after the pictures before them.
     function Submit(const APacket: IMediaPacket): Boolean;

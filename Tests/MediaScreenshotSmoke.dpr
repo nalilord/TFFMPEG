@@ -119,7 +119,7 @@ begin
     CheckColor(Frame, 255, 0, 0, 3);
     if TMediaCapabilities.HasEncoder('png') then
     begin
-      Name:=Directory.FileName('exact-' + #$00E4 + #$4E2D + '.png');
+      Name:=Directory.FileName('exact-' + UnicodeTestText + '.png');
       Last:=TFFmpegMedia.SaveScreenshot(Fixture('video.mkv'), TMediaTime.FromSeconds(0.05), Name);
       Frame:=TMediaImages.LoadFile(Name);
       CheckColor(Frame, 0, 255, 0);
@@ -250,6 +250,7 @@ end;
 
 begin
   try
+    UseUTF8TestText;
     TestFileScreenshots;
     TestUnknownAndInterrupted;
   except

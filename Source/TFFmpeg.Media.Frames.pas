@@ -165,8 +165,15 @@ type
       AUserData: Pointer; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer = -1): IMediaPicture; overload; static;
     // Copies only buffers of the application's own classes.
     class function Sound(const ABuffer: IMediaAudioBuffer): IMediaSound; static;
+    // Duration given by the decoder in ASound.TimeBase, zero if absent. Compare
+    // with SampleCount only on a 1/SampleRate clock. Does not change Duration.
+    class function ReportedDurationTicks(const ASound: IMediaSound): Int64; static;
     // Copies only frames of the application's own classes.
     class function Picture(const AFrame: IMediaVideoFrame): IMediaPicture; static;
+    // True only when the backing storage also covers the last row's padding in
+    // every plane. Cropped and foreign pictures can have only the visible bytes.
+    // Read only. Hold APicture for the entire time the planes are in use.
+    class function TryFullPlanes(const APicture: IMediaPicture; out APlanes: TMediaPicturePlanes): Boolean; static;
     // The planes of a picture in one block of memory, one after another. AData may
     // be nil to learn Size. Every row starts at a multiple of ARowAlignment bytes,
     // counted from the start; 1 packs the rows as CopyBytes does.
@@ -203,6 +210,11 @@ begin
     Inc(Result, Abs(Int64(Planes[I].Stride)) * Planes[I].Rows);
 end;
 
+class function TMediaFrames.TryFullPlanes(const APicture: IMediaPicture; out APlanes: TMediaPicturePlanes): Boolean;
+begin
+  Result:=FullPicturePlanes(APicture, APlanes);
+end;
+
 class function TMediaFrames.Picture(const AFrame: IMediaVideoFrame): IMediaPicture;
 begin
   Result:=OpenPicture(AFrame);
@@ -218,6 +230,11 @@ class function TMediaFrames.BorrowVideo(const APlanes: TMediaPicturePlanes; cons
   AUserData: Pointer; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
 begin
   Result:=BorrowPicture(APlanes, AColor, ARelease, AUserData, ATimestamp, ADuration, AStreamIndex);
+end;
+
+class function TMediaFrames.ReportedDurationTicks(const ASound: IMediaSound): Int64;
+begin
+  Result:=SoundDurationTicks(ASound);
 end;
 
 class function TMediaFrames.Sound(const ABuffer: IMediaAudioBuffer): IMediaSound;

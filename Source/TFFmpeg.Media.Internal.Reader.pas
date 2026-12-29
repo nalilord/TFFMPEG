@@ -316,6 +316,8 @@ begin
   if (Result.BitsPerSample <= 0) AND (Parameters.codec_type = AVMEDIA_TYPE_AUDIO) then
     Result.BitsPerSample:=av_get_bits_per_sample(Parameters.codec_id);
   Result.Profile:=UTF8PtrToString(avcodec_profile_name(Parameters.codec_id, Parameters.profile));
+  if Parameters.level <> AV_LEVEL_UNKNOWN then
+    Result.Level:=TMediaOptionalInt64.Create(Parameters.level);
   Result.DecoderAvailable:=Assigned(avcodec_find_decoder(Parameters.codec_id));
   if Parameters.bit_rate > 0 then
     Result.BitRate:=TMediaOptionalInt64.Create(Parameters.bit_rate);

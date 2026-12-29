@@ -18,6 +18,7 @@ type
     FScaling: TMediaScaling;
     FColor: TMediaColorInfo;
     FThreads: Integer;
+    FDirectRows: Boolean;
   public
     // Zero keeps the size of each picture.
     class function Create(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): TMediaVideoConverterSettings; static;
@@ -35,6 +36,10 @@ type
     // calling thread; zero uses all processors. Worth it for 4K, mostly not for
     // small pictures. A change of the matrix always takes one.
     property Threads: Integer read FThreads write FThreads;
+    // ConvertInto may write the padding up to the next 64-byte row boundary,
+    // including the last row. Supply that much writable storage in every stride.
+    // Reject scaling into shorter rows instead of using a temporary picture.
+    property DirectRows: Boolean read FDirectRows write FDirectRows;
   end;
 
   // Changes size, layout and color matrix of any number of pictures. Pictures are
@@ -44,10 +49,46 @@ type
     // A picture that already fits is returned itself, without a copy.
     function Convert(const AFrame: IMediaVideoFrame): IMediaPicture;
     // Writes into memory of the caller, whose size and layout replace those of the
-    // settings. Only the rows' own bytes are written, never their padding. FFmpeg
+    // settings. By default padding remains untouched. FFmpeg
     // writes there directly when every row has a multiple of 64 bytes, such as
-    // 1920 BGRA pixels; other pictures are copied once.
+    // 1920 BGRA pixels. Other scaled pictures are copied once unless DirectRows
+    // is enabled. Input and output must be disjoint.
     procedure ConvertInto(const AFrame: IMediaVideoFrame; const ATarget: TMediaPicturePlanes);
+  end;
+
+  // Fixed PCM layout for applications that own the sample clock and buffers.
+  TMediaAudioFormat = record
+  private
+    FSampleFormat: TMediaSampleFormat;
+    FSampleRate: Integer;
+    FChannelLayout: TMediaChannelLayout;
+    FPlanar: Boolean;
+  public
+    class function Create(ASampleFormat: TMediaSampleFormat; ASampleRate: Integer; const AChannelLayout: TMediaChannelLayout;
+      APlanar: Boolean = False): TMediaAudioFormat; static;
+    procedure Validate;
+    // Describes one buffer. Supply the plane addresses after calling this.
+    function Planes(ASampleCount: Integer): TMediaSoundPlanes;
+    property SampleFormat: TMediaSampleFormat read FSampleFormat;
+    property SampleRate: Integer read FSampleRate;
+    property ChannelLayout: TMediaChannelLayout read FChannelLayout;
+    property Planar: Boolean read FPlanar;
+  end;
+
+  // One continuous run, on one thread. Plane addresses are borrowed only during
+  // the call. Counts and capacities are in samples per channel. No blocking or
+  // timestamp correction. The caller advances its clock by the returned count.
+  IMediaAudioResampler = interface
+    ['{CC2AF957-70E6-498B-A67B-A42F5666AC61}']
+    // Upper bound for the next call. Use zero for DrainInto.
+    function RequiredSamples(AInputSamples: Integer): Integer;
+    // Supply disjoint, sample-aligned planes. Target.SampleCount is capacity.
+    // A short destination is rejected before any input is taken.
+    function ConvertInto(const ASource, ATarget: TMediaSoundPlanes): Integer;
+    // Ends input. Repeat until zero. An empty drain accepts an empty target.
+    function DrainInto(const ATarget: TMediaSoundPlanes): Integer;
+    // Discards any delay and starts a new run with the same formats.
+    procedure Reset;
   end;
 
   TMediaAudioConverterSettings = record
@@ -95,6 +136,7 @@ type
 
   TMediaTransform = class sealed
   public
+    class function CreateResampler(const ASource, ATarget: TMediaAudioFormat): IMediaAudioResampler; static;
     class function CreateAudio(ASampleFormat: TMediaSampleFormat; ASampleRate: Integer = 0; AChannels: Integer = 0): IMediaAudioConverter; overload; static;
     class function CreateAudio(const ASettings: TMediaAudioConverterSettings): IMediaAudioConverter; overload; static;
     class function CreateVideo(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): IMediaVideoConverter; overload; static;
@@ -106,6 +148,7 @@ implementation
 uses
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Internal.AudioTransform,
+  TFFmpeg.Media.Internal.Resampler,
   TFFmpeg.Media.Internal.Transform;
 
 class function TMediaVideoConverterSettings.Create(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer): TMediaVideoConverterSettings;
@@ -116,6 +159,7 @@ begin
   Result.FScaling:=mslArea;
   Result.FColor:=Default(TMediaColorInfo);
   Result.FThreads:=1;
+  Result.FDirectRows:=False;
 end;
 
 procedure TMediaVideoConverterSettings.Validate;
@@ -126,6 +170,34 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', 'A pixel format is required');
   if (FThreads < 0) OR (FThreads > 64) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Validate converter', '0 to 64 threads are supported');
+end;
+
+class function TMediaAudioFormat.Create(ASampleFormat: TMediaSampleFormat; ASampleRate: Integer; const AChannelLayout: TMediaChannelLayout;
+  APlanar: Boolean): TMediaAudioFormat;
+begin
+  Result.FSampleFormat:=ASampleFormat;
+  Result.FSampleRate:=ASampleRate;
+  Result.FChannelLayout:=AChannelLayout;
+  Result.FPlanar:=APlanar;
+  Result.Validate;
+end;
+
+procedure TMediaAudioFormat.Validate;
+begin
+  FChannelLayout.Validate;
+  if (FSampleFormat = msfUnknown) OR (FSampleRate < 1000) OR (FSampleRate > 768000) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Describe audio', 'A sample format and a rate between 1 and 768 kHz are required');
+end;
+
+function TMediaAudioFormat.Planes(ASampleCount: Integer): TMediaSoundPlanes;
+begin
+  Validate;
+  Result:=DescribeSamples(Self, ASampleCount);
+end;
+
+class function TMediaTransform.CreateResampler(const ASource, ATarget: TMediaAudioFormat): IMediaAudioResampler;
+begin
+  Result:=OpenResampler(ASource, ATarget);
 end;
 
 class function TMediaAudioConverterSettings.Create(ASampleFormat: TMediaSampleFormat; ASampleRate, AChannels: Integer): TMediaAudioConverterSettings;

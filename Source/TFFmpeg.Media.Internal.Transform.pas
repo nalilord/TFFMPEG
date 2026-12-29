@@ -43,7 +43,9 @@ type
     FScaler: TFFmpegScaleContext;
     // Holds pictures whose rows FFmpeg would write past.
     FScratch: PAVFrame;
-    function Reference(const AFrame: IMediaVideoFrame; out ABacking: TBytes): PAVFrame;
+    // Only the header. No destination addresses survive ConvertInto.
+    FDestination: PAVFrame;
+    function SourceFrame(const AFrame: IMediaVideoFrame; out AOwned: PAVFrame; out ABacking: TBytes): PAVFrame;
     function CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat): TFFmpegScaleTask;
     procedure PrepareScratch(AWidth, AHeight: Integer; AFormat: TAVPixelFormat);
     procedure Scale(ASource, ATarget: PAVFrame; const ATask: TFFmpegScaleTask);
@@ -93,15 +95,25 @@ end;
 destructor TVideoConverterSession.Destroy;
 begin
   FScaler.Free;
+  av_frame_free(@FDestination);
   av_frame_free(@FScratch);
   inherited Destroy;
 end;
 
-function TVideoConverterSession.Reference(const AFrame: IMediaVideoFrame; out ABacking: TBytes): PAVFrame;
+function TVideoConverterSession.SourceFrame(const AFrame: IMediaVideoFrame; out AOwned: PAVFrame; out ABacking: TBytes): PAVFrame;
 var
   FullRange: Boolean;
 begin
-  Result:=ReferenceVideo(AFrame, ABacking);
+  AOwned:=nil;
+  ABacking:=nil;
+  Result:=BorrowVideoFrame(AFrame);
+  if Assigned(Result) AND (Ord(ModernFormat(TAVPixelFormat(Result.format), FullRange)) = Result.format) AND NOT FullRange AND
+    ((Result.format <> Ord(AV_PIX_FMT_GRAY8)) OR (Result.color_range <> AVCOL_RANGE_UNSPECIFIED)) then
+    Exit;
+  // A foreign picture needs wrapping. Adjusting legacy color tags needs a
+  // private header even when its pixels can be shared.
+  AOwned:=ReferenceVideo(AFrame, ABacking);
+  Result:=AOwned;
   Result.format:=Ord(ModernFormat(TAVPixelFormat(Result.format), FullRange));
   if FullRange OR ((Result.format = Ord(AV_PIX_FMT_GRAY8)) AND (Result.color_range = AVCOL_RANGE_UNSPECIFIED)) then
     Result.color_range:=AVCOL_RANGE_JPEG;
@@ -154,7 +166,7 @@ end;
 
 function TVideoConverterSession.Convert(const AFrame: IMediaVideoFrame): IMediaPicture;
 var
-  Source, Target: PAVFrame;
+  Source, Owned, Target: PAVFrame;
   Backing: TBytes;
   Picture: IMediaPicture;
   Task: TFFmpegScaleTask;
@@ -164,7 +176,7 @@ var
 begin
   Picture:=OpenPicture(AFrame);
   Target:=nil;
-  Source:=Reference(Picture, Backing);
+  Source:=SourceFrame(Picture, Owned, Backing);
   try
     Format:=NativePixelFormat(FSettings.PixelFormat);
     if FSettings.PixelFormat = mpfNative then
@@ -206,7 +218,7 @@ begin
     Result:=TakePicture(Target, Picture.PresentationTicks, Picture.DurationTicks, Picture.TimeBase, Picture.StreamIndex, Picture.FormatChanged);
   finally
     av_frame_free(@Target);
-    av_frame_free(@Source);
+    av_frame_free(@Owned);
   end;
 end;
 
@@ -230,7 +242,7 @@ end;
 
 procedure TVideoConverterSession.ConvertInto(const AFrame: IMediaVideoFrame; const ATarget: TMediaPicturePlanes);
 var
-  Source, Target: PAVFrame;
+  Source, Owned, Target: PAVFrame;
   Backing: TBytes;
   Task: TFFmpegScaleTask;
   Expected: TMediaPicturePlanes;
@@ -245,16 +257,19 @@ begin
       (ATarget.Planes[I].RowBytes < Expected.Planes[I].RowBytes) OR (Abs(Int64(ATarget.Planes[I].Stride)) < Expected.Planes[I].RowBytes) then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Convert picture', 'The target planes do not hold a picture of this size and format')
     else
-      Direct:=Direct AND (Expected.Planes[I].RowBytes MOD WRITE_BYTES = 0);
+      Direct:=Direct AND ((Expected.Planes[I].RowBytes MOD WRITE_BYTES = 0) OR (FSettings.DirectRows AND
+        (Abs(Int64(ATarget.Planes[I].Stride)) >= ((Expected.Planes[I].RowBytes + WRITE_BYTES - 1) AND NOT (WRITE_BYTES - 1)))));
   Format:=NativePixelFormat(ATarget.PixelFormat);
 
-  Target:=nil;
-  Source:=Reference(AFrame, Backing);
-  try
-    // Only describes the caller's memory; there is no buffer to free with it.
-    Target:=av_frame_alloc;
-    if NOT Assigned(Target) then
+  if NOT Assigned(FDestination) then
+  begin
+    FDestination:=av_frame_alloc;
+    if NOT Assigned(FDestination) then
       raise EFFmpegMediaError.Create(mecDecode, 'Convert picture', 'Cannot allocate picture');
+  end;
+  Target:=FDestination;
+  Source:=SourceFrame(AFrame, Owned, Backing);
+  try
     Target.width:=ATarget.Width;
     Target.height:=ATarget.Height;
     Target.format:=Ord(Format);
@@ -272,13 +287,15 @@ begin
       Scale(Source, Target, Task)
     else
     begin
+      if FSettings.DirectRows then
+        raise EFFmpegMediaError.Create(mecInvalidSettings, 'Convert picture', 'Direct scaling needs writable rows rounded up to 64 bytes');
       PrepareScratch(Target.width, Target.height, Format);
       Scale(Source, FScratch, Task);
       av_image_copy(@Target.data[0], @Target.linesize[0], @FScratch.data[0], @FScratch.linesize[0], Format, Target.width, Target.height);
     end;
   finally
-    av_frame_free(@Target);
-    av_frame_free(@Source);
+    av_frame_unref(Target);
+    av_frame_free(@Owned);
   end;
 end;
 

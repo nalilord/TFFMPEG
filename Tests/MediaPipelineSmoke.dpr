@@ -590,6 +590,7 @@ var
   Packet: PAVPacket;
   Parameters: PAVCodecParameters;
   Picture: IMediaPicture;
+  ForeignFrame: IMediaVideoFrame;
   Shared: TPackets;
   Track: IMediaTrackFormat;
   Pictures: TPictures;
@@ -603,7 +604,11 @@ begin
   Check(SameBytes(Picture.CopyBytes, APictures[7].CopyBytes) AND (Picture.Timestamp.Microseconds = 7 * 40000) AND (Picture.StreamIndex = 5), 'A shared frame changed');
 
   // Pixels in managed memory become independent.
-  Picture:=TMediaFrames.Picture(TOwnFrame.Create);
+  // Passing a newly constructed object straight to a const interface
+  // parameter leaves no owner for it on Free Pascal.
+  ForeignFrame:=TOwnFrame.Create;
+  Picture:=TMediaFrames.Picture(ForeignFrame);
+  ForeignFrame:=nil;
   Check((Picture.PresentationTicks.Value = -5) AND (Picture.StreamIndex = 3) AND SameBytes(PlaneBytes(Picture.Planes), Picture.CopyBytes), 'A foreign frame changed');
   Frame:=TMediaInterop.ReferenceFrame(TMediaFrames.CopyVideo(Picture.CopyBytes, 2, 2, 8, mpfBGRA32, TMediaTime.Unknown));
   Picture:=TMediaInterop.ShareFrame(Frame, TMediaRate.Create(1, 25));

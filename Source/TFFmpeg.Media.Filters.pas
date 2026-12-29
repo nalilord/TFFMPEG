@@ -127,6 +127,34 @@ type
   TMediaVideoFilters = Array of TMediaVideoFilter;
   TMediaAudioFilters = Array of TMediaAudioFilter;
 
+  TMediaVideoPipeSettings = record
+  private
+    FWidth: Integer;
+    FHeight: Integer;
+    FFrameRate: TMediaRate;
+    FTotalDuration: TMediaTime;
+    FTimeBase: TMediaRate;
+    FThreads: Integer;
+    FAutoConvert: Boolean;
+    FMaxPending: Integer;
+  public
+    class function Create(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoPipeSettings; static;
+    property Width: Integer read FWidth;
+    property Height: Integer read FHeight;
+    property FrameRate: TMediaRate read FFrameRate;
+    property TotalDuration: TMediaTime read FTotalDuration write FTotalDuration;
+    // Unknown uses microseconds. Otherwise submit IMediaPicture with this clock
+    // and known ticks. Output pictures carry the filter's exact clock and ticks.
+    property TimeBase: TMediaRate read FTimeBase write FTimeBase;
+    // Zero lets the filters choose. One runs on the calling thread.
+    property Threads: Integer read FThreads write FThreads;
+    // Allow automatic format conversions between filters. True by default.
+    property AutoConvert: Boolean read FAutoConvert write FAutoConvert;
+    // Limit on pictures waiting for Receive. Zero has no limit. Exceeding a
+    // nonzero limit raises and the pipe must be discarded.
+    property MaxPending: Integer read FMaxPending write FMaxPending;
+  end;
+
   // Thread-confined. Submit any number of frames, then receive until False.
   IMediaVideoPipe = interface
     ['{7B1D3C52-94E6-4A0F-8D27-3F5A6C9B1E01}']
@@ -154,6 +182,7 @@ type
   public
     // Filters pictures from any source, such as those for your own encoder. The
     // total duration is only needed for a FadeOut without a start.
+    class function CreateVideo(const AFilters: TMediaVideoFilters; const ASettings: TMediaVideoPipeSettings): IMediaVideoPipe; overload; static;
     class function CreateVideo(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer; const AFrameRate: TMediaRate;
       const ATotalDuration: TMediaTime): IMediaVideoPipe; overload; static;
     class function CreateVideo(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer;
@@ -416,16 +445,34 @@ begin
   Result:=Custom('afade=t=out' + FadeRange(ADuration, AStart));
 end;
 
+class function TMediaVideoPipeSettings.Create(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoPipeSettings;
+begin
+  Result:=Default(TMediaVideoPipeSettings);
+  Result.FWidth:=AWidth;
+  Result.FHeight:=AHeight;
+  Result.FFrameRate:=AFrameRate;
+  Result.FAutoConvert:=True;
+end;
+
+class function TMediaFilters.CreateVideo(const AFilters: TMediaVideoFilters; const ASettings: TMediaVideoPipeSettings): IMediaVideoPipe;
+begin
+  Result:=OpenVideoPipe(AFilters, ASettings);
+end;
+
 class function TMediaFilters.CreateVideo(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer;
   const AFrameRate: TMediaRate; const ATotalDuration: TMediaTime): IMediaVideoPipe;
+var
+  Settings: TMediaVideoPipeSettings;
 begin
-  Result:=OpenVideoPipe(AFilters, AWidth, AHeight, AFrameRate, ATotalDuration);
+  Settings:=TMediaVideoPipeSettings.Create(AWidth, AHeight, AFrameRate);
+  Settings.TotalDuration:=ATotalDuration;
+  Result:=OpenVideoPipe(AFilters, Settings);
 end;
 
 class function TMediaFilters.CreateVideo(const AFilters: TMediaVideoFilters; AWidth, AHeight: Integer;
   const AFrameRate: TMediaRate): IMediaVideoPipe;
 begin
-  Result:=OpenVideoPipe(AFilters, AWidth, AHeight, AFrameRate, TMediaTime.Unknown);
+  Result:=OpenVideoPipe(AFilters, TMediaVideoPipeSettings.Create(AWidth, AHeight, AFrameRate));
 end;
 
 class function TMediaFilters.CreateAudio(const AFilters: TMediaAudioFilters; const ATotalDuration: TMediaTime): IMediaAudioPipe;

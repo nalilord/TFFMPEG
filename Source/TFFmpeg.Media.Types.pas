@@ -139,6 +139,8 @@ type
     class function Discrete(AChannels: Integer): TMediaChannelLayout; static;
     class function Described(AChannels: Integer; const AName: String; const AChannelNames: TMediaStrings): TMediaChannelLayout; static;
     procedure Validate;
+    // Tests the exact order without copying the list. Unknown positions never match.
+    function HasOrder(const ANames: Array of String): Boolean;
     property Channels: Integer read FChannels;
     property Name: String read FName;
     property ChannelNames: TMediaStrings read GetChannelNames;
@@ -221,6 +223,7 @@ type
     FMaxProbeBytes: Int64;
     FTimeoutMilliseconds: Cardinal;
     FFillAudioGaps: Boolean;
+    FKeepMissingDecodeTimes: Boolean;
     FNetwork: TMediaReceiveSettings;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
@@ -238,6 +241,9 @@ type
     // it, reading fails at a gap. Deviations up to 20 ms are then left alone.
     // Only gaps between sound are filled, not a late start or an early end.
     property FillAudioGaps: Boolean read FFillAudioGaps write FFillAudioGaps;
+    // Packet readers normally look ahead to derive missing decode times. Leave
+    // them unknown instead for consumers that need only presentation times.
+    property KeepMissingDecodeTimes: Boolean read FKeepMissingDecodeTimes write FKeepMissingDecodeTimes;
     // Only for addresses.
     property Network: TMediaReceiveSettings read FNetwork write FNetwork;
     property Options: TMediaOptions read GetOptions write SetOptions;
@@ -252,6 +258,7 @@ type
     FSampleFormatName: String;
     FBitsPerSample: Integer;
     FProfile: String;
+    FLevel: TMediaOptionalInt64;
     FLanguage: String;
     FDecoderAvailable: Boolean;
     FAttachedArt: Boolean;
@@ -287,6 +294,8 @@ type
     property SampleFormatName: String read FSampleFormatName write FSampleFormatName;
     property BitsPerSample: Integer read FBitsPerSample write FBitsPerSample;
     property Profile: String read FProfile write FProfile;
+    // Codec-specific level, for example 41 for H.264 level 4.1.
+    property Level: TMediaOptionalInt64 read FLevel write FLevel;
     property Language: String read FLanguage write FLanguage;
     property DecoderAvailable: Boolean read FDecoderAvailable write FDecoderAvailable;
     property AttachedArt: Boolean read FAttachedArt write FAttachedArt;
@@ -690,6 +699,17 @@ begin
   Result.FChannels:=AChannels;
   Result.FName:=AName;
   Result.FChannelNames:=Copy(AChannelNames);
+end;
+
+function TMediaChannelLayout.HasOrder(const ANames: Array of String): Boolean;
+var
+  I: Integer;
+begin
+  Result:=(FChannels > 0) AND (Length(FChannelNames) = FChannels) AND (Length(ANames) = FChannels);
+  if Result then
+    for I:=0 to High(ANames) do
+      if (ANames[I] = '') OR (ANames[I] <> FChannelNames[I]) then
+        Exit(False);
 end;
 
 function TMediaChannelLayout.GetChannelNames: TMediaStrings;

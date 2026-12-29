@@ -112,7 +112,7 @@ type
 
   // Reads encoded packets of every stream in file order, without decoding.
   // Thread-confined. Times are those of the source; decode times it does not
-  // store, as in Matroska, are derived.
+  // store, as in Matroska, are derived unless KeepMissingDecodeTimes is set.
   IMediaPacketReader = interface
     ['{8E5B7F1C-94A2-4B0F-8D7E-6A2C4F0E1B44}']
     function GetInfo: TMediaInfo;

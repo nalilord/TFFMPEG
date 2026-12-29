@@ -26,6 +26,11 @@ uses
   TFFmpeg.Media.Convert,
   MediaTestSupport;
 
+{$IF Defined(FPC) AND Defined(MSWINDOWS)}
+// The Windows unit in Free Pascal 3.2.2 omits this declaration.
+function CreateHardLinkW(AName, AExisting: PWideChar; AAttributes: Pointer): BOOL; stdcall; external 'kernel32.dll' name 'CreateHardLinkW';
+{$ENDIF}
+
 type
   IDelayedConversionToken = interface(IMediaCancellationToken)
     ['{6ADAD375-CB5F-4F36-9321-10AB174DA3D1}']

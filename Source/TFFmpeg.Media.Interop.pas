@@ -26,6 +26,11 @@ type
     // The same for sound. The time base of its times is the buffer's.
     class function ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame; static;
     class function ShareSound(AFrame: PAVFrame; const ATimeBase: TMediaRate; AStreamIndex: Integer = -1): IMediaSound; static;
+    // Take a reference-counted audio frame with the caller's presentation ticks.
+    // Success clears AFrame. On error the caller still owns it. The native
+    // duration, when present, must already be in units of ATimeBase.
+    class function AdoptSound(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; const ATimeBase: TMediaRate;
+      AStreamIndex: Integer = -1): IMediaSound; static;
     // A new reference; free it with av_packet_free. Times are in units of the
     // packet format's time base.
     class function ReferencePacket(const APacket: IMediaPacket): PAVPacket; static;
@@ -129,6 +134,14 @@ begin
   finally
     av_frame_free(@Frame);
   end;
+end;
+
+class function TMediaInterop.AdoptSound(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; const ATimeBase: TMediaRate;
+  AStreamIndex: Integer): IMediaSound;
+begin
+  if NOT Assigned(AFrame) OR (AFrame.nb_samples < 1) OR (AFrame.sample_rate < 1) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Adopt sound', 'An audio frame is required');
+  Result:=TakeSound(AFrame, PublicLayout(AFrame.ch_layout), ATicks, ATimeBase, AStreamIndex, False, False, AFrame.duration);
 end;
 
 class function TMediaInterop.ReferencePacket(const APacket: IMediaPacket): PAVPacket;

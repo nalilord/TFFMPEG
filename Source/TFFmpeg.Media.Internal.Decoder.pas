@@ -339,11 +339,21 @@ begin
     FSeen:=APacket.Format;
   end;
 
-  Packet:=ReferencePacket(APacket);
-  try
-    Code:=SendPacket(Packet, APacket.StreamIndex);
-  finally
-    av_packet_free(@Packet);
+  // Audio and video submission only reads the packet synchronously. Subtitles
+  // rescale timestamps in place and therefore need their own header.
+  Packet:=nil;
+  if FKind IN [mkVideo, mkAudio] then
+    Packet:=BorrowPacket(APacket);
+  if Assigned(Packet) then
+    Code:=SendPacket(Packet, APacket.StreamIndex)
+  else
+  begin
+    Packet:=ReferencePacket(APacket);
+    try
+      Code:=SendPacket(Packet, APacket.StreamIndex);
+    finally
+      av_packet_free(@Packet);
+    end;
   end;
   if Code = AVERROR_EAGAIN then
     Exit(False);
@@ -419,7 +429,7 @@ begin
         FSampleRate:=Frame.sample_rate;
         FSampleFormat:=Frame.format;
       end;
-      ASound:=TakeSound(Frame, FLayout, FrameTicks(Frame), FFormat.TimeBase, FStreamIndex, Known AND Changed, False);
+      ASound:=TakeSound(Frame, FLayout, FrameTicks(Frame), FFormat.TimeBase, FStreamIndex, Known AND Changed, False, Frame.duration);
     finally
       av_frame_free(@Frame);
     end;

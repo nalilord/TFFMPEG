@@ -26,11 +26,10 @@ uses
   libavutil_rational,
   libavutil_samplefmt,
   libswresample,
-  TFFmpeg.Utils,
   TFFmpeg.Media.Errors,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Types,
-  TFFmpeg.Media.Internal.FloatGuard,
+  TFFmpeg.Media.Internal.Resampler,
   TFFmpeg.Media.Internal.Frames,
   TFFmpeg.Media.Internal.Samples;
 
@@ -61,6 +60,7 @@ type
     FFollowsGap: Boolean;
     FDelivered: Boolean;
     FReady: Array of IMediaSound;
+    FQueued: Integer;
     FTaken: Integer;
     procedure Prepare(AFrame: PAVFrame);
     procedure Unprepare;
@@ -84,14 +84,6 @@ type
 function OpenAudioConverter(const ASettings: TMediaAudioConverterSettings): IMediaAudioConverter;
 begin
   Result:=TAudioConverterSession.Create(ASettings);
-end;
-
-procedure CheckNative(ACode: Integer);
-begin
-  if ACode = AVERROR_EINVAL then
-    raise EFFmpegMediaError.Create(mecUnsupported, 'Convert audio', 'FFmpeg cannot convert between these sample layouts', ACode);
-  if ACode < 0 then
-    raise EFFmpegMediaError.Create(mecDecode, 'Convert audio', FFmpegErrorText(ACode), ACode);
 end;
 
 constructor TAudioConverterSession.Create(const ASettings: TMediaAudioConverterSettings);
@@ -124,7 +116,6 @@ var
   Layout: TAVChannelLayout;
   Format: TAVSampleFormat;
   Rate: Integer;
-  Guard: TMediaFloatGuard;
 begin
   Unprepare;
   Format:=NativeSampleFormat(FSettings.SampleFormat, FSettings.Planar);
@@ -134,7 +125,7 @@ begin
   Layout:=Default(TAVChannelLayout);
   try
     if (FSettings.Channels = 0) OR (FSettings.Channels = AFrame.ch_layout.nb_channels) then
-      CheckNative(av_channel_layout_copy(@Layout, @AFrame.ch_layout))
+      CheckAudioResult(av_channel_layout_copy(@Layout, @AFrame.ch_layout))
     else
     begin
       // FFmpeg would guess; one or two channels leave little doubt.
@@ -143,7 +134,7 @@ begin
       av_channel_layout_default(@Layout, FSettings.Channels);
     end;
     FFormatChanged:=FFormatChanged OR (FDelivered AND ((Rate <> FOutputRate) OR (av_channel_layout_compare(@Layout, @FOutputLayout) <> 0)));
-    CheckNative(av_channel_layout_copy(@FOutputLayout, @Layout));
+    CheckAudioResult(av_channel_layout_copy(@FOutputLayout, @Layout));
   finally
     av_channel_layout_uninit(@Layout);
   end;
@@ -152,23 +143,14 @@ begin
   FPublicLayout:=PublicLayout(FOutputLayout);
 
   if (AFrame.format <> Ord(Format)) OR (AFrame.sample_rate <> Rate) OR (av_channel_layout_compare(@AFrame.ch_layout, @FOutputLayout) <> 0) then
-  begin
-    CheckNative(swr_alloc_set_opts2(@FResampler, @FOutputLayout, Format, Rate, @AFrame.ch_layout, TAVSampleFormat(AFrame.format),
-      AFrame.sample_rate, 0, nil));
-    Guard.Enter;
-    try
-      CheckNative(swr_init(FResampler));
-    finally
-      Guard.Leave;
-    end;
-  end;
+    FResampler:=NewResampler(AFrame.ch_layout, FOutputLayout, TAVSampleFormat(AFrame.format), Format, AFrame.sample_rate, Rate);
   if FSettings.BlockSamples > 0 then
   begin
     FFifo:=av_audio_fifo_alloc(Format, FOutputLayout.nb_channels, FSettings.BlockSamples * 2);
     if NOT Assigned(FFifo) then
-      CheckNative(AVERROR_ENOMEM);
+      CheckAudioResult(AVERROR_ENOMEM);
   end;
-  CheckNative(av_channel_layout_copy(@FInputLayout, @AFrame.ch_layout));
+  CheckAudioResult(av_channel_layout_copy(@FInputLayout, @AFrame.ch_layout));
   FInputFormat:=AFrame.format;
   FInputRate:=AFrame.sample_rate;
 end;
@@ -206,13 +188,15 @@ var
   Count: Integer;
 begin
   Count:=AFrame.nb_samples;
-  if FTaken = Length(FReady) then
+  if FTaken = FQueued then
   begin
-    FReady:=nil;
+    FQueued:=0;
     FTaken:=0;
   end;
-  SetLength(FReady, Length(FReady) + 1);
-  FReady[High(FReady)]:=TakeSound(AFrame, FPublicLayout, FNextTicks, TMediaRate.Create(1, FOutputRate), FStreamIndex, FFormatChanged, FFollowsGap);
+  if FQueued = Length(FReady) then
+    SetLength(FReady, FQueued + 1);
+  FReady[FQueued]:=TakeSound(AFrame, FPublicLayout, FNextTicks, TMediaRate.Create(1, FOutputRate), FStreamIndex, FFormatChanged, FFollowsGap);
+  Inc(FQueued);
   FFormatChanged:=False;
   FFollowsGap:=False;
   FDelivered:=True;
@@ -230,7 +214,7 @@ begin
     Queue(AFrame);
     Exit;
   end;
-  CheckNative(av_audio_fifo_write(FFifo, PPointer(AFrame.extended_data), AFrame.nb_samples));
+  CheckAudioResult(av_audio_fifo_write(FFifo, PPointer(AFrame.extended_data), AFrame.nb_samples));
   CutBlocks(False);
 end;
 
@@ -247,7 +231,7 @@ begin
       Exit;
     Frame:=NewSoundFrame(FOutputFormat, FOutputLayout, FOutputRate, Count);
     try
-      CheckNative(av_audio_fifo_read(FFifo, PPointer(Frame.extended_data), Count));
+      CheckAudioResult(av_audio_fifo_read(FFifo, PPointer(Frame.extended_data), Count));
       Queue(Frame);
     finally
       av_frame_free(@Frame);
@@ -260,7 +244,6 @@ procedure TAudioConverterSession.Convert(ASource: PAVFrame);
 var
   Frame: PAVFrame;
   Input: PPByte;
-  Guard: TMediaFloatGuard;
   Room, Count, InputCount: Integer;
 begin
   Input:=nil;
@@ -271,18 +254,12 @@ begin
     InputCount:=ASource.nb_samples;
   end;
   Room:=swr_get_out_samples(FResampler, InputCount);
-  CheckNative(Room);
+  CheckAudioResult(Room);
   if Room = 0 then
     Exit;
   Frame:=NewSoundFrame(FOutputFormat, FOutputLayout, FOutputRate, Room);
   try
-    Guard.Enter;
-    try
-      Count:=swr_convert(FResampler, PPByte(Frame.extended_data), Room, Input, InputCount);
-    finally
-      Guard.Leave;
-    end;
-    CheckNative(Count);
+    Count:=Resample(FResampler, Input, InputCount, PPByte(Frame.extended_data), Room);
     Frame.nb_samples:=Count;
     Take(Frame);
   finally
@@ -311,7 +288,7 @@ end;
 function TAudioConverterSession.Submit(const ABuffer: IMediaAudioBuffer): Boolean;
 var
   Sound: IMediaSound;
-  Frame: PAVFrame;
+  Frame, Owned: PAVFrame;
   Count: Integer;
   Changed, Jumped: Boolean;
 begin
@@ -319,11 +296,17 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Convert audio', 'An audio buffer is required');
   if FFinished then
     raise EFFmpegMediaError.Create(mecInvalidState, 'Convert audio', 'The converter is finished; Reset starts again');
-  if FTaken < Length(FReady) then
+  if FTaken < FQueued then
     Exit(False);
 
   Sound:=OpenSound(ABuffer);
-  Frame:=ReferenceSound(Sound);
+  Owned:=nil;
+  Frame:=BorrowSoundFrame(Sound);
+  if NOT Assigned(Frame) then
+  begin
+    Owned:=ReferenceSound(Sound);
+    Frame:=Owned;
+  end;
   try
     Count:=Frame.nb_samples;
     Changed:=(FInputRate <> Frame.sample_rate) OR (FInputFormat <> Frame.format) OR (av_channel_layout_compare(@FInputLayout, @Frame.ch_layout) <> 0);
@@ -347,13 +330,19 @@ begin
       Anchor(Sound);
       FNextTicks:=TMediaOptionalInt64.Create(FNextTicks.Value - Held, FNextTicks.Estimated);
     end;
+    // The resampler consumes the samples before returning. Without it
+    // Take may queue the input directly and needs its own reference.
     if Assigned(FResampler) then
       Convert(Frame)
     else
-      Take(Frame);
+    begin
+      if NOT Assigned(Owned) then
+        Owned:=ReferenceSound(Sound);
+      Take(Owned);
+    end;
     Inc(FInputSamples, Count);
   finally
-    av_frame_free(@Frame);
+    av_frame_free(@Owned);
   end;
   Result:=True;
 end;
@@ -361,7 +350,7 @@ end;
 function TAudioConverterSession.Receive(out ASound: IMediaSound): TMediaStepStatus;
 begin
   ASound:=nil;
-  if FTaken < Length(FReady) then
+  if FTaken < FQueued then
   begin
     ASound:=FReady[FTaken];
     FReady[FTaken]:=nil;
@@ -385,6 +374,7 @@ procedure TAudioConverterSession.Reset;
 begin
   Unprepare;
   FReady:=nil;
+  FQueued:=0;
   FTaken:=0;
   FAnchor:=TMediaTime.Unknown;
   FInputSamples:=0;

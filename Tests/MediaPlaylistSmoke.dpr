@@ -525,7 +525,7 @@ begin
   List:=TMediaPlaylists.Create;
   // A picture needs a duration, sound comes with the filler's picture.
   List.Add(TMediaPlaylistItem.FromFile(Fixture('colors.bmp'), TMediaTime.Unknown, TMediaTime.FromSeconds(1)));
-  List.Add(TMediaPlaylistItem.FromFile(Fixture('tone.flac')));
+  List.Add(TMediaPlaylistItem.FromFile(Fixture('markers-44.flac')));
   List.Add(TMediaPlaylistItem.FromFile(Clip('three')));
   List.Finish;
   Playout:=TPlayout.Create(List, 'pictures', Clip('short'));

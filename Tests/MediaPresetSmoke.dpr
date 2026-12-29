@@ -282,7 +282,7 @@ begin
   Directory:=TMediaTestDirectory.Create;
   try
     TestFLAC(Directory, 'markers.wav', 24000, 1);
-    TestFLAC(Directory, 'tone.flac', Decode(Fixture('tone.flac')).SampleRate, Decode(Fixture('tone.flac')).Channels);
+    TestFLAC(Directory, 'markers-44.flac', Decode(Fixture('markers-44.flac')).SampleRate, Decode(Fixture('markers-44.flac')).Channels);
     if Available(['libmp3lame'], 'MP3') then
       TestMP3(Directory);
     if Available(['libx264', 'aac'], 'H.264/AAC MP4') then

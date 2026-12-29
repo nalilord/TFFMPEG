@@ -166,7 +166,7 @@ begin
   Bytes:=LoadBytes(Fixture('markers.wav'));
   Directory:=TMediaTestDirectory.Create;
   try
-    Name:=Directory.FileName('literal ' + #$00E4 + #$4E2D + ' %03d.wav');
+    Name:=Directory.FileName('literal ' + UnicodeTestText + ' %03d.wav');
     Stream:=TFileStream.Create(Name, fmCreate);
     try
       Stream.WriteBuffer(Bytes[0], Length(Bytes));
@@ -256,6 +256,7 @@ end;
 
 begin
   try
+    UseUTF8TestText;
     TestKnownInfo;
     TestErrorsAndLocalFiles;
   except

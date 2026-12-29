@@ -35,13 +35,19 @@ function LayOutPlanes(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer;
 function DescribePlanes(AFormat: TAVPixelFormat; AWidth, AHeight: Integer): TMediaPicturePlanes;
 function CreateColorCopy(const ABytes: TBytes; AWidth, AHeight, AStride: Integer; APixelFormat: TMediaPixelFormat;
   const AColor: TMediaNativeColor; const ATimestamp: TMediaTime; AStreamIndex: Integer; AFormatChanged: Boolean): IMediaVideoFrame;
+function FullPicturePlanes(const APicture: IMediaPicture; out APlanes: TMediaPicturePlanes): Boolean;
+// For synchronous reads only. Nil if a reference or copy is needed.
+function BorrowVideoFrame(const AFrame: IMediaVideoFrame): PAVFrame;
 // Caller owns the returned native header/reference. If backing bytes are returned,
 // retain them until after freeing the frame; its data borrows those copied bytes.
 function ReferenceVideo(const AFrame: IMediaVideoFrame; out ABackingBytes: TBytes): PAVFrame;
 // Takes ownership of an audio frame on success; its length is its sample count.
 function TakeSound(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATicks: TMediaOptionalInt64; const ATimeBase: TMediaRate;
-  AStreamIndex: Integer; AFormatChanged, AFollowsGap: Boolean): IMediaSound;
+  AStreamIndex: Integer; AFormatChanged, AFollowsGap: Boolean; AReportedDuration: Int64 = 0): IMediaSound;
+function SoundDurationTicks(const ASound: IMediaSound): Int64;
 function OpenSound(const ABuffer: IMediaAudioBuffer): IMediaSound;
+// Synchronous reads only, while the caller retains ASound.
+function BorrowSoundFrame(const ASound: IMediaSound): PAVFrame;
 // A new reference to the samples, which the caller frees.
 function ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame;
 function NewSoundFrame(AFormat: TAVSampleFormat; const ALayout: TAVChannelLayout; ASampleRate, ASampleCount: Integer): PAVFrame;
@@ -74,7 +80,17 @@ type
     function BorrowNativeFrame: PAVFrame;
   end;
 
-  TMediaNativeVideo = class(TInterfacedObject, IMediaSample, IMediaVideoFrame, IMediaPicture, IMediaNativeVideo)
+  IReportedSoundDuration = interface
+    ['{2069B373-6F73-4BB3-B608-038276425147}']
+    function GetReportedDuration: Int64;
+  end;
+
+  IFullPicturePlanes = interface
+    ['{8E330789-0881-4682-B70C-63710F137918}']
+    function TryFullPlanes(out APlanes: TMediaPicturePlanes): Boolean;
+  end;
+
+  TMediaNativeVideo = class(TInterfacedObject, IMediaSample, IMediaVideoFrame, IMediaPicture, IMediaNativeVideo, IFullPicturePlanes)
   private
     FFrame: PAVFrame;
     FTimestamp: TMediaTime;
@@ -101,6 +117,7 @@ type
     function GetStride: Integer;
     function GetPixelFormat: TMediaPixelFormat;
     function GetPlanes: TMediaPicturePlanes;
+    function TryFullPlanes(out APlanes: TMediaPicturePlanes): Boolean;
     function GetFormatName: String;
     function GetColor: TMediaColorInfo;
     function GetPixelAspect: TMediaRate;
@@ -133,7 +150,7 @@ type
   end;
 
   // Packed RGB in managed memory.
-  TMediaOwnedVideo = class(TMediaOwnedSample, IMediaVideoFrame, IMediaPicture)
+  TMediaOwnedVideo = class(TMediaOwnedSample, IMediaVideoFrame, IMediaPicture, IFullPicturePlanes)
   private
     FWidth: Integer;
     FHeight: Integer;
@@ -147,6 +164,7 @@ type
     function GetStride: Integer;
     function GetPixelFormat: TMediaPixelFormat;
     function GetPlanes: TMediaPicturePlanes;
+    function TryFullPlanes(out APlanes: TMediaPicturePlanes): Boolean;
     function GetFormatName: String;
     function GetColor: TMediaColorInfo;
     function GetPixelAspect: TMediaRate;
@@ -158,7 +176,7 @@ type
     function GetDurationTicks: Int64;
   end;
 
-  TMediaNativeSound = class(TInterfacedObject, IMediaSample, IMediaAudioBuffer, IMediaSound, IMediaNativeSound)
+  TMediaNativeSound = class(TInterfacedObject, IMediaSample, IMediaAudioBuffer, IMediaSound, IMediaNativeSound, IReportedSoundDuration)
   private
     FFrame: PAVFrame;
     FSampleFormat: TMediaSampleFormat;
@@ -170,6 +188,7 @@ type
     FTimeBase: TMediaRate;
     FFormatChanged: Boolean;
     FFollowsGap: Boolean;
+    FReportedDuration: Int64;
   public
     // Takes ownership of the frame.
     constructor Create(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATimestamp: TMediaTime; AStreamIndex: Integer;
@@ -186,6 +205,7 @@ type
     function GetSampleFormat: TMediaSampleFormat;
     function GetChannelLayout: TMediaChannelLayout;
     function GetPlanes: TMediaSoundPlanes;
+    function GetReportedDuration: Int64;
     function GetPlanar: Boolean;
     function GetFollowsGap: Boolean;
     function GetDamaged: Boolean;
@@ -519,6 +539,46 @@ begin
   end;
 end;
 
+function TMediaNativeVideo.TryFullPlanes(out APlanes: TMediaPicturePlanes): Boolean;
+var
+  I: Integer;
+  Ref: PAVBufferRef;
+  Bytes, Start, Skip, Offset: UInt64;
+begin
+  Result:=False;
+  APlanes:=GetPlanes;
+  for I:=0 to APlanes.Count - 1 do
+  begin
+    Ref:=av_frame_get_plane_buffer(FFrame, I);
+    if NOT Assigned(Ref) OR NOT Assigned(Ref.data) OR (Abs(Int64(APlanes.Planes[I].Stride)) < APlanes.Planes[I].RowBytes) then
+      Exit;
+    Bytes:=UInt64(Abs(Int64(APlanes.Planes[I].Stride))) * UInt64(APlanes.Planes[I].Rows);
+    Start:=NativeUInt(APlanes.Planes[I].Data);
+    if APlanes.Planes[I].Stride < 0 then
+    begin
+      Skip:=Bytes - UInt64(Abs(Int64(APlanes.Planes[I].Stride)));
+      if Start < Skip then
+        Exit;
+      Dec(Start, Skip);
+    end;
+    if Start < NativeUInt(Ref.data) then
+      Exit;
+    Offset:=Start - NativeUInt(Ref.data);
+    if (Offset > Ref.size) OR (Bytes > Ref.size - Offset) then
+      Exit;
+  end;
+  Result:=True;
+end;
+
+function FullPicturePlanes(const APicture: IMediaPicture; out APlanes: TMediaPicturePlanes): Boolean;
+var
+  Storage: IFullPicturePlanes;
+begin
+  Result:=Supports(APicture, IFullPicturePlanes, Storage) AND Storage.TryFullPlanes(APlanes);
+  if NOT Result then
+    APlanes:=Default(TMediaPicturePlanes);
+end;
+
 function TMediaNativeVideo.GetFormatName: String;
 begin
   Result:=UTF8PtrToString(av_get_pix_fmt_name(TAVPixelFormat(FFrame.format)));
@@ -693,6 +753,12 @@ begin
   Result.Planes[0].Stride:=FStride;
 end;
 
+function TMediaOwnedVideo.TryFullPlanes(out APlanes: TMediaPicturePlanes): Boolean;
+begin
+  APlanes:=GetPlanes;
+  Result:=Length(FBytes) = APlanes.Size;
+end;
+
 function TMediaOwnedVideo.GetFormatName: String;
 begin
   Result:=UTF8PtrToString(av_get_pix_fmt_name(NativePixelFormat(FPixelFormat)));
@@ -738,6 +804,35 @@ begin
   Result:=0;
 end;
 
+// A cropped frame can start inside a shared buffer. Check the remaining span
+// of every plane, including channels beyond the fixed data array.
+procedure CheckSoundStorage(AFrame: PAVFrame; APlanar: Boolean);
+var
+  Ref: PAVBufferRef;
+  Bytes, Address, Offset: NativeUInt;
+  I, Count: Integer;
+begin
+  Count:=1;
+  Bytes:=NativeUInt(AFrame.nb_samples) * NativeUInt(av_get_bytes_per_sample(TAVSampleFormat(AFrame.format)));
+  if APlanar then
+    Count:=AFrame.ch_layout.nb_channels
+  else
+    Bytes:=Bytes * NativeUInt(AFrame.ch_layout.nb_channels);
+  if (AFrame.linesize[0] <= 0) OR (NativeUInt(AFrame.linesize[0]) < Bytes) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Take audio', 'Short sample line');
+
+  for I:=0 to Count - 1 do
+  begin
+    Address:=NativeUInt(PPointer(NativeUInt(AFrame.extended_data) + NativeUInt(I) * SizeOf(Pointer))^);
+    Ref:=av_frame_get_plane_buffer(AFrame, I);
+    if NOT Assigned(Ref) OR NOT Assigned(Ref.data) OR (Address < NativeUInt(Ref.data)) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Take audio', 'Missing sample storage');
+    Offset:=Address - NativeUInt(Ref.data);
+    if (Offset > Ref.size) OR (Bytes > Ref.size - Offset) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Take audio', 'Short sample plane');
+  end;
+end;
+
 constructor TMediaNativeSound.Create(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATimestamp: TMediaTime;
   AStreamIndex: Integer; AFormatChanged: Boolean);
 begin
@@ -747,6 +842,7 @@ begin
     (ALayout.Channels > MEDIA_MAX_CHANNELS) OR (ALayout.Channels <> AFrame.ch_layout.nb_channels) OR NOT Assigned(AFrame.extended_data) OR
     (Int64(AFrame.nb_samples) * ALayout.Channels * av_get_bytes_per_sample(TAVSampleFormat(AFrame.format)) > MEDIA_MAX_BUFFER_BYTES) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Take audio', 'Invalid samples or allocation limit exceeded');
+  CheckSoundStorage(AFrame, FPlanar);
   FLayout:=ALayout;
   FTimestamp:=ATimestamp;
   FTimeBase:=MicrosecondBase;
@@ -893,7 +989,7 @@ begin
 end;
 
 function TakeSound(var AFrame: PAVFrame; const ALayout: TMediaChannelLayout; const ATicks: TMediaOptionalInt64; const ATimeBase: TMediaRate;
-  AStreamIndex: Integer; AFormatChanged, AFollowsGap: Boolean): IMediaSound;
+  AStreamIndex: Integer; AFormatChanged, AFollowsGap: Boolean; AReportedDuration: Int64): IMediaSound;
 var
   Sound: TMediaNativeSound;
   Time: TMediaTime;
@@ -908,6 +1004,21 @@ begin
   Sound.FTimeBase:=ATimeBase;
   Sound.FTicks:=ATicks;
   Sound.FFollowsGap:=AFollowsGap;
+  Sound.FReportedDuration:=AReportedDuration;
+end;
+
+function TMediaNativeSound.GetReportedDuration: Int64;
+begin
+  Result:=FReportedDuration;
+end;
+
+function SoundDurationTicks(const ASound: IMediaSound): Int64;
+var
+  Native: IReportedSoundDuration;
+begin
+  Result:=0;
+  if Supports(ASound, IReportedSoundDuration, Native) then
+    Result:=Native.GetReportedDuration;
 end;
 
 function OpenSound(const ABuffer: IMediaAudioBuffer): IMediaSound;
@@ -917,6 +1028,15 @@ begin
   if NOT Supports(ABuffer, IMediaSound, Result) then
     Result:=CreateAudioCopy(ABuffer.CopyBytes, ABuffer.SampleCount, ABuffer.SampleRate, ABuffer.SampleFormat, ABuffer.ChannelLayout,
       ABuffer.Timestamp, ABuffer.StreamIndex, ABuffer.FormatChanged) AS IMediaSound;
+end;
+
+function BorrowSoundFrame(const ASound: IMediaSound): PAVFrame;
+var
+  Native: IMediaNativeSound;
+begin
+  Result:=nil;
+  if Supports(ASound, IMediaNativeSound, Native) then
+    Result:=Native.BorrowNativeFrame;
 end;
 
 function ReferenceSound(const ABuffer: IMediaAudioBuffer): PAVFrame;
@@ -1038,6 +1158,15 @@ end;
 function TMediaNativeVideo.BorrowNativeFrame: PAVFrame;
 begin
   Result:=FFrame;
+end;
+
+function BorrowVideoFrame(const AFrame: IMediaVideoFrame): PAVFrame;
+var
+  Native: IMediaNativeVideo;
+begin
+  Result:=nil;
+  if Supports(AFrame, IMediaNativeVideo, Native) then
+    Result:=Native.BorrowNativeFrame;
 end;
 
 function ReferenceVideo(const AFrame: IMediaVideoFrame; out ABackingBytes: TBytes): PAVFrame;

@@ -25,6 +25,10 @@ type
     property Path: String read FPath;
   end;
 
+// Use the full Unicode fixture on systems whose ANSI page cannot encode it.
+procedure UseUTF8TestText;
+function UnicodeTestText: String;
+
 implementation
 
 uses
@@ -33,6 +37,24 @@ uses
 {$ELSE}
   System.SysUtils;
 {$ENDIF}
+
+procedure UseUTF8TestText;
+begin
+{$IF Defined(FPC) AND Defined(MSWINDOWS)}
+  SetMultiByteConversionCodePage(CP_UTF8);
+  SetMultiByteFileSystemCodePage(CP_UTF8);
+  SetMultiByteRTLFileSystemCodePage(CP_UTF8);
+{$ENDIF}
+end;
+
+function UnicodeTestText: String;
+begin
+{$IFDEF FPC}
+  Result:=String(UTF8Encode(UnicodeString(#$00E4 + #$4E2D)));
+{$ELSE}
+  Result:=#$00E4 + #$4E2D;
+{$ENDIF}
+end;
 
 constructor TMediaTestDirectory.Create;
 var

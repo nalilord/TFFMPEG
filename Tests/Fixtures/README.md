@@ -38,6 +38,8 @@ license. The generated artifacts are test inputs, never distributed runtimes.
   original application/octet-stream attachment named `original.bin`, codec none,
   no decoder. Container title is `Original synthetic multistream`. Matroska stream
   duration may remain unknown even when its DURATION tag is available.
+- `markers-44.flac` contains three repetitions of the original mono markers
+  resampled to 44.1 kHz. Preset and playlist tests use it as an audio-only file.
 - `cover.mp3`: 24 kHz mono MP3 plus a 3x2 PNG attached picture; the picture must
   never become default video. PNG decoding requires an FFmpeg runtime built with
   zlib; unavailable decoders must produce explicit selection errors.

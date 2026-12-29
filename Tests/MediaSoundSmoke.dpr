@@ -316,6 +316,25 @@ begin
   Other:=TMediaInterop.ShareSound(Native, Source.TimeBase, 2);
   av_frame_free(@Native);
   Check(SameBytes(Other.CopyBytes, Source.CopyBytes) AND (Other.Timestamp.Microseconds = Source.Timestamp.Microseconds) AND (Other.StreamIndex = 2), 'Shared sound changed');
+
+  Native:=TMediaInterop.ReferenceSound(Source);
+  try
+    Refused:=False;
+    try
+      Other:=TMediaInterop.AdoptSound(Native, TMediaOptionalInt64.Unknown, TMediaRate.Unknown);
+    except
+      on E: EFFmpegMediaError do
+        Refused:=E.Category = mecInvalidSettings;
+    end;
+    Check(Refused AND Assigned(Native), 'Invalid time base took the frame');
+    Native.duration:=Native.nb_samples;
+    Other:=TMediaInterop.AdoptSound(Native, TMediaOptionalInt64.Create(-37), TMediaRate.Create(1, Source.SampleRate), 3);
+    Check(NOT Assigned(Native) AND (Other.Planes.Planes[0] = Source.Planes.Planes[0]), 'Adoption did not transfer the frame');
+    Check((Other.StreamIndex = 3) AND (Other.PresentationTicks.Value = -37) AND (TMediaFrames.ReportedDurationTicks(Other) = 500),
+      'Adopted sound lost its timing');
+  finally
+    av_frame_free(@Native);
+  end;
 end;
 
 // Encodes, stores, decodes from packets and compares with the reader.

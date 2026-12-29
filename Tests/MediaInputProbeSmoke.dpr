@@ -21,7 +21,8 @@ uses
   libavutil_dict,
   TFFmpeg.Decoder,
   TFFmpeg.Utils,
-  TFFmpeg.Input;
+  TFFmpeg.Input,
+  MediaTestSupport;
 
 procedure Check(ACondition: Boolean; const AMessage: String);
 begin
@@ -127,6 +128,7 @@ end;
 
 begin
   try
+    UseUTF8TestText;
     Run;
   except
     on E: Exception do

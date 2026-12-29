@@ -714,9 +714,28 @@ one in our test; small pictures gain nothing.
 `PresentationTicks` with `TimeBase` gives the exact time. Settings choose the decoder,
 its threads and pictures to skip.
 
+After `Submit` succeeds you can release your packet immediately, including
+with frame threading. If submission returns false, receive output and retry
+that same packet. The [packet lifetime test](Tests/MediaPacketLifetimeSmoke.dpr)
+checks both cases through drain. Set `KeepMissingDecodeTimes` on the input
+only when the application can leave missing DTS unknown. The default still
+looks ahead to recover those times.
+
+`TMediaFrames.TryFullPlanes` checks whether the entire padded stride of
+each plane is backed by storage. Hold the picture while reading it. For
+writable destinations, `DirectRows` permits a scaler to use padding through
+the next 64-byte row boundary, including the final row. Short scaled rows
+are rejected in that mode. With the default settings the padding is preserved.
+The [direct video test](Tests/MediaDirectVideoSmoke.dpr) also shows how to
+choose exact filter ticks, bound pending output and disable automatic conversions.
+
 To mix this with your own FFmpeg calls, `TFFmpeg.Media.Interop` turns pictures,
 sound, packets and track formats into `PAVFrame`, `PAVPacket` and
 `PAVCodecParameters` and back without copying the data.
+`ShareSound` keeps the caller's frame. If you already own a reference-counted
+audio frame, `AdoptSound` moves it into a sound with the presentation ticks
+you supply. On success the frame variable becomes nil. On failure it still
+belongs to you.
 
 Sound works the same way, with `TMediaDecoder.CreateAudio` and a converter that you
 feed and empty step by step:
@@ -738,6 +757,11 @@ end;
 count samples, so they are exact even where the container rounds its own; where the
 sound really jumps, the next block says so with `FollowsGap`. 8-bit, 16-bit, 32-bit
 and 64-bit samples, whole or float, are supported, packed or planar.
+Applications with their own clock and fixed PCM layout can instead use
+`TMediaTransform.CreateResampler`. Supply disjoint source and destination
+planes, check `RequiredSamples` before each conversion and drain until zero.
+The resampler keeps no caller pointers. See the [caller storage test](Tests/MediaResamplerSmoke.dpr).
+
 [MediaFileCheck](Tests/MediaFileCheck.dpr) runs your own files through these blocks
 and the reader and compares every picture and sample.
 [MediaEndurance](Tests/MediaEndurance.dpr) sends, receives, plays lists and converts
@@ -918,7 +942,7 @@ see the lower-level example before mixing APIs.
 | --- | --- |
 | **Delphi Win64** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and FFmpeg 9.1 |
 | **Delphi Win32** | Native tests and examples with compiler 36.0 (RAD Studio 23.0) and the matching Win32 runtime |
-| **FPC 3.2.2 / Win64** | The pipeline tests (`MediaPipelineSmoke`, `MediaSoundSmoke`, `MediaEncoderControlSmoke`, `MediaSubtitleSmoke`, `MediaLogSmoke`) run; the others are only compiled |
+| **FPC 3.2.2 / Win64** | Media tests including threaded decoding, subtitle rendering and Unicode paths. Resource counters and physical capture require Delphi Windows. |
 | **FPC 3.2.2 / Linux x86-64** | All media tests except the Windows-only resource test, with FFmpeg 9.1 built from source; no device capture |
 | **DirectShow devices** | With FFmpeg 9.0.2: physical Logitech C922 camera/microphone tested on both Windows targets, including recording, busy access, USB disconnect and repeated stop/reopen |
 
@@ -955,7 +979,21 @@ Run the media test suite and compile the examples:
 ./Tools/validate-media.sh Win64
 ./Tools/validate-media.sh Win32
 ./Tools/validate-media.sh fpc
+FFMPEG_LIB_DIR=/opt/ffmpeg/lib ./Tools/validate-media.sh fpc-linux
+FPC_WIN64=/path/to/fpc.exe ./Tools/validate-media.sh fpc-win64
 ```
+
+`fpc` keeps the compile-only check. `fpc-linux` and `fpc-win64` also link
+and run the tests. Both build the resource test without executing it
+because its counters require Delphi Windows. For these runs use a 9.1
+build with libx264, libopus, zlib and TLS. For Win64 the script stages the
+matching DLLs from `Runtime/Win64` in `Bin/fpc-win64`. Set `FPC_WIN64`
+to a WSL path or make `fpc.exe` available on the search path.
+
+Windows Free Pascal applications that use UTF-8 byte strings for arbitrary
+Unicode names should configure both text and file system code pages at
+startup, as in [the Unicode tests](Tests/MediaTestSupport.pas). The library
+leaves the process code pages alone.
 
 The full suite needs Python 3, `flock`, OpenSSL and an FFmpeg CLI with the encoders
 used by the [synthetic fixtures](Tests/Fixtures/README.md). Fixture hashes are

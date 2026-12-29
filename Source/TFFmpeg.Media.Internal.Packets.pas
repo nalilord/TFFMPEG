@@ -33,6 +33,8 @@ function OpenPacketData(const APacket: IMediaPacket): IMediaPacketData;
 function ReplaceHeaders(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer): IMediaTrackFormat;
 // Shares the reference-counted payload; the caller keeps its own reference.
 function WrapPacket(APacket: PAVPacket; const AFormat: IMediaTrackFormat; AStreamIndex: Integer): IMediaPacket;
+// Read only, valid while APacket is held. Nil for application-defined packets.
+function BorrowPacket(const APacket: IMediaPacket): PAVPacket;
 // Caller frees the result with av_packet_free.
 function ReferencePacket(const APacket: IMediaPacket): PAVPacket;
 
@@ -137,7 +139,7 @@ type
     FOperation: TMediaOperation;
     FInput: TFFmpegInput;
     FInfo: TMediaInfo;
-    FPacket: PAVPacket;
+    FKeepMissingDecodeTimes: Boolean;
     FFormats: Array of IMediaTrackFormat;
     FStatus: TMediaReadStatus;
     // Packets already read but not yet delivered.
@@ -559,6 +561,15 @@ begin
   Result:=TMediaPacketData.Create(Packet, AFormat, AStreamIndex);
 end;
 
+function BorrowPacket(const APacket: IMediaPacket): PAVPacket;
+var
+  Native: IMediaNativePacket;
+begin
+  Result:=nil;
+  if Supports(APacket, IMediaNativePacket, Native) then
+    Result:=Native.BorrowPacket;
+end;
+
 function ReferencePacket(const APacket: IMediaPacket): PAVPacket;
 var
   Native: IMediaNativePacket;
@@ -581,6 +592,7 @@ constructor TPacketReaderSession.CreateOpened(const ASettings: TMediaInputSettin
 begin
   inherited Create;
   FStatus:=mrsSample;
+  FKeepMissingDecodeTimes:=ASettings.KeepMissingDecodeTimes;
   ASettings.Validate;
   FOperation:=TMediaOperation.Create(AToken, ASettings.TimeoutMilliseconds);
 end;
@@ -618,7 +630,6 @@ end;
 procedure TPacketReaderSession.Close;
 begin
   FQueue:=nil;
-  av_packet_free(@FPacket);
   FreeAndNil(FInput);
   // The input's native callbacks borrow the operation until input close completes.
   FreeAndNil(FOperation);
@@ -656,9 +667,6 @@ end;
 procedure TPacketReaderSession.Prepare;
 begin
   FInfo:=Snapshot(FInput.FormatContext);
-  FPacket:=av_packet_alloc;
-  if NOT Assigned(FPacket) then
-    raise EFFmpegMediaError.Create(mecInputOutput, 'Open packets', 'Cannot allocate packet');
 end;
 
 function TPacketReaderSession.Selected(AStreamIndex: Integer): Boolean;
@@ -774,34 +782,39 @@ end;
 
 function TPacketReaderSession.Read(out APacket: IMediaPacket): TMediaReadStatus;
 var
+  Packet: PAVPacket;
   Code: Integer;
 begin
-  Result:=mrsSample;
-  while True do
-  begin
-    FOperation.Check('Read packet');
-    Code:=FInput.ReadPacket(FPacket);
-    FOperation.Check('Read packet');
-    if Code = AVERROR_EOF then
-      Exit(mrsEndOfInput);
-    if Code = AVERROR_EAGAIN then
-    begin
-      Sleep(1);
-      Continue;
-    end;
-    if (Code < 0) OR Selected(FPacket.stream_index) then
-      Break;
-    // A stream that appeared after the selection.
-    av_packet_unref(FPacket);
-    ApplySelection;
-  end;
-  CheckNative(Code, 'Read packet');
+  Packet:=av_packet_alloc;
+  if NOT Assigned(Packet) then
+    raise EFFmpegMediaError.Create(mecInputOutput, 'Read packet', 'Cannot allocate packet');
   try
-    if (FPacket.size < 0) OR (FPacket.size > MEDIA_MAX_PACKET_BYTES) then
+    while True do
+    begin
+      FOperation.Check('Read packet');
+      Code:=FInput.ReadPacket(Packet);
+      FOperation.Check('Read packet');
+      if Code = AVERROR_EOF then
+        Exit(mrsEndOfInput);
+      if Code = AVERROR_EAGAIN then
+      begin
+        Sleep(1);
+        Continue;
+      end;
+      if (Code < 0) OR Selected(Packet.stream_index) then
+        Break;
+      // A stream that appeared after the selection.
+      av_packet_unref(Packet);
+      ApplySelection;
+    end;
+    CheckNative(Code, 'Read packet');
+    if (Packet.size < 0) OR (Packet.size > MEDIA_MAX_PACKET_BYTES) then
       raise EFFmpegMediaError.Create(mecInputOutput, 'Read packet', 'Packet exceeds 64 MiB');
-    APacket:=WrapPacket(FPacket, GetFormat(FPacket.stream_index), FPacket.stream_index);
+    // The packet already owns its data and side data. Hand over that reference.
+    APacket:=TMediaPacketData.Create(Packet, GetFormat(Packet.stream_index), Packet.stream_index);
+    Result:=mrsSample;
   finally
-    av_packet_unref(FPacket);
+    av_packet_free(@Packet);
   end;
 end;
 
@@ -907,12 +920,19 @@ begin
     if Length(FQueue) = 0 then
     begin
       FStatus:=Read(Packet);
-      if FStatus = mrsSample then
-        Append(Packet);
+      if FStatus <> mrsSample then
+        Exit(FStatus);
+      if FKeepMissingDecodeTimes OR Packet.DecodeTicks.Known then
+      begin
+        APacket:=Packet;
+        Exit(mrsSample);
+      end;
+      Append(Packet);
     end;
     if Length(FQueue) > 0 then
     begin
-      RestoreDecodeTimes;
+      if NOT FKeepMissingDecodeTimes then
+        RestoreDecodeTimes;
       APacket:=FQueue[0];
       for I:=1 to High(FQueue) do
         FQueue[I - 1]:=FQueue[I];

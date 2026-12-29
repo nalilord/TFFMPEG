@@ -602,7 +602,7 @@ begin
       6: Item:=TMediaPlaylistItem.FromFile(Fixture('colors.bmp'), TMediaTime.Unknown, TMediaTime.FromSeconds(3));
       7: Item:=TMediaPlaylistItem.FromFile(Directory.FileName('missing.mp4'));
       8: Item:=TMediaPlaylistItem.FromFile(Fixture('interlaced.mkv'));
-      9: Item:=TMediaPlaylistItem.FromFile(Fixture('tone.flac'));
+      9: Item:=TMediaPlaylistItem.FromFile(Fixture('markers-44.flac'));
       else
         begin
           Item:=TMediaPlaylistItem.FromAddress(FLiveURL, TMediaTime.FromSeconds(8 + Random(20)));

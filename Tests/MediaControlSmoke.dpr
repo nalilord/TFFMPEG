@@ -76,7 +76,8 @@ begin
 
   Operation:=TMediaOperation.Create(nil, 1);
   try
-    Sleep(5);
+    // Let the coarse Windows GetTickCount64 clock advance, too.
+    Sleep(32);
     Interrupt:=Operation.Interrupt;
     Check(Interrupt.callback(Interrupt.opaque) = 1, 'Expired callback');
     Failed:=False;

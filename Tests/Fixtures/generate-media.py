@@ -34,6 +34,9 @@ def main():
              "-metadata", "title=Original synthetic multistream", "-metadata:s:a:0", "language=eng",
              "-metadata:s:a:1", "language=deu", "-disposition:a:0", "0", "-disposition:a:1", "default",
              output / "multi.mkv"])
+        # Original 300 ms audio-only input for conversion and playlist tests.
+        run(["-stream_loop", "2", "-i", output / "markers.wav", "-ar", "44100", "-c:a", "flac",
+             "-flags:a", "+bitexact", "-fflags", "+bitexact", output / "markers-44.flac"])
         # MP3 carries a PNG attached picture, not an ordinary video track.
         run(["-i", output / "markers.wav", "-i", output / "colors.bmp", "-map", "0:a:0", "-map", "1:v:0",
              "-c:a", "libmp3lame", "-b:a", "64k", "-c:v", "png", "-threads:v", "1", "-disposition:v", "attached_pic",
@@ -45,7 +48,7 @@ def main():
         run(["-display_rotation:v:0", "90", "-i", temporary / "base.mp4", "-c", "copy", "-fflags", "+bitexact",
              output / "rotated.mp4"])
 
-    names = ("video.mkv", "multi.mkv", "cover.mp3", "rotated.mp4")
+    names = ("video.mkv", "multi.mkv", "cover.mp3", "rotated.mp4", "markers-44.flac")
     hashes = {name: hashlib.sha256((output / name).read_bytes()).hexdigest() for name in names}
     (output / "media-generation.json").write_text(json.dumps({"generator": version, "sha256": hashes}, indent=2) + "\n")
     expected = json.loads(Path(__file__).with_name("media-hashes.json").read_text()) if Path(__file__).with_name("media-hashes.json").exists() else None
