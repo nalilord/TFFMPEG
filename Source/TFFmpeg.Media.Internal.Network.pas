@@ -42,6 +42,8 @@ type
     function Outdated(ATime: Int64): Boolean; override;
     // SRT drops what it has not delivered when it closes.
     procedure Drain;
+    // How long Drain takes, in milliseconds.
+    property Linger: Cardinal read FLinger;
     // Freed with the pacer.
     property Attachment: TObject read FAttachment write FAttachment;
   end;

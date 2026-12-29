@@ -8,6 +8,8 @@ uses
 const
   // For ReconnectMilliseconds.
   MEDIA_RECONNECT_FOREVER = -1;
+  // For FinishMilliseconds.
+  MEDIA_FINISH_FOREVER = -1;
 
 type
   IMediaDestinations = interface;
@@ -28,6 +30,7 @@ type
     FLocalAddress: String;
     FReconnectMilliseconds: Integer;
     FRetryDelayMilliseconds: Integer;
+    FFinishMilliseconds: Integer;
     FOptions: TMediaOptions;
     FDestinations: IMediaDestinations;
     function GetOptions: TMediaOptions;
@@ -66,6 +69,11 @@ type
     // Between two attempts; zero means one second. The operation timeout limits
     // each attempt.
     property RetryDelayMilliseconds: Integer read FRetryDelayMilliseconds write FRetryDelayMilliseconds;
+    // For an address among several destinations, in real time: how long it may take
+    // at the end to send what is still waiting. Then it is given up and counts as
+    // failed. Zero means 15 seconds and MEDIA_FINISH_FOREVER waits until cancelled;
+    // the SRT latency is added.
+    property FinishMilliseconds: Integer read FFinishMilliseconds write FFinishMilliseconds;
     // Raw protocol options with the scope mosProtocol, for everything else.
     property Options: TMediaOptions read GetOptions write SetOptions;
     // Sends to all of these instead of the destination given elsewhere. Of the
@@ -163,6 +171,8 @@ begin
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'Packets hold up to 65507 bytes, latency is up to 60 s and hops up to 255');
   if (FReconnectMilliseconds < MEDIA_RECONNECT_FOREVER) OR (FRetryDelayMilliseconds < 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'Reconnect times must not be negative');
+  if FFinishMilliseconds < MEDIA_FINISH_FOREVER then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'The time to finish must not be negative');
   if (FPassphrase <> '') AND ((Length(FPassphrase) < 10) OR (Length(FPassphrase) > 79)) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Network settings', 'An SRT passphrase needs 10 to 79 characters');
   if Pos(#0, FPassphrase + FStreamID + FLocalAddress) > 0 then

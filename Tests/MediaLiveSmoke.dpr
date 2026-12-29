@@ -53,12 +53,13 @@ type
     FFirst: UInt64;
     FLimit: Integer;
     FAgain: Boolean;
+    FCrawl: Boolean;
     FError: String;
     procedure Receive;
   protected
     procedure Execute; override;
   public
-    constructor Create(const AURL: String; AListen: Boolean; ALimit: Integer = 0; AAgain: Boolean = False);
+    constructor Create(const AURL: String; AListen: Boolean; ALimit: Integer = 0; AAgain: Boolean = False; ACrawl: Boolean = False);
     destructor Destroy; override;
     function Expired: Boolean;
     // Waits for the end and returns the received bytes.
@@ -114,12 +115,13 @@ begin
   Result:=Ord(TReceiver(AOpaque).Expired);
 end;
 
-constructor TReceiver.Create(const AURL: String; AListen: Boolean; ALimit: Integer; AAgain: Boolean);
+constructor TReceiver.Create(const AURL: String; AListen: Boolean; ALimit: Integer; AAgain, ACrawl: Boolean);
 begin
   FURL:=AURL;
   FListen:=AListen;
   FLimit:=ALimit;
   FAgain:=AAgain;
+  FCrawl:=ACrawl;
   FData:=TMemoryStream.Create;
   FOpened:=MediaClock;
   inherited Create(False);
@@ -174,6 +176,8 @@ begin
         av_dict_set(@Options, 'mode', 'listener', 0)
       else
         av_dict_set(@Options, 'listen', '1', 0);
+    if FCrawl then
+      av_dict_set(@Options, 'recv_buffer_size', '16384', 0);
     Count:=avio_open2(@Context, PAnsiChar(Name), AVIO_FLAG_READ, @Callback, @Options);
     av_dict_free(@Options);
     // As a caller, wait until the sender listens.
@@ -194,6 +198,9 @@ begin
         if FFirst = 0 then
           FFirst:=FLast;
         FData.WriteBuffer(Buffer, Count);
+        // Never stops, so that no timeout notices it.
+        if FCrawl then
+          Sleep(100);
       end;
     until (Count <= 0) OR ((FLimit > 0) AND (FData.Size >= FLimit));
   finally
@@ -898,6 +905,98 @@ begin
   SendAll(mecUnsupported, 'Unsuitable container');
 end;
 
+// A receiver that takes next to nothing must not hold up the end for long.
+procedure TestCrawlingDestination;
+const
+  PICTURES = 50;
+  PICTURE_BYTES = 200000;
+  LIMIT = 1500;
+var
+  Crawler, Receiver: TReceiver;
+  Targets: IMediaDestinations;
+  Address, Text: String;
+  Took: Int64;
+
+  procedure SendBulk;
+  var
+    Settings: TMediaMultiplexerSettings;
+    Network: TMediaNetworkSettings;
+    Format: IMediaTrackFormat;
+    Mux: IMediaMultiplexer;
+    Track: IMediaTrack;
+    Data: TBytes;
+    Finishing: UInt64;
+    I: Integer;
+  begin
+    Network:=TMediaNetworkSettings.Live;
+    Network.Destinations:=Targets;
+    Settings:=TMediaMultiplexerSettings.Create(mcfMPEGTS);
+    Settings.Network:=Network;
+    Format:=TMediaTrackFormats.Video('mpeg2video', 320, 240, TMediaRate.Create(25, 1), TMediaRate.Create(1, 25));
+    // Only the amount matters, nobody decodes this.
+    SetLength(Data, PICTURE_BYTES);
+    FillChar(Data[0], Length(Data), $55);
+    Mux:=TMediaMultiplexer.CreateURL('', Settings);
+    Track:=Mux.AddTrack(Format);
+    for I:=0 to PICTURES - 1 do
+      Track.SubmitPacket(TMediaPackets.Create(Format, Data, TMediaOptionalInt64.Create(I), TMediaOptionalInt64.Create(I), 1, True));
+    Finishing:=MediaClock;
+    Text:='';
+    try
+      Mux.Finish;
+    except
+      on E: EFFmpegMediaError do
+      begin
+        Text:=E.Message;
+        Check(E.Category = mecInputOutput, 'Crawling receiver: wrong category, ' + E.Message);
+      end;
+    end;
+    Took:=MediaClock - Finishing;
+    Report('crawling receiver: finished after ' + IntToStr(Took) + ' ms ' + Text);
+    Check((Took >= LIMIT - 200) AND (Took < LIMIT + 1500), 'The time to finish is not kept');
+    CheckState(Targets, 0, mdsFailed);
+    Check(Pos('too slow', Targets.ErrorTexts[0]) > 0, 'Crawling receiver: ' + Targets.ErrorTexts[0]);
+  end;
+
+  function Crawling: TMediaDestination;
+  var
+    Network: TMediaNetworkSettings;
+  begin
+    Address:=NextAddress('tcp');
+    Crawler:=TReceiver.Create(Address, True, 0, False, True);
+    Network:=TMediaNetworkSettings.Live;
+    Network.ReconnectMilliseconds:=MEDIA_RECONNECT_FOREVER;
+    Network.FinishMilliseconds:=LIMIT;
+    Result:=TMediaDestination.ToAddress(Address, Network);
+  end;
+
+begin
+  Crawler:=nil;
+  Receiver:=nil;
+  try
+    Targets:=TMediaDestinations.Create([Crawling]);
+    Sleep(400);
+    SendBulk;
+    Check(Pos('too slow', Text) > 0, 'Without another destination this is an error');
+    FreeAndNil(Crawler);
+
+    Address:=NextAddress('tcp');
+    Receiver:=TReceiver.Create(Address, True);
+    Targets:=TMediaDestinations.Create([Crawling, TMediaDestination.ToAddress(Receiver.FURL), TMediaDestination.ToFile(Directory.FileName('bulk.ts'))]);
+    Sleep(400);
+    SendBulk;
+    Check(Text = '', 'The others were sent: ' + Text);
+    CheckState(Targets, 1, mdsFinished);
+    CheckState(Targets, 2, mdsFinished);
+    Receiver.Complete(Directory.FileName('received.ts'));
+    Check(Receiver.FData.Size > Int64(PICTURES) * PICTURE_BYTES, 'The fast receiver lacks data');
+    Check(CountPackets(Directory.FileName('bulk.ts'), mkVideo) > 0, 'The recording is damaged');
+  finally
+    Crawler.Free;
+    Receiver.Free;
+  end;
+end;
+
 procedure TestEncodedDestinations;
 var
   Receiver: TReceiver;
@@ -926,12 +1025,12 @@ end;
 
 procedure RunTogether;
 const
-  TESTS: Array[0..18] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
+  TESTS: Array[0..19] of TTestProcedure = (TestUDP, TestRTMP, TestFast, TestEncryptedSRT, TestListeningSRT, TestRTP, TestRemux,
     TestMultiplexer, TestEncoded, TestReconnectTCP, TestReconnectRTMP,
     TestReconnectSRT, TestReconnectConstant, TestReconnectWaiting, TestDestinations, TestDestinationReconnect,
-    TestDestinationFailures, TestEncodedDestinations, TestMultiplexerDestinations);
+    TestDestinationFailures, TestEncodedDestinations, TestMultiplexerDestinations, TestCrawlingDestination);
 var
-  Threads: Array[0..18] of TTestThread;
+  Threads: Array[0..19] of TTestThread;
   Error: String;
   I: Integer;
 begin

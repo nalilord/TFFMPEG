@@ -453,6 +453,13 @@ no address answers at the start. `Targets.States` and `Targets.ErrorTexts` tell 
 one is doing, also from other threads and afterwards. Recordings are kept if you cancel.
 Every container must hold the codecs, otherwise the files are encoded.
 
+A receiver that is too slow misses pictures, and at the end it has 15 seconds to take
+what is still waiting. After that it is left out as well; `Network.FinishMilliseconds`
+sets another time per address, and `MEDIA_FINISH_FOREVER` waits until you cancel.
+
+All files are examined before the first one is sent, which takes some seconds with
+hundreds of them. A playlist opens them as it goes.
+
 `TMediaMultiplexerSettings.Network` does the same for your own tracks with
 `CreateURL`, where `Connected` tells the current state, and the `Network` property of the remux and writer settings makes their
 destination an address; `Network.Destinations` sends to several there too. Set `Network.LiveSource` for sources that are live

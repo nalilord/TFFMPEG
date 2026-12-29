@@ -57,7 +57,8 @@ const
   // Samples until this part of the run count as warming up.
   WARMUP = 0.25;
   MEMORY_ALLOWANCE = 24 * 1024 * 1024;
-  HANDLE_ALLOWANCE = 40;
+  // A connected receiver takes about 75, and not all are there at any time.
+  HANDLE_ALLOWANCE = 100;
   // Where the 33-bit clock of MPEG-TS starts again.
   WRAP_SECONDS = 95443;
 
@@ -121,6 +122,7 @@ type
     FSkips: Integer;
     FReturns: Integer;
     FSentSeconds: Double;
+    FBegan: UInt64;
     FProcessed: TMediaTime;
     procedure Progress(const AProgress: TMediaProgress);
     procedure Message(const AMessage: TMediaMessage);
@@ -508,6 +510,8 @@ end;
 
 procedure TLiveWork.Progress(const AProgress: TMediaProgress);
 begin
+  if (FBegan = 0) AND AProgress.ProcessedTime.Valid AND (AProgress.ProcessedTime.Microseconds > 0) then
+    FBegan:=Clock - UInt64(AProgress.ProcessedTime.Microseconds DIV 1000);
   FProcessed:=AProgress.ProcessedTime;
 end;
 
@@ -526,6 +530,7 @@ var
   Events: TMediaEvents;
   I: Integer;
   Started: UInt64;
+  Before, Sending: Double;
 begin
   SetLength(Parts, Max(1, Round((FDeadline - Clock) / 1000 / CLIP_SECONDS)));
   for I:=0 to High(Parts) do
@@ -537,7 +542,13 @@ begin
     Events.NativeMessages:=False;
     Started:=Clock;
     TMediaLive.SendTo(Parts, FTargets, TMediaLive.DefaultSettings, Progress, FCancel.Token, Events);
-    Expect(Abs((Clock - Started) / 1000 - FSentSeconds) < 20, Format('Sending took %.1f s instead of %.1f s', [(Clock - Started) / 1000, FSentSeconds]));
+    Before:=(FBegan - Started) / 1000;
+    Sending:=(Clock - FBegan) / 1000;
+    WriteLn(Format('began after %.1f s, took %.1f s for %.1f s', [Before, Sending, FSentSeconds]));
+    // Every file is examined first.
+    Expect(Before < 10 + Length(Parts) * 0.05, Format('Sending began only after %.1f s', [Before]));
+    // The slow receiver gets 15 seconds for the rest.
+    Expect((Sending > FSentSeconds - 2) AND (Sending < FSentSeconds + 18), Format('Sending took %.1f s instead of %.1f s', [Sending, FSentSeconds]));
   finally
     Events.Free;
   end;

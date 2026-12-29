@@ -69,6 +69,7 @@ const
   POLL_MILLISECONDS = 5;
   // Once the first address answers, the others get this long to answer as well.
   START_MILLISECONDS = 2000;
+  FINISH_MILLISECONDS = 15000;
 
 type
   TDestinationList = class(TInterfacedObject, IMediaDestinations, IMediaDestinationReport)
@@ -123,6 +124,7 @@ type
     FSkipped: Boolean;
     FFinishing: Boolean;
     FAbandoned: Boolean;
+    FGivenUp: Boolean;
     FAttempted: Boolean;
     FOnline: Boolean;
     FOver: Boolean;
@@ -146,6 +148,8 @@ type
     function Put(APacket: PAVPacket; AStreamIndex: Integer): Boolean;
     procedure Finish;
     procedure Abandon;
+    // Ends an address that takes too long to finish.
+    procedure LimitFinish(AStarted: UInt64);
   end;
 
   TDestinationSplitter = class(TOutputSplitter)
@@ -653,9 +657,13 @@ begin
       on E: Exception do
       begin
         FErrorText:=E.Message;
-        if FFinishing AND (E IS EMediaCancelled) then
-          FErrorText:='The connection was not established before the end';
         FCategory:=mecInputOutput;
+        if FFinishing AND NOT FAbandoned AND (E IS EMediaCancelled) then
+        begin
+          FErrorText:='The connection was not established before the end';
+          if FGivenUp AND FOnline then
+            FErrorText:='The receiver was too slow to take the rest at the end';
+        end else
         if E IS EFFmpegMediaError then
           FCategory:=EFFmpegMediaError(E).Category;
         if (E IS EFFmpegMediaError) AND (EFFmpegMediaError(E).NativeCode = AVERROR_OPTION_NOT_FOUND) then
@@ -692,6 +700,22 @@ begin
   FLock.Release;
   FSource.Cancel;
   FFilled.SetEvent;
+end;
+
+procedure TDestinationBranch.LimitFinish(AStarted: UInt64);
+var
+  Limit: Int64;
+begin
+  Limit:=FItem.Network.FinishMilliseconds;
+  // Without a schedule nothing may be left out, so the sender waits.
+  if FGivenUp OR FOver OR FItem.IsFile OR (Limit < 0) OR NOT FOwner.FRealtime then
+    Exit;
+  if Limit = 0 then
+    Limit:=FINISH_MILLISECONDS;
+  if Int64(MediaClock - AStarted) < Limit + FPacer.Linger then
+    Exit;
+  FGivenUp:=True;
+  FSource.Cancel;
 end;
 
 constructor TDestinationSplitter.Create(AOperation: TMediaOperation; ATimeoutMilliseconds: Cardinal; const ASettings: TMediaNetworkSettings);
@@ -830,7 +854,9 @@ procedure TDestinationSplitter.Finish;
 var
   I: Integer;
   Done, Succeeded: Boolean;
+  Started: UInt64;
 begin
+  Started:=MediaClock;
   for I:=0 to Length(FBranches) - 1 do
     FBranches[I].Finish;
   repeat
@@ -838,6 +864,7 @@ begin
     Succeeded:=False;
     for I:=0 to Length(FBranches) - 1 do
     begin
+      FBranches[I].LimitFinish(Started);
       Done:=Done AND FBranches[I].FOver;
       Succeeded:=Succeeded OR FBranches[I].FSucceeded;
     end;
