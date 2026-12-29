@@ -53,6 +53,11 @@ type
     FColor: TMediaNativeColor;
     FPacket: PAVPacket;
     FVideoFrames: Int64;
+    FDirectVideo: Boolean;
+    FLogLevelOffset: Integer;
+    FWritingPicture: Boolean;
+    FPicture: PAVFrame;
+    FPictureLayout: TMediaPicturePlanes;
     FIntraFrames: TMediaFrameIndices;
     FNextIntraFrame: Integer;
     FKeyframeWanted: Boolean;
@@ -80,6 +85,8 @@ type
     procedure ConfigureVideo;
     function VideoOptions: TMediaOptions;
     procedure RestoreDuration;
+    procedure EncodePicture(AFrame: PAVFrame; APTS, ADuration: Int64);
+    function CanChangeBitRate(ABitRate: Int64): Boolean;
     procedure ConfigureAudio;
     procedure OpenEncoder(const AOptions: TMediaOptions);
     function ReceivePackets(out ADone: Boolean): Integer;
@@ -94,7 +101,7 @@ type
     function GetAudioStarted: Boolean;
   public
     constructor CreateVideo(const ASettings: TMediaVideoEncoding; ATiming: TMediaWriterTiming; AGlobalHeader: Boolean;
-      AOperation: TMediaOperation; AOnPacket: TNativePacketEvent);
+      AOperation: TMediaOperation; AOnPacket: TNativePacketEvent; ADirectVideo: Boolean = False; ALogLevelOffset: Integer = 0);
     constructor CreateAudio(const ASettings: TMediaAudioEncoding; ATiming: TMediaWriterTiming; AGlobalHeader: Boolean;
       AOperation: TMediaOperation; AOnPacket: TNativePacketEvent);
     destructor Destroy; override;
@@ -104,6 +111,9 @@ type
     procedure SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);
     // In the encoder's time base.
     procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; ATicks, ADuration: Int64);
+    function PictureFormat: TMediaPixelFormat;
+    procedure SubmitPicture(AFill: TMediaFillPicture; AUserData: Pointer; ATicks, ADuration: Int64);
+    function ChangeRateLimits(ABitRate, AMaxBitRate: Int64; ABufferBits: Integer): Boolean;
     procedure RequestKeyframe;
     function ChangeBitRate(ABitRate: Int64): Boolean;
     procedure SubmitAudio(const ABuffer: IMediaAudioBuffer);
@@ -272,9 +282,11 @@ begin
 end;
 
 constructor TMediaEncoderCore.CreateVideo(const ASettings: TMediaVideoEncoding; ATiming: TMediaWriterTiming; AGlobalHeader: Boolean;
-  AOperation: TMediaOperation; AOnPacket: TNativePacketEvent);
+  AOperation: TMediaOperation; AOnPacket: TNativePacketEvent; ADirectVideo: Boolean; ALogLevelOffset: Integer);
 begin
   CreateCore(mkVideo, ATiming, AGlobalHeader, AOperation, AOnPacket);
+  FDirectVideo:=ADirectVideo;
+  FLogLevelOffset:=ALogLevelOffset;
   FVideo:=ASettings;
   FIntraFrames:=ASettings.IntraFrames;
   ConfigureVideo;
@@ -299,6 +311,7 @@ begin
     Guard.Leave;
   end;
   av_packet_free(@FPacket);
+  av_frame_free(@FPicture);
   av_frame_free(@FPendingSound);
   FScaler.Free;
   swr_free(@FResampler);
@@ -651,7 +664,10 @@ begin
   end;
   Context.framerate.num:=FVideo.FrameRate.Numerator;
   Context.framerate.den:=FVideo.FrameRate.Denominator;
-  Context.sample_aspect_ratio.num:=1;
+  Context.log_level_offset:=FLogLevelOffset;
+  // A raw stream may leave the aspect ratio unspecified.
+  if NOT FDirectVideo then
+    Context.sample_aspect_ratio.num:=1;
   Context.sample_aspect_ratio.den:=1;
   if FVideo.PixelAspect.Known then
   begin
@@ -659,7 +675,7 @@ begin
     Context.sample_aspect_ratio.den:=FVideo.PixelAspect.Denominator;
   end;
   Context.bit_rate:=FVideo.BitRate;
-  if FVideo.BitRate = 0 then
+  if (FVideo.BitRate = 0) AND NOT (FDirectVideo AND HasOption(FVideo.Options, 'qp')) then
     Context.bit_rate:=DefaultVideoBitRate(FEncoderName, FVideo.Width, FVideo.Height, FVideo.FrameRate);
   if FVideo.Quality <> mvqBitRate then
     // A remaining bitrate would cap or override constant quality.
@@ -706,7 +722,7 @@ begin
     Context.max_b_frames:=FVideo.BFrames;
   if FVideo.KeyframeInterval > 0 then
     Context.gop_size:=FVideo.KeyframeInterval;
-  if FTiming = mwtPreserve then
+  if (FTiming = mwtPreserve) AND NOT FDirectVideo then
     // Arbitrary VFR intervals plus reorder delay can shorten MP4's decode-time
     // duration even when its composition end is correct. Use the encoder's
     // no-reorder mode; never repair this by manufacturing packet DTS.
@@ -714,7 +730,7 @@ begin
   OpenEncoder(VideoOptions);
   if (Context.width <> FVideo.Width) OR (Context.height <> FVideo.Height) OR (Context.pix_fmt <> FPixelFormat) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Configure video', 'Encoder changed the fixed video dimensions/pixel format');
-  if (FTiming = mwtPreserve) AND ((Context.max_b_frames > 0) OR (Context.has_b_frames > 0)) then
+  if (FTiming = mwtPreserve) AND NOT FDirectVideo AND ((Context.max_b_frames > 0) OR (Context.has_b_frames > 0)) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Configure timed video', 'Timestamp-preserving video requires an encoder configured without B-frame reordering');
 end;
 
@@ -917,7 +933,7 @@ begin
   FKeyframeWanted:=True;
 end;
 
-function TMediaEncoderCore.ChangeBitRate(ABitRate: Int64): Boolean;
+function TMediaEncoderCore.CanChangeBitRate(ABitRate: Int64): Boolean;
 var
   Context: PAVCodecContext;
 begin
@@ -932,6 +948,32 @@ begin
   if NOT Result OR (Context.bit_rate <= 0) OR (FVideo.Quality <> mvqBitRate) OR HasOption(FVideo.Options, 'crf') OR
     HasOption(FVideo.Options, 'qp') OR HasOption(FVideo.Options, 'cq') then
     Exit(False);
+end;
+
+function TMediaEncoderCore.ChangeRateLimits(ABitRate, AMaxBitRate: Int64; ABufferBits: Integer): Boolean;
+var
+  Context: PAVCodecContext;
+begin
+  if (AMaxBitRate < ABitRate) OR (AMaxBitRate > 1000000000) OR (ABufferBits < 1) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Change rate limits', 'Peak rate and positive buffer size are required');
+  Result:=CanChangeBitRate(ABitRate);
+  // With HRD the buffer model has already been signalled in the stream.
+  if NOT Result OR ((FEncoderName = 'libx264') AND HasOption(FVideo.Options, 'nal-hrd')) then
+    Exit(False);
+  Context:=FEncoder.CodecContext;
+  Context.rc_max_rate:=AMaxBitRate;
+  Context.rc_buffer_size:=ABufferBits;
+  Context.bit_rate:=ABitRate;
+end;
+
+function TMediaEncoderCore.ChangeBitRate(ABitRate: Int64): Boolean;
+var
+  Context: PAVCodecContext;
+begin
+  Result:=CanChangeBitRate(ABitRate);
+  if NOT Result then
+    Exit;
+  Context:=FEncoder.CodecContext;
   Context.rc_max_rate:=av_rescale(Context.rc_max_rate, ABitRate, Context.bit_rate);
   Context.rc_buffer_size:=Min(av_rescale(Context.rc_buffer_size, ABitRate, Context.bit_rate), High(Integer));
   Context.bit_rate:=ABitRate;
@@ -1030,11 +1072,100 @@ begin
   CheckNative(Code, mecEncode, 'Convert video');
 end;
 
+function TMediaEncoderCore.PictureFormat: TMediaPixelFormat;
+begin
+  Result:=PublicPixelFormat(FPixelFormat);
+end;
+
+procedure TMediaEncoderCore.SubmitPicture(AFill: TMediaFillPicture; AUserData: Pointer; ATicks, ADuration: Int64);
+var
+  I: Integer;
+  Layout: TMediaPicturePlanes;
+begin
+  if FWritingPicture then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Submit picture', 'A picture is being written');
+  if NOT Assigned(AFill) OR (ATicks = Low(Int64)) OR (ADuration < 0) OR (ATicks > High(Int64) - ADuration) OR
+    ((FVideoFrames > 0) AND (ATicks <= FLastVideoPTS)) OR (FVideoFrames = High(Int64)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit picture', 'A writer, increasing timestamps and a nonnegative duration are required');
+  FOperation.RestartTimeout;
+  FOperation.Check('Submit picture');
+  if NOT Assigned(FPicture) then
+  begin
+    FPictureLayout:=DescribePlanes(FPixelFormat, FVideo.Width, FVideo.Height);
+    FPicture:=av_frame_alloc;
+    if NOT Assigned(FPicture) then
+      raise EFFmpegMediaError.Create(mecEncode, 'Submit picture', 'Cannot allocate frame');
+  end;
+  // Reuse storage when the codec has finished reading it. Otherwise obtain
+  // fresh planes without copying the previous contents.
+  if av_frame_is_writable(FPicture) <= 0 then
+  begin
+    av_frame_unref(FPicture);
+    FPicture.format:=Ord(FPixelFormat);
+    FPicture.width:=FVideo.Width;
+    FPicture.height:=FVideo.Height;
+    CheckNative(av_frame_get_buffer(FPicture, 0), mecEncode, 'Allocate picture');
+  end;
+  Layout:=FPictureLayout;
+  for I:=0 to Layout.Count - 1 do
+  begin
+    Layout.Planes[I].Data:=FPicture.data[I];
+    Layout.Planes[I].Stride:=FPicture.linesize[I];
+  end;
+  FWritingPicture:=True;
+  try
+    AFill(Layout, AUserData);
+  finally
+    FWritingPicture:=False;
+  end;
+  try
+    EncodePicture(FPicture, ATicks, ADuration);
+  except
+    FFailed:=True;
+    raise;
+  end;
+end;
+
+procedure TMediaEncoderCore.EncodePicture(AFrame: PAVFrame; APTS, ADuration: Int64);
+var
+  ForceIntra: Boolean;
+begin
+  if AFrame = FPicture then
+    AFrame.flags:=0;
+  AFrame.pts:=APTS;
+  AFrame.duration:=ADuration;
+  TagFrame(AFrame, FColor);
+  AFrame.flags:=AFrame.flags AND NOT (AV_FRAME_FLAG_INTERLACED OR AV_FRAME_FLAG_TOP_FIELD_FIRST);
+  if FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst] then
+    AFrame.flags:=AFrame.flags OR AV_FRAME_FLAG_INTERLACED;
+  if FVideo.Scan = mscTopFieldFirst then
+    AFrame.flags:=AFrame.flags OR AV_FRAME_FLAG_TOP_FIELD_FIRST;
+  ForceIntra:=False;
+  if FNextIntraFrame < Length(FIntraFrames) then
+    ForceIntra:=FIntraFrames[FNextIntraFrame] = FVideoFrames;
+  AFrame.pict_type:=AV_PICTURE_TYPE_NONE;
+  if ForceIntra OR FKeyframeWanted then
+    AFrame.pict_type:=AV_PICTURE_TYPE_I;
+  if FKeyframeWanted then
+    AFrame.flags:=AFrame.flags OR AV_FRAME_FLAG_KEY;
+  if ADuration > 0 then
+  begin
+    SetLength(FVideoIntervals, Length(FVideoIntervals) + 1);
+    FVideoIntervals[High(FVideoIntervals)].PTS:=APTS;
+    FVideoIntervals[High(FVideoIntervals)].Duration:=ADuration;
+  end;
+  SendFrame(AFrame);
+  FKeyframeWanted:=False;
+  if ForceIntra then
+    Inc(FNextIntraFrame);
+  FLastVideoPTS:=APTS;
+  Inc(FVideoFrames);
+end;
+
 procedure TMediaEncoderCore.SubmitVideo(const AFrame: IMediaVideoFrame; APTS, ADuration: Int64);
 var
   Source, Converted: PAVFrame;
   Backing: TBytes;
-  ForceIntra: Boolean;
 begin
   if (FKind <> mkVideo) OR NOT Assigned(AFrame) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Submit video', 'Video stream and frame are required');
@@ -1052,31 +1183,7 @@ begin
         FOnStart;
       Source:=ReferenceVideo(AFrame, Backing);
       Converted:=PrepareVideo(Source);
-      Converted.pts:=APTS;
-      Converted.duration:=ADuration;
-      TagFrame(Converted, FColor);
-      Converted.flags:=Converted.flags AND NOT (AV_FRAME_FLAG_INTERLACED OR AV_FRAME_FLAG_TOP_FIELD_FIRST);
-      if FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst] then
-        Converted.flags:=Converted.flags OR AV_FRAME_FLAG_INTERLACED;
-      if FVideo.Scan = mscTopFieldFirst then
-        Converted.flags:=Converted.flags OR AV_FRAME_FLAG_TOP_FIELD_FIRST;
-      ForceIntra:=False;
-      if FNextIntraFrame < Length(FIntraFrames) then
-        ForceIntra:=FIntraFrames[FNextIntraFrame] = FVideoFrames;
-      Converted.pict_type:=AV_PICTURE_TYPE_NONE;
-      if ForceIntra OR FKeyframeWanted then
-        Converted.pict_type:=AV_PICTURE_TYPE_I;
-      if FKeyframeWanted then
-        Converted.flags:=Converted.flags OR AV_FRAME_FLAG_KEY;
-      SetLength(FVideoIntervals, Length(FVideoIntervals) + 1);
-      FVideoIntervals[High(FVideoIntervals)].PTS:=APTS;
-      FVideoIntervals[High(FVideoIntervals)].Duration:=ADuration;
-      SendFrame(Converted);
-      FKeyframeWanted:=False;
-      if ForceIntra then
-        Inc(FNextIntraFrame);
-      FLastVideoPTS:=APTS;
-      Inc(FVideoFrames);
+      EncodePicture(Converted, APTS, ADuration);
     except
       FFailed:=True;
       raise;

@@ -67,6 +67,8 @@ type
     class function HEVC(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
     class function AV1(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
     class function VP9(AWidth, AHeight: Integer; const AFrameRate: TMediaRate): TMediaVideoEncoding; static;
+    // A standalone encoder takes its cadence from the codec and the caller.
+    procedure ValidatePictureInput;
     property Enabled: Boolean read FEnabled write FEnabled;
     property EncoderName: String read FEncoderName write FEncoderName;
     property Width: Integer read FWidth write FWidth;
@@ -509,6 +511,51 @@ begin
   FMetadata:=Copy(AValue);
 end;
 
+procedure ValidateVideoSettings(const FVideo: TMediaVideoEncoding; FTiming: TMediaWriterTiming; AForWriter: Boolean);
+var
+  I: Integer;
+begin
+  ValidateName(FVideo.EncoderName, 'Video encoder');
+  if (FVideo.Width < 2) OR (FVideo.Height < 2) OR (Int64(FVideo.Width) * FVideo.Height > MEDIA_MAX_PIXELS) OR
+    ((FVideo.Width MOD 2) <> 0) OR ((FVideo.Height MOD 2) <> 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'YUV420 output requires positive even dimensions within 64 million pixels');
+  if NOT FVideo.FrameRate.Known OR (AForWriter AND (FVideo.FrameRate.Value > 240)) OR
+    ((FVideo.Quality = mvqBitRate) AND ((FVideo.BitRate < 0) OR (FVideo.BitRate > 1000000000))) then
+  begin
+    if AForWriter then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate up to 1000000000 bits/s');
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Picture settings', 'A known rate and bitrate up to 1000000000 bits/s are required');
+  end;
+  if (FVideo.Quality < Low(TMediaVideoQuality)) OR (FVideo.Quality > High(TMediaVideoQuality)) OR
+    (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) OR
+    (FVideo.KeyframeInterval < 0) OR (FVideo.BFrames < MEDIA_NO_BFRAMES) OR (FVideo.BFrames > 16) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level, at most 64 threads, a nonnegative keyframe interval and at most 16 B-frames');
+  if (FVideo.Scan < Low(TMediaScan)) OR (FVideo.Scan > High(TMediaScan)) OR
+    ((FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst]) AND ((FVideo.Height MOD 4) <> 0)) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Interlaced video requires a height that is a multiple of 4');
+  if FVideo.TimeBase.Known AND ((FTiming <> mwtPreserve) OR (FVideo.TimeBase.Numerator < 1) OR (AForWriter AND (FVideo.TimeBase.Value > 1))) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'A time base of at most one second belongs to preserved timing');
+  if RGBPixelBytes(FVideo.PixelFormat) > 0 then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video is encoded in a YUV pixel format');
+  NativeColor(FVideo.Color);
+  ValidateOptions(FVideo.Options, mosEncoder);
+  for I:=0 to Length(FVideo.FIntraFrames) - 1 do
+  begin
+    if FVideo.FIntraFrames[I] < 0 then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices must be nonnegative');
+    if I > 0 then
+      if FVideo.FIntraFrames[I] <= FVideo.FIntraFrames[I - 1] then
+        raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices must be sorted and distinct');
+  end;
+end;
+
+procedure TMediaVideoEncoding.ValidatePictureInput;
+begin
+  if NOT Enabled then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Picture settings', 'Enable the video stream');
+  ValidateVideoSettings(Self, mwtPreserve, False);
+end;
+
 procedure TMediaWriterSettings.Validate;
 var
   I, J: Integer;
@@ -520,36 +567,7 @@ begin
   if NOT FVideo.Enabled AND NOT FAudio.Enabled then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Enable at least one stream');
   if FVideo.Enabled then
-  begin
-    ValidateName(FVideo.EncoderName, 'Video encoder');
-    if (FVideo.Width < 2) OR (FVideo.Height < 2) OR (Int64(FVideo.Width) * FVideo.Height > MEDIA_MAX_PIXELS) OR
-      ((FVideo.Width MOD 2) <> 0) OR ((FVideo.Height MOD 2) <> 0) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'YUV420 output requires positive even dimensions within 64 million pixels');
-    if NOT FVideo.FrameRate.Known OR (FVideo.FrameRate.Value > 240) OR
-      ((FVideo.Quality = mvqBitRate) AND ((FVideo.BitRate < 0) OR (FVideo.BitRate > 1000000000))) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known rate up to 240 fps and bitrate up to 1000000000 bits/s');
-    if (FVideo.Quality < Low(TMediaVideoQuality)) OR (FVideo.Quality > High(TMediaVideoQuality)) OR
-      (FVideo.Threads < MEDIA_AUTO_THREADS) OR (FVideo.Threads > 64) OR
-      (FVideo.KeyframeInterval < 0) OR (FVideo.BFrames < MEDIA_NO_BFRAMES) OR (FVideo.BFrames > 16) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video requires a known quality level, at most 64 threads, a nonnegative keyframe interval and at most 16 B-frames');
-    if (FVideo.Scan < Low(TMediaScan)) OR (FVideo.Scan > High(TMediaScan)) OR
-      ((FVideo.Scan IN [mscTopFieldFirst, mscBottomFieldFirst]) AND ((FVideo.Height MOD 4) <> 0)) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Interlaced video requires a height that is a multiple of 4');
-    if FVideo.TimeBase.Known AND ((FTiming <> mwtPreserve) OR (FVideo.TimeBase.Numerator < 1) OR (FVideo.TimeBase.Value > 1)) then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'A time base of at most one second belongs to preserved timing');
-    if RGBPixelBytes(FVideo.PixelFormat) > 0 then
-      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Video is encoded in a YUV pixel format');
-    NativeColor(FVideo.Color);
-    ValidateOptions(FVideo.Options, mosEncoder);
-    for I:=0 to Length(FVideo.FIntraFrames) - 1 do
-    begin
-      if FVideo.FIntraFrames[I] < 0 then
-        raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices must be nonnegative');
-      if I > 0 then
-        if FVideo.FIntraFrames[I] <= FVideo.FIntraFrames[I - 1] then
-          raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices must be sorted and distinct');
-    end;
-  end;
+    ValidateVideoSettings(FVideo, FTiming, True);
   if NOT FVideo.Enabled AND (Length(FVideo.FIntraFrames) <> 0) then
     raise EFFmpegMediaError.Create(mecInvalidSettings, 'Writer settings', 'Intra-frame indices require an enabled video stream');
   if FAudio.Enabled then

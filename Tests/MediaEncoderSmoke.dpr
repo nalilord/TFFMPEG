@@ -22,6 +22,7 @@ uses
   TFFmpeg.Media.Writer,
   TFFmpeg.Media.Packets,
   TFFmpeg.Media.Encoder,
+  TFFmpeg.Media.Decoder,
   MediaTestSupport;
 
 type
@@ -32,6 +33,7 @@ type
   public
     procedure SubmitPacket(const APacket: IMediaPacket);
     procedure EndPackets;
+    procedure Fill(const ADestination: TMediaPicturePlanes; AUserData: Pointer);
     property Ended: Boolean read FEnded;
     property Count: Integer read FCount;
   end;
@@ -163,6 +165,150 @@ begin
     Count:=EncodePictures(Encoder, 128, 96, 30, nil);
     Check(Count = 30, NAMES[Codec] + ': packets ' + IntToStr(Count));
   end;
+end;
+
+procedure TCollector.Fill(const ADestination: TMediaPicturePlanes; AUserData: Pointer);
+var
+  I, Row: Integer;
+  Value: Byte;
+  Data: PByte;
+begin
+  if NOT Assigned(AUserData) then
+    raise EAbort.Create('Abandon picture');
+  Check((ADestination.Width = 128) AND (ADestination.Height = 96), 'Destination dimensions');
+  for I:=0 to ADestination.Count - 1 do
+  begin
+    Value:=128;
+    if I = 0 then
+      Value:=24 + 8 * PInteger(AUserData)^;
+    Data:=ADestination.Planes[I].Data;
+    for Row:=0 to ADestination.Planes[I].Rows - 1 do
+    begin
+      FillChar(Data^, ADestination.Planes[I].RowBytes, Value);
+      Inc(Data, ADestination.Planes[I].Stride);
+    end;
+  end;
+end;
+
+procedure TestPictures(ACodec: TMediaVideoCodec);
+var
+  Video: TMediaVideoEncoding;
+  Encoder: IMediaPictureEncoder;
+  Decoder: IMediaVideoDecoder;
+  Packet: IMediaPacket;
+  Writer: TCollector;
+  Options: TMediaOptions;
+  I, Sent, Received, Failures: Integer;
+  Key, Reordered: Boolean;
+  LastDTS: Int64;
+
+  procedure ReadBack(AExpected: TMediaStepStatus);
+  var
+    Picture: IMediaPicture;
+    Step: TMediaStepStatus;
+  begin
+    repeat
+      Step:=Decoder.Receive(Picture);
+      if Step <> mssOutput then
+        Break;
+      Check(Picture.PresentationTicks.Value = Received * 40 - 80, 'Signed presentation order');
+      Check(Abs(Integer(PByte(Picture.Planes.Planes[0].Data)^) - (24 + 8 * Received)) <= 4, 'Retained picture was overwritten');
+      Inc(Received);
+    until False;
+    Check(Step = AExpected, 'Picture decoder progress');
+  end;
+
+  procedure Collect;
+  begin
+    while Encoder.Receive(Packet) do
+    begin
+      Check((Packet.Size > 0) AND (Packet.DurationTicks = 40), 'Picture bytes and duration');
+      Check(Packet.DecodeTicks.Value > LastDTS, 'Strict decode order');
+      LastDTS:=Packet.DecodeTicks.Value;
+      Reordered:=Reordered OR (Packet.PresentationTicks.Value <> Sent * 40 - 80);
+      if (Packet.PresentationTicks.Value = 400) AND Packet.Keyframe then
+        Key:=True;
+      Check(Decoder.Submit(Packet), 'Picture packet refused after draining');
+      Packet:=nil;
+      Inc(Sent);
+      ReadBack(mssNeedsInput);
+    end;
+  end;
+
+begin
+  Video:=TMediaVideoEncoding.Create(ACodec, 128, 96, TMediaRate.Create(25, 1));
+  if NOT TMediaCapabilities.HasEncoder(Video.EncoderName) then
+    Exit;
+  Video.FrameRate:=TMediaRate.Create(300, 1);
+  Video.ValidatePictureInput;
+  try
+    TMediaEncoder.CreateVideo(Video);
+    Check(False, 'File-oriented validation allowed a rate above 240');
+  except
+    on E: EFFmpegMediaError do
+      Check(E.Category = mecInvalidSettings, 'Expected rate validation');
+  end;
+  Video.FrameRate:=TMediaRate.Create(25, 1);
+  Video.TimeBase:=TMediaRate.Create(1, 1000);
+  Video.PixelFormat:=mpfYUV420P;
+  Video.BFrames:=2;
+  Video.Threads:=2;
+  Video.KeyframeInterval:=60;
+  if ACodec = mvcH264 then
+  begin
+    Video.Quality:=mvqBitRate;
+    Video.BitRate:=300000;
+    Video.PixelFormat:=mpfNV12;
+    SetLength(Options, 3);
+    Options[0]:=TMediaOption.Create(mosEncoder, 'maxrate', '450000');
+    Options[1]:=TMediaOption.Create(mosEncoder, 'bufsize', '500000');
+    Options[2]:=TMediaOption.Create(mosEncoder, 'x264-params', 'scenecut=0:b-adapt=0');
+    Video.Options:=Options;
+  end;
+  Encoder:=TMediaEncoder.CreateVideoFrames(Video, mchInPackets, 8);
+  Check((Encoder.InputFormat = Video.PixelFormat) AND (Encoder.ReorderDelay > 0), 'Picture layout and delay');
+  Decoder:=TMediaDecoder.CreateVideo(Encoder.Format);
+  Failures:=0;
+  Received:=0;
+  Sent:=0;
+  LastDTS:=Low(Int64);
+  Key:=False;
+  Reordered:=False;
+  Writer:=TCollector.Create;
+  try
+    try
+      Encoder.SubmitPicture(Writer.Fill, nil, -80, 40);
+    except
+      on E: EAbort do
+        Inc(Failures);
+    end;
+    for I:=0 to 23 do
+    begin
+      if I = 12 then
+      begin
+        Check(Encoder.ChangeRateLimits(350000, 490000, 570000) = (ACodec = mvcH264), 'Live rate limits');
+        Encoder.RequestKeyframe;
+      end;
+      Encoder.SubmitPicture(Writer.Fill, @I, I * 40 - 80, 40);
+      if I = 0 then
+        try
+          Encoder.SubmitPicture(Writer.Fill, @I, -80, 40);
+        except
+          on E: EFFmpegMediaError do
+            Inc(Failures);
+        end;
+      // Exercise more than one queued packet as well as pull per picture.
+      if I >= 16 then
+        Collect;
+    end;
+    Encoder.Finish;
+    Collect;
+  finally
+    Writer.Free;
+  end;
+  Decoder.Finish;
+  ReadBack(mssEnd);
+  Check((Sent = 24) AND (Received = 24) AND Reordered AND Key AND (Failures = 2), 'Direct picture order, keyframe, errors and drain');
 end;
 
 procedure TestAudioCodecs;
@@ -460,6 +606,8 @@ begin
   Directory:=TMediaTestDirectory.Create;
   try
     TestVideoCodecs;
+    TestPictures(mvcMPEG4);
+    TestPictures(mvcH264);
     TestAudioCodecs;
     TestAudioPlanes;
     TestRawStream(Directory);

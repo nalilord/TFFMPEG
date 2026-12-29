@@ -54,6 +54,21 @@ type
     procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
   end;
 
+  IMediaPictureEncoder = interface(IMediaVideoEncoder)
+    ['{E8D47E19-EA30-4F86-88E5-4A77B5EC62AD}']
+    function GetInputFormat: TMediaPixelFormat;
+    function GetReorderDelay: Integer;
+    // Fill one picture in encoder storage. Called once, synchronously. Do not
+    // retain plane addresses or call the encoder again from the callback.
+    // Use increasing signed ticks of Format.TimeBase. Zero duration is unknown.
+    procedure SubmitPicture(AFill: TMediaFillPicture; AUserData: Pointer; APresentationTicks, ADurationTicks: Int64);
+    // New rates in bits/s and buffer in bits. False if a reopen is needed.
+    function ChangeRateLimits(ABitRate, AMaxBitRate: Int64; ABufferBits: Integer): Boolean;
+    property InputFormat: TMediaPixelFormat read GetInputFormat;
+    // Number of pictures the codec may reorder. Lookahead is separate.
+    property ReorderDelay: Integer read GetReorderDelay;
+  end;
+
   IMediaAudioEncoder = interface(IMediaEncoder)
     ['{3669B91B-5944-41BC-8AA3-3D8AE72CBA20}']
     function GetInputFormat: TMediaAudioFormat;
@@ -75,6 +90,10 @@ type
     class function CreateVideo(ACodec: TMediaVideoCodec; AWidth, AHeight: Integer; const AFrameRate: TMediaRate): IMediaVideoEncoder; overload; static;
     class function CreateVideo(const ASettings: TMediaVideoEncoding; ATiming: TMediaWriterTiming = mwtGenerate;
       AHeaders: TMediaCodecHeaders = mchTrackFormat; const AToken: IMediaCancellationToken = nil): IMediaVideoEncoder; overload; static;
+    // A standalone stream may combine explicit signed ticks with B-frames.
+    // ALogLevelOffset changes the level of messages from this encoder only.
+    class function CreateVideoFrames(const ASettings: TMediaVideoEncoding; AHeaders: TMediaCodecHeaders = mchTrackFormat;
+      ALogLevelOffset: Integer = 0; const AToken: IMediaCancellationToken = nil): IMediaPictureEncoder; static;
     class function CreateAudio(ACodec: TMediaAudioCodec; ASampleRate: Integer = 48000; AChannels: Integer = 2;
       ABitRate: Int64 = 0): IMediaEncoder; overload; static;
     class function CreateAudio(const ASettings: TMediaAudioEncoding; ATiming: TMediaWriterTiming = mwtGenerate;
@@ -112,6 +131,7 @@ type
     FCore: TMediaEncoderCore;
     FFormat: IMediaTrackFormat;
     FSink: IMediaPacketSink;
+    FFirstPacket: IMediaPacket;
     FQueue: Array of IMediaPacket;
     FQueueStart: Integer;
     FQueuedBytes: Int64;
@@ -135,6 +155,14 @@ type
     procedure RequestKeyframe;
     function ChangeBitRate(ABitRate: Int64): Boolean;
     procedure SubmitVideoTicks(const AFrame: IMediaVideoFrame; APresentationTicks, ADurationTicks: Int64);
+  end;
+
+  TMediaPictureEncoderSession = class(TMediaEncoderSession, IMediaPictureEncoder)
+  public
+    function GetInputFormat: TMediaPixelFormat;
+    function GetReorderDelay: Integer;
+    procedure SubmitPicture(AFill: TMediaFillPicture; AUserData: Pointer; APresentationTicks, ADurationTicks: Int64);
+    function ChangeRateLimits(ABitRate, AMaxBitRate: Int64; ABufferBits: Integer): Boolean;
   end;
 
   TMediaAudioEncoderSession = class(TMediaEncoderSession, IMediaAudioEncoder)
@@ -201,6 +229,12 @@ begin
   if FQueuedBytes + Packet.Size > MAX_QUEUED_BYTES then
     raise EFFmpegMediaError.Create(mecInvalidState, 'Queue packet', 'Unread packets exceed 256 MiB; call Receive after each submission');
   Inc(FQueuedBytes, Packet.Size);
+  // A pull after every input normally needs just this slot.
+  if NOT Assigned(FFirstPacket) AND (Length(FQueue) = 0) then
+  begin
+    FFirstPacket:=Packet;
+    Exit;
+  end;
   SetLength(FQueue, Length(FQueue) + 1);
   FQueue[High(FQueue)]:=Packet;
 end;
@@ -246,6 +280,28 @@ begin
   FCore.SubmitAudio(ABuffer);
 end;
 
+function TMediaPictureEncoderSession.GetInputFormat: TMediaPixelFormat;
+begin
+  Result:=FCore.PictureFormat;
+end;
+
+function TMediaPictureEncoderSession.GetReorderDelay: Integer;
+begin
+  Result:=FCore.Context.has_b_frames;
+end;
+
+procedure TMediaPictureEncoderSession.SubmitPicture(AFill: TMediaFillPicture; AUserData: Pointer; APresentationTicks, ADurationTicks: Int64);
+begin
+  RequireActive('Submit picture');
+  FCore.SubmitPicture(AFill, AUserData, APresentationTicks, ADurationTicks);
+end;
+
+function TMediaPictureEncoderSession.ChangeRateLimits(ABitRate, AMaxBitRate: Int64; ABufferBits: Integer): Boolean;
+begin
+  RequireActive('Change rate limits');
+  Result:=FCore.ChangeRateLimits(ABitRate, AMaxBitRate, ABufferBits);
+end;
+
 function TMediaAudioEncoderSession.GetInputFormat: TMediaAudioFormat;
 begin
   Result:=FCore.DirectInput;
@@ -270,6 +326,13 @@ end;
 function TMediaEncoderSession.Receive(out APacket: IMediaPacket): Boolean;
 begin
   APacket:=nil;
+  if Assigned(FFirstPacket) then
+  begin
+    APacket:=FFirstPacket;
+    FFirstPacket:=nil;
+    Dec(FQueuedBytes, APacket.Size);
+    Exit(True);
+  end;
   Result:=FQueueStart < Length(FQueue);
   if NOT Result then
     Exit;
@@ -355,6 +418,19 @@ begin
   Session:=TMediaEncoderSession.Create(AToken);
   Result:=Session;
   Session.FCore:=TMediaEncoderCore.CreateVideo(ASettings, ATiming, AHeaders = mchTrackFormat, Session.FOperation, Session.AcceptPacket);
+  Session.DescribeFormat;
+end;
+
+class function TMediaEncoder.CreateVideoFrames(const ASettings: TMediaVideoEncoding; AHeaders: TMediaCodecHeaders;
+  ALogLevelOffset: Integer; const AToken: IMediaCancellationToken): IMediaPictureEncoder;
+var
+  Session: TMediaPictureEncoderSession;
+begin
+  ASettings.ValidatePictureInput;
+  Session:=TMediaPictureEncoderSession.Create(AToken);
+  Result:=Session;
+  Session.FCore:=TMediaEncoderCore.CreateVideo(ASettings, mwtPreserve, AHeaders = mchTrackFormat, Session.FOperation, Session.AcceptPacket,
+    True, ALogLevelOffset);
   Session.DescribeFormat;
 end;
 

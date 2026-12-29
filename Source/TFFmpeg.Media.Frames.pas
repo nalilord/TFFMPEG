@@ -76,6 +76,9 @@ type
     function Size: Int64;
   end;
 
+  // Fill the active rows during this call. The destination owns all planes.
+  TMediaFillPicture = procedure(const ADestination: TMediaPicturePlanes; AUserData: Pointer) of object;
+
   // A picture that can be read in place. Every frame of this library is one.
   IMediaPicture = interface(IMediaVideoFrame)
     ['{5E1C7A94-3B62-4D0F-A8E7-2C9D6F14B083}']

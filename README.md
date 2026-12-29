@@ -672,6 +672,22 @@ Audio.Finish;
 Mux.Finish;                          // publishes the file
 ```
 
+To produce pixels in the final encoder storage, use
+`TMediaEncoder.CreateVideoFrames(Settings)`. Check `InputFormat` for the
+actual layout. `SubmitPicture(Fill, UserData, FirstTick, DurationTicks)`
+calls `Fill` once with writable `TMediaPicturePlanes`. Write every active
+row, respect each stride and let go of the pointers on return. A failed
+fill does not consume the timestamp. Never call back into the encoder
+from `Fill`. The encoder reuses memory only after the codec releases it.
+
+This standalone mode permits B-frames with signed, strictly increasing
+presentation ticks in `Format.TimeBase`. A duration of zero means unknown.
+`ReorderDelay` describes picture reordering, independently of lookahead.
+Receive packets in decode order and call `Finish` to drain. To update the
+peak rate and buffer along with the target, use `ChangeRateLimits`. Reopen
+when the implementation declines. Set `maxrate` and `bufsize` at open for
+libx264 and avoid fixed HRD signalling for a changing rate.
+
 For PCM already in the encoder layout, `TMediaEncoder.CreateAudioFrames`
 returns an `IMediaAudioEncoder`. Call `InputFormat.Planes(SampleCount)`,
 supply the plane addresses and call `SubmitAudioTicks(Planes, FirstSample)`.
