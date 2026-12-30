@@ -30,6 +30,8 @@ function TakePicture(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; AD
 function OpenPicture(const AFrame: IMediaVideoFrame): IMediaPicture;
 function BorrowPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
   const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
+function BorrowPictureTicks(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimeBase: TMediaRate; ATicks, ADurationTicks: Int64; AStreamIndex: Integer): IMediaPicture;
 function LayOutPlanes(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer; AData: Pointer; ARowAlignment: Integer): TMediaPicturePlanes;
 // Count, rows and bytes per row, without addresses and strides.
 function DescribePlanes(AFormat: TAVPixelFormat; AWidth, AHeight: Integer): TMediaPicturePlanes;
@@ -369,8 +371,8 @@ begin
   end;
 end;
 
-function BorrowPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
-  const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
+function LendPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer; const ATimeBase: TMediaRate; ATicks, ADurationTicks: Int64): IMediaPicture;
 var
   Format: TAVPixelFormat;
   Known: TMediaPicturePlanes;
@@ -428,13 +430,30 @@ begin
       TagFrame(Frame, PictureColor(APlanes.PixelFormat, AColor));
     if NOT SafeToReadOn(APlanes, Known) then
       DetachFrame(Frame);
-    Result:=TMediaNativeVideo.Create(Frame, ATimestamp, ADuration, AStreamIndex, False);
+    if ATimeBase.Known then
+      Result:=TakePicture(Frame, TMediaOptionalInt64.Create(ATicks), ADurationTicks, ATimeBase, AStreamIndex, False)
+    else
+      Result:=TMediaNativeVideo.Create(Frame, ATimestamp, ADuration, AStreamIndex, False);
     // From here on nothing fails any more.
     Lent.Release:=ARelease;
   finally
     av_frame_free(@Frame);
     DropLentMemory(Lent);
   end;
+end;
+
+function BorrowPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
+begin
+  Result:=LendPicture(APlanes, AColor, ARelease, AUserData, ATimestamp, ADuration, AStreamIndex, TMediaRate.Unknown, 0, 0);
+end;
+
+function BorrowPictureTicks(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
+  const ATimeBase: TMediaRate; ATicks, ADurationTicks: Int64; AStreamIndex: Integer): IMediaPicture;
+begin
+  if NOT ATimeBase.Known OR (ADurationTicks < 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Borrow video', 'A time base and nonnegative duration are required');
+  Result:=LendPicture(APlanes, AColor, ARelease, AUserData, TMediaTime.Unknown, TMediaTime.Unknown, AStreamIndex, ATimeBase, ATicks, ADurationTicks);
 end;
 
 constructor TMediaNativeVideo.Create(var AFrame: PAVFrame; const ATimestamp, ADuration: TMediaTime;

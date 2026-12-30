@@ -85,6 +85,21 @@ begin
   Check((Released = 0) AND NOT TMediaFrames.TryFullPlanes(Picture, Actual) AND (Actual.Count = 0), 'Exposed unowned row padding');
   Picture:=nil;
   Check(Released = 1, 'Picture was not returned once');
+
+  Refused:=False;
+  try
+    Picture:=TMediaFrames.BorrowVideoTicks(Target, TMediaColorInfo.Rec709, ReleasePicture, @Released, TMediaRate.Unknown, 0, 0);
+  except
+    on E: EFFmpegMediaError do
+      Refused:=E.Category = mecInvalidSettings;
+  end;
+  Check(Refused AND (Released = 1), 'Invalid clock took ownership');
+  Picture:=TMediaFrames.BorrowVideoTicks(Target, TMediaColorInfo.Rec709, ReleasePicture, @Released, TMediaRate.Create(1, 10000000), -131, 301, 7);
+  Check((Picture.TimeBase.Denominator = 10000000) AND (Picture.PresentationTicks.Value = -131) AND (Picture.DurationTicks = 301) AND
+    (Picture.StreamIndex = 7) AND (Picture.Timestamp.Microseconds = -13) AND (Picture.Duration.Microseconds = 30), 'Lost the picture clock');
+  Check((Picture.Planes.Planes[0].Data = Target.Planes[0].Data) AND (Released = 1), 'Timed picture was copied');
+  Picture:=nil;
+  Check(Released = 2, 'Timed picture was not returned once');
 end;
 
 procedure CheckTicks;

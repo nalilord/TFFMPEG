@@ -166,6 +166,9 @@ type
       const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer = -1): IMediaPicture; overload; static;
     class function BorrowVideo(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc;
       AUserData: Pointer; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer = -1): IMediaPicture; overload; static;
+    // Same loan with the original clock and exact signed picture time. Zero duration means unknown.
+    class function BorrowVideoTicks(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc;
+      AUserData: Pointer; const ATimeBase: TMediaRate; ATicks, ADurationTicks: Int64; AStreamIndex: Integer = -1): IMediaPicture; static;
     // Copies only buffers of the application's own classes.
     class function Sound(const ABuffer: IMediaAudioBuffer): IMediaSound; static;
     // Duration given by the decoder in ASound.TimeBase, zero if absent. Compare
@@ -233,6 +236,12 @@ class function TMediaFrames.BorrowVideo(const APlanes: TMediaPicturePlanes; cons
   AUserData: Pointer; const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
 begin
   Result:=BorrowPicture(APlanes, AColor, ARelease, AUserData, ATimestamp, ADuration, AStreamIndex);
+end;
+
+class function TMediaFrames.BorrowVideoTicks(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc;
+  AUserData: Pointer; const ATimeBase: TMediaRate; ATicks, ADurationTicks: Int64; AStreamIndex: Integer): IMediaPicture;
+begin
+  Result:=BorrowPictureTicks(APlanes, AColor, ARelease, AUserData, ATimeBase, ATicks, ADurationTicks, AStreamIndex);
 end;
 
 class function TMediaFrames.ReportedDurationTicks(const ASound: IMediaSound): Int64;
