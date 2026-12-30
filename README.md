@@ -940,6 +940,17 @@ and destinations raise `mecUnsupported`. SDR pictures take their ordinary
 path. The default RGB conversion and the direct RGB reader still reject
 HDR YUV.
 
+For repeated seeks or short clips, set
+`Options.ToneMapCache:=TMediaTransform.CreateToneMapCache` once and reuse
+the settings. The cache keeps one idle software context. Active converters
+stay on their own threads. A second converter can run independently
+while the first is busy. Releasing a converter returns its setup for
+the next one, even across a worker restart. The next picture determines
+the dimensions, layout and color transform. The cache does not retain
+the caller's pictures or destination rows. Call `Clear` to drop idle
+storage or release the settings and converters. Supplying a cache alone
+does not enable tone mapping.
+
 ### Read streams and select frames
 
 Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.

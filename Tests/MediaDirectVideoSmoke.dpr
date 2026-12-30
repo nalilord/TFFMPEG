@@ -7,8 +7,10 @@ uses
   {$IFDEF UNIX}
   cthreads,
   {$ENDIF}
+  Classes,
   SysUtils,
 {$ELSE}
+  System.Classes,
   System.SysUtils,
 {$ENDIF}
   TFFmpeg.Media.Types,
@@ -26,6 +28,31 @@ end;
 procedure ReleasePicture(AUserData: Pointer);
 begin
   Inc(PInteger(AUserData)^);
+end;
+
+type
+  TDisplayThread = class(TThread)
+  protected
+    procedure Execute; override;
+  public
+    Settings: TMediaVideoConverterSettings;
+    Source: IMediaPicture;
+    Output: TBytes;
+    ErrorText: String;
+  end;
+
+procedure TDisplayThread.Execute;
+var
+  Converter: IMediaVideoConverter;
+begin
+  try
+    Converter:=TMediaTransform.CreateVideo(Settings);
+    Output:=Converter.Convert(Source).CopyBytes;
+    Check(NOT Settings.ToneMapCache.HasIdleContext, 'Expected exclusive reuse of the idle tone mapper');
+  except
+    on E: Exception do
+      ErrorText:=E.Message;
+  end;
 end;
 
 procedure CheckToneMapping;
@@ -92,6 +119,28 @@ var
       Check(NOT CompareMem(@First[0], @Expected[0], Length(First)), 'Reused the PQ curve for HLG');
   end;
 
+  procedure CheckReuse;
+  var
+    Worker: TDisplayThread;
+  begin
+    Check(NOT Settings.ToneMapCache.HasIdleContext, 'Active mapper published to the cache');
+    Converter:=nil;
+    Check(Settings.ToneMapCache.HasIdleContext, 'Missing reusable mapper');
+    Worker:=TDisplayThread.Create(True);
+    try
+      Worker.Settings:=Settings;
+      Worker.Source:=Borrow(TMediaColorInfo.Rec2020PQ);
+      Worker.Start;
+      Worker.WaitFor;
+      Check(Worker.ErrorText = '', 'Worker failed: ' + Worker.ErrorText);
+      Check((Length(Worker.Output) = Length(First)) AND CompareMem(@Worker.Output[0], @First[0], Length(First)), 'Reopened conversion differs');
+    finally
+      Worker.Free;
+    end;
+    Check(Settings.ToneMapCache.HasIdleContext, 'Worker did not return the mapper');
+    Converter:=TMediaTransform.CreateVideo(Settings);
+  end;
+
   procedure CheckResize;
   var
     Options: TMediaVideoConverterSettings;
@@ -102,6 +151,7 @@ var
   begin
     Options:=TMediaVideoConverterSettings.Create(mpfBGRA32, 17, 9);
     Options.ToneMapToSDR:=True;
+    Options.ToneMapCache:=Settings.ToneMapCache;
     Options.Scaling:=mslBilinear;
     Source:=Borrow(TMediaColorInfo.Rec2020PQ);
     Expected:=TMediaTransform.CreateVideo(Options).Convert(Source).CopyBytes;
@@ -141,7 +191,8 @@ begin
           PWord(PByte(Planes.Planes[I].Data) + Y * Planes.Planes[I].Stride + 2 * X)^:=512;
   Released:=0;
   Settings:=TMediaVideoConverterSettings.Create(mpfBGRA32);
-  Check(NOT Settings.ToneMapToSDR, 'Unexpected tone mapping by default');
+  Check(NOT Settings.ToneMapToSDR AND NOT Assigned(Settings.ToneMapCache), 'Unexpected tone mapping by default');
+  Settings.ToneMapCache:=TMediaTransform.CreateToneMapCache;
   Refuse(TMediaColorInfo.Rec2020PQ, mpfBGRA32);
   Settings.ToneMapToSDR:=True;
   Settings.Scaling:=mslBilinear;
@@ -156,10 +207,16 @@ begin
   Target.Planes[0].Data:=@Output[0];
   Convert(TMediaColorInfo.Rec2020PQ, True);
   Check(Released = 4, 'PQ picture retained');
+  CheckReuse;
   Convert(TMediaColorInfo.Rec2020HLG, False);
+  Check(NOT Settings.ToneMapCache.HasIdleContext, 'Mapper was left in the cache while in use');
   CheckResize;
   CheckSDR;
-  Check(Released = 7, 'Input retained after conversion');
+  Converter:=nil;
+  Check(Settings.ToneMapCache.HasIdleContext, 'Expected cached setup after release');
+  Settings.ToneMapCache.Clear;
+  Check(NOT Settings.ToneMapCache.HasIdleContext, 'Idle context survived Clear');
+  Check(Released = 8, 'Input retained after conversion');
 end;
 
 procedure CheckRows;

@@ -10,6 +10,14 @@ type
   // Area averages when making pictures smaller. The others are in order of speed.
   TMediaScaling = (mslArea, mslBilinear, mslBicubic, mslLanczos);
 
+  // One idle software tone mapper, reusable by successive converters.
+  // Active converters always have exclusive use of their own context.
+  IMediaToneMapCache = interface
+    ['{6653A47F-EFEC-4CAD-81C8-5658ABD5595D}']
+    function HasIdleContext: Boolean;
+    procedure Clear;
+  end;
+
   TMediaVideoConverterSettings = record
   private
     FWidth: Integer;
@@ -20,6 +28,7 @@ type
     FThreads: Integer;
     FDirectRows: Boolean;
     FToneMapToSDR: Boolean;
+    FToneMapCache: IMediaToneMapCache;
   public
     // Zero keeps the size of each picture.
     class function Create(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): TMediaVideoConverterSettings; static;
@@ -45,6 +54,8 @@ type
     // YUV with PQ or HLG transfer. The output must be packed RGB. It uses
     // full range, BT.709 primaries and transfer. SDR pictures are unaffected.
     property ToneMapToSDR: Boolean read FToneMapToSDR write FToneMapToSDR;
+    // Optional. Reuse setup across seeks or short clips. Does not enable conversion.
+    property ToneMapCache: IMediaToneMapCache read FToneMapCache write FToneMapCache;
   end;
 
   // Changes size, layout and color matrix of any number of pictures. Pictures are
@@ -144,6 +155,7 @@ type
     class function CreateResampler(const ASource, ATarget: TMediaAudioFormat): IMediaAudioResampler; static;
     class function CreateAudio(ASampleFormat: TMediaSampleFormat; ASampleRate: Integer = 0; AChannels: Integer = 0): IMediaAudioConverter; overload; static;
     class function CreateAudio(const ASettings: TMediaAudioConverterSettings): IMediaAudioConverter; overload; static;
+    class function CreateToneMapCache: IMediaToneMapCache; static;
     class function CreateVideo(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): IMediaVideoConverter; overload; static;
     class function CreateVideo(const ASettings: TMediaVideoConverterSettings): IMediaVideoConverter; overload; static;
   end;
@@ -166,6 +178,7 @@ begin
   Result.FThreads:=1;
   Result.FDirectRows:=False;
   Result.FToneMapToSDR:=False;
+  Result.FToneMapCache:=nil;
 end;
 
 procedure TMediaVideoConverterSettings.Validate;
@@ -235,6 +248,11 @@ end;
 class function TMediaTransform.CreateAudio(const ASettings: TMediaAudioConverterSettings): IMediaAudioConverter;
 begin
   Result:=OpenAudioConverter(ASettings);
+end;
+
+class function TMediaTransform.CreateToneMapCache: IMediaToneMapCache;
+begin
+  Result:=CreateMediaToneMapCache;
 end;
 
 class function TMediaTransform.CreateVideo(APixelFormat: TMediaPixelFormat; AWidth, AHeight: Integer): IMediaVideoConverter;

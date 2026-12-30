@@ -5,6 +5,7 @@ interface
 uses
   TFFmpeg.Media.Transform;
 
+function CreateMediaToneMapCache: IMediaToneMapCache;
 function OpenVideoConverter(const ASettings: TMediaVideoConverterSettings): IMediaVideoConverter;
 
 implementation
@@ -12,8 +13,10 @@ implementation
 uses
 {$IFDEF FPC}
   SysUtils,
+  SyncObjs,
 {$ELSE}
   System.SysUtils,
+  System.SyncObjs,
 {$ENDIF}
   libavutil_error,
   libavutil_frame,
@@ -35,6 +38,25 @@ const
   WRITE_BYTES = 64;
 
 type
+  IToneMapStorage = interface
+    ['{C623EADD-EC44-437A-B919-4411934BA3AB}']
+    function Take(AFlags, AThreads: Integer): PSwsContext;
+    procedure Exchange(var AContext: PSwsContext);
+  end;
+
+  TToneMapCache = class(TInterfacedObject, IMediaToneMapCache, IToneMapStorage)
+  private
+    FLock: TCriticalSection;
+    FIdle: PSwsContext;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function HasIdleContext: Boolean;
+    procedure Clear;
+    function Take(AFlags, AThreads: Integer): PSwsContext;
+    procedure Exchange(var AContext: PSwsContext);
+  end;
+
   TVideoConverterSession = class(TInterfacedObject, IMediaVideoConverter)
   private
     FSettings: TMediaVideoConverterSettings;
@@ -42,6 +64,7 @@ type
     FFlags: Integer;
     FScaler: TFFmpegScaleContext;
     FToneMapper: PSwsContext;
+    FStorage: IToneMapStorage;
     // Holds pictures whose rows FFmpeg would write past.
     FScratch: PAVFrame;
     // Only the header. No destination addresses survive ConvertInto.
@@ -57,6 +80,75 @@ type
     function Convert(const AFrame: IMediaVideoFrame): IMediaPicture;
     procedure ConvertInto(const AFrame: IMediaVideoFrame; const ATarget: TMediaPicturePlanes);
   end;
+
+function CreateMediaToneMapCache: IMediaToneMapCache;
+begin
+  Result:=TToneMapCache.Create;
+end;
+
+constructor TToneMapCache.Create;
+begin
+  inherited Create;
+  FLock:=TCriticalSection.Create;
+end;
+
+destructor TToneMapCache.Destroy;
+begin
+  if Assigned(FIdle) then
+    sws_free_context(@FIdle);
+  FLock.Free;
+  inherited Destroy;
+end;
+
+function TToneMapCache.HasIdleContext: Boolean;
+begin
+  FLock.Acquire;
+  try
+    Result:=Assigned(FIdle);
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TToneMapCache.Clear;
+var
+  Context: PSwsContext;
+begin
+  Context:=nil;
+  Exchange(Context);
+  if Assigned(Context) then
+    sws_free_context(@Context);
+end;
+
+function TToneMapCache.Take(AFlags, AThreads: Integer): PSwsContext;
+begin
+  Result:=nil;
+  FLock.Acquire;
+  try
+    if Assigned(FIdle) AND (FIdle.flags = Cardinal(AFlags)) AND (FIdle.threads = AThreads) then
+    begin
+      Result:=FIdle;
+      FIdle:=nil;
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TToneMapCache.Exchange(var AContext: PSwsContext);
+var
+  Old: PSwsContext;
+begin
+  // Return the previous entry to the caller for release outside the lock.
+  FLock.Acquire;
+  try
+    Old:=FIdle;
+    FIdle:=AContext;
+    AContext:=Old;
+  finally
+    FLock.Release;
+  end;
+end;
 
 function OpenVideoConverter(const ASettings: TMediaVideoConverterSettings): IMediaVideoConverter;
 begin
@@ -83,6 +175,8 @@ begin
   inherited Create;
   ASettings.Validate;
   FSettings:=ASettings;
+  if ASettings.ToneMapToSDR AND Assigned(ASettings.ToneMapCache) AND NOT Supports(ASettings.ToneMapCache, IToneMapStorage, FStorage) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Create converter', 'Use CreateToneMapCache for tone mapping');
   FColor:=NativeColor(ASettings.Color);
   case ASettings.Scaling of
     mslBilinear: FFlags:=SWS_BILINEAR;
@@ -96,6 +190,8 @@ end;
 
 destructor TVideoConverterSession.Destroy;
 begin
+  if Assigned(FToneMapper) AND Assigned(FStorage) then
+    FStorage.Exchange(FToneMapper);
   if Assigned(FToneMapper) then
     sws_free_context(@FToneMapper);
   FScaler.Free;
@@ -165,6 +261,10 @@ function TVideoConverterSession.MapToSDR(ASource, ATarget: PAVFrame): Integer;
 begin
   // The frame API builds the color transform from the two descriptions.
   // A preinitialized scaler would only convert matrix and range.
+  // Only the first HDR frame can take an idle context. The frame API
+  // rechecks input and output formats, size and color on every call.
+  if NOT Assigned(FToneMapper) AND Assigned(FStorage) then
+    FToneMapper:=FStorage.Take(FFlags, FSettings.Threads);
   if NOT Assigned(FToneMapper) then
   begin
     FToneMapper:=sws_alloc_context;
@@ -180,6 +280,8 @@ begin
   ATarget.color_trc:=AVCOL_TRC_BT709;
   ATarget.flags:=ASource.flags AND (AV_FRAME_FLAG_INTERLACED OR AV_FRAME_FLAG_TOP_FIELD_FIRST);
   Result:=sws_scale_frame(FToneMapper, ATarget, ASource);
+  if Result < 0 then
+    sws_free_context(@FToneMapper);
   if (Result < 0) AND (Result <> AVERROR_ENOMEM) then
     raise EFFmpegMediaError.Create(mecUnsupported, 'Tone mapping', FFmpegErrorText(Result), Result);
 end;
