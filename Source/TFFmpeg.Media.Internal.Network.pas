@@ -208,10 +208,13 @@ begin
   Require(Network.StreamID <> '', Name = 'srt', 'StreamID');
   Require(Network.LocalAddress <> '', Name = 'udp', 'LocalAddress');
   Require(Network.BufferBytes > 0, Name = 'udp', 'BufferBytes');
+  Require(Network.AllowEncryptedSegments, (Name = 'http') OR (Name = 'https'), 'AllowEncryptedSegments');
   // A source must not lead to protocols other than its own.
   Protocols:=Name;
   if (Name = 'http') OR (Name = 'https') then
     Protocols:='http,https,tcp,tls';
+  if Network.AllowEncryptedSegments then
+    Protocols:=Protocols + ',crypto';
   if Name = 'rtmp' then
     Protocols:='rtmp,tcp';
   if Name = 'rtmps' then

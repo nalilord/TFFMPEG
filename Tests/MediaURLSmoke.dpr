@@ -18,6 +18,7 @@ uses
   TFFmpeg.Media.Control,
   TFFmpeg.Media.Frames,
   TFFmpeg.Media.Reader,
+  TFFmpeg.Media.Packets,
   TFFmpeg.Media.Convert,
   TFFmpeg.Media.Tracks,
   MediaTestSupport;
@@ -92,6 +93,62 @@ begin
   Check((Count = 4800) AND NOT Assigned(Sample), 'URL decoded/resampled count and clean EOF');
   Reader.Close;
   Check(Length(Retained.CopyBytes) > 0, 'URL sample ownership survives close');
+end;
+
+procedure TestRadio(const AURL: String);
+var
+  Input: TMediaInputSettings;
+  Network: TMediaReceiveSettings;
+  Reader: IMediaPacketReader;
+  Tags: IMediaPacketMetadata;
+  Packet: IMediaPacket;
+  First, Last: TMediaMetadata;
+  Original: String;
+
+  function Title(const AEntries: TMediaMetadata): String;
+  var
+    I: Integer;
+  begin
+    for I:=0 to High(AEntries) do
+      if SameText(AEntries[I].Key, 'StreamTitle') then
+        Exit(AEntries[I].Value);
+    Result:='';
+  end;
+
+begin
+  Input:=TMediaInputSettings.Default;
+  Network:=Input.Network;
+  Check(NOT Network.AllowEncryptedSegments, 'HTTP segments default');
+  Network.AllowEncryptedSegments:=True;
+  Input.Network:=Network;
+  Reader:=TMediaPacketReader.OpenURL(AURL, Input);
+  Check(Supports(Reader, IMediaPacketMetadata, Tags), 'Packet reader has current tags');
+  Original:=Title(Reader.Info.Metadata);
+  Tags.CurrentMetadata(0);
+  try
+    Tags.CurrentMetadata(1);
+    Check(False, 'Missing stream was accepted');
+  except
+    on E: EFFmpegMediaError do
+      Check(E.Category = mecInvalidSettings, 'Missing stream');
+  end;
+  First:=nil;
+  while Reader.ReadPacket(Packet) = mrsSample do
+  begin
+    Last:=Tags.CurrentMetadata;
+    if (Title(First) = '') AND (Title(Last) <> '') then
+      First:=Last;
+  end;
+  Reader.Close;
+  Check((Title(First) <> '') AND (Title(Last) <> '') AND (Title(First) <> Title(Last)), 'Changing titles survive close');
+  Check(Title(Reader.Info.Metadata) = Original, 'Opening snapshot stays unchanged');
+  try
+    Tags.CurrentMetadata;
+    Check(False, 'Closed reader returned current tags');
+  except
+    on E: EFFmpegMediaError do
+      Check(E.Category = mecInvalidState, 'Closed metadata reader');
+  end;
 end;
 
 procedure TestNonseekable(const AURL: String);
@@ -255,6 +312,7 @@ begin
   TestRead(HTTP + '/media', True);
   TestRead(HTTP + '/no-range', True);
   TestNonseekable(HTTP + '/no-range');
+  TestRadio(HTTP + '/radio.wav');
   TestOpenTimeout(HTTP + '/delayed-headers');
   TestReadInterruption(HTTP + '/stall', False);
   TestReadInterruption(HTTP + '/stall', True);

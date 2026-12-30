@@ -46,6 +46,24 @@ def main():
                     self.send_header('Content-Length', '0')
                     self.end_headers()
                     return
+                if self.path == '/radio.wav':
+                    # Enough intervals to cross the initial probe and several reads.
+                    sound = streaming[44:] * 4
+                    header = streaming[:4] + struct.pack('<I', len(sound) + 36) + streaming[8:40]
+                    audio = header + struct.pack('<I', len(sound)) + sound
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'audio/wav')
+                    self.send_header('icy-metaint', '32768')
+                    self.send_header('Content-Length', str(len(audio) + len(audio) // 32768 * 33))
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    for index in range(0, len(audio), 32768):
+                        chunk = audio[index:index + 32768]
+                        self.wfile.write(chunk)
+                        if len(chunk) == 32768:
+                            title = f"StreamTitle='Part {index // 32768}';".encode('ascii')
+                            self.wfile.write(b'\x02' + title.ljust(32, b'\x00'))
+                    return
                 if self.path == '/stall':
                     self.send_response(200)
                     self.send_header('Content-Type', 'audio/wav')

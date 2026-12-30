@@ -141,7 +141,7 @@ type
     function BorrowPacket: PAVPacket;
   end;
 
-  TPacketReaderSession = class(TInterfacedObject, IMediaPacketReader)
+  TPacketReaderSession = class(TInterfacedObject, IMediaPacketReader, IMediaPacketMetadata)
   private
     FOperation: TMediaOperation;
     FInput: TFFmpegInput;
@@ -182,6 +182,7 @@ type
     function ReadPacket(out APacket: IMediaPacket): TMediaReadStatus;
     procedure SelectStreams(const AStreams: Array of Integer);
     function Cover: IMediaPacket;
+    function CurrentMetadata(AStreamIndex: Integer): TMediaMetadata;
     procedure Seek(const APosition: TMediaTime); overload;
     procedure Seek(const APosition: TMediaTime; AStreamIndex: Integer); overload;
     procedure Close;
@@ -887,6 +888,17 @@ begin
     if Front then
       Exit;
   end;
+end;
+
+function TPacketReaderSession.CurrentMetadata(AStreamIndex: Integer): TMediaMetadata;
+begin
+  if NOT Assigned(FInput) then
+    raise EFFmpegMediaError.Create(mecInvalidState, 'Read metadata', 'Packet reader is closed');
+  if AStreamIndex = -1 then
+    Exit(PublicMetadata(FInput.FormatContext.metadata));
+  if (AStreamIndex < 0) OR (Int64(AStreamIndex) >= FInput.FormatContext.nb_streams) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Read metadata', 'No stream has this index');
+  Result:=PublicMetadata(PPtrIdx(FInput.FormatContext.streams, AStreamIndex).metadata);
 end;
 
 function TPacketReaderSession.GetInfo: TMediaInfo;

@@ -168,6 +168,10 @@ while Log.Receive(Item) do
   WriteLn(Item.Source, ': ', Item.Text);               // for example "h264: ..."
 ```
 
+To limit FFmpeg's own console output, call `TMediaLog.SetConsoleLevel(mclFatal)`
+at startup. This sets the process-wide threshold and leaves the callback
+and listener filters alone. Omitting the call keeps the runtime's setting.
+
 ### Convert audio or video
 
 For MP3 to Ogg/Opus, the default preset produces 48 kHz stereo at 128 kbit/s:
@@ -877,6 +881,15 @@ rate works with NVENC, Quick Sync, and libx264 opened with `maxrate` and `bufsiz
 `SubmitVideoTicks` takes exact times in the encoder's time base, which
 `TMediaVideoEncoding.TimeBase` sets for preserved timing. `ReceiveStep` tells "needs
 input" from "end", and `TMediaPackets.Data` reads encoded data in place.
+
+`IMediaPacketReader.Info` is the opening snapshot. For changing radio titles,
+query `IMediaPacketMetadata` with `Supports` on the same thread between reads.
+`CurrentMetadata` returns a detached copy of the current container tags.
+Pass a stream index for that stream's tags. Copies survive the next read
+and closing the reader. For HTTP or HTTPS playlists with encrypted segments,
+set `Network.AllowEncryptedSegments` before assigning the network settings
+to the input. This permits the crypto wrapper only for those transports
+and leaves local files blocked.
 
 The packet reader delivers only what you want, and subtitles are decoded the same way:
 

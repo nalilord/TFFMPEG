@@ -36,6 +36,23 @@ begin
     raise Exception.Create(AMessage);
 end;
 
+procedure CheckConsole;
+var
+  Original: Integer;
+begin
+  Original:=av_log_get_level;
+  try
+    TMediaLog.SetConsoleLevel(mclFatal);
+    Check(av_log_get_level = AV_LOG_FATAL, 'Fatal console threshold');
+    TMediaLog.SetConsoleLevel(mclQuiet);
+    Check(av_log_get_level = AV_LOG_QUIET, 'Quiet console');
+    TMediaLog.SetConsoleLevel(mclInfo);
+    Check(av_log_get_level = AV_LOG_INFO, 'Info console threshold');
+  finally
+    av_log_set_level(Original);
+  end;
+end;
+
 procedure Log(ALevel: Integer; const AText: AnsiString);
 begin
   av_log(nil, ALevel, '%s', PAnsiChar(AText));
@@ -215,6 +232,7 @@ end;
 
 begin
   try
+    CheckConsole;
     CheckReceiving;
     CheckThreads;
     CheckSecrets;

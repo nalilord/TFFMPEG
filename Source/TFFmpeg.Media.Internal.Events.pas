@@ -70,6 +70,7 @@ procedure ContinueMediaScope;
 // receivers of the log.
 procedure PostMediaMessage(ALevel: TMediaMessageLevel; const AText: String);
 
+procedure SetMediaConsoleLevel(ALevel: TMediaConsoleLevel);
 function OpenLogReceiver(AMinimumLevel: TMediaMessageLevel; ACapacity: Integer): IMediaLogReceiver;
 
 function MediaClock: UInt64;
@@ -318,6 +319,14 @@ begin
       Source:=GCurrentScope.FOperation;
     GCurrentScope.Append(Pending[I].Level, Source, Pending[I].Text, Pending[I].Native);
   end;
+end;
+
+procedure SetMediaConsoleLevel(ALevel: TMediaConsoleLevel);
+const
+  LEVELS: Array[TMediaConsoleLevel] of Integer = (AV_LOG_QUIET, AV_LOG_PANIC, AV_LOG_FATAL, AV_LOG_ERROR, AV_LOG_WARNING,
+    AV_LOG_INFO, AV_LOG_VERBOSE, AV_LOG_DEBUG, AV_LOG_TRACE);
+begin
+  av_log_set_level(LEVELS[ALevel]);
 end;
 
 function PublicLevel(ALevel: Integer): TMediaMessageLevel;

@@ -179,6 +179,15 @@ type
     property Formats[AStreamIndex: Integer]: IMediaTrackFormat read GetFormat;
   end;
 
+  // Optional on a packet reader. Info remains the opening snapshot. For
+  // changing tags such as radio titles, query between reads on the same thread.
+  // -1 selects the container, otherwise give a stream index. A detached copy
+  // stays valid across further reads and after Close.
+  IMediaPacketMetadata = interface
+    ['{80220A51-A943-47EA-86EE-80433D301E70}']
+    function CurrentMetadata(AStreamIndex: Integer = -1): TMediaMetadata;
+  end;
+
   TMediaPacketReader = class sealed
   public
     class function OpenFile(const AFilename: String; const AToken: IMediaCancellationToken = nil): IMediaPacketReader; overload; static;

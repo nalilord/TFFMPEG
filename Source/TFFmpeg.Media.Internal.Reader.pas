@@ -38,6 +38,8 @@ function OpenMediaDevice(const ADeviceName, AFormatName: String; const ASettings
 
 // How a stream looks behind the deinterlacer.
 function DeinterlacedStream(const AStream: TMediaStreamInfo; AMode: TMediaDeinterlace): TMediaStreamInfo;
+// A detached copy of the current entries.
+function PublicMetadata(ADictionary: PAVDictionary): TMediaMetadata;
 // Shared native helpers. The caller owns the returned dictionary.
 function Snapshot(AContext: PAVFormatContext): TMediaInfo;
 function InputOptions(const ASettings: TMediaInputSettings): PAVDictionary;

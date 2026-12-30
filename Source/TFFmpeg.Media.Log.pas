@@ -19,8 +19,13 @@ type
     property Dropped: Int64 read GetDropped;
   end;
 
+  TMediaConsoleLevel = (mclQuiet, mclPanic, mclFatal, mclError, mclWarning, mclInfo, mclVerbose, mclDebug, mclTrace);
+
   TMediaLog = class sealed
   public
+    // Changes the process-wide threshold for FFmpeg's own console output.
+    // Configure at startup. Leaves the callback and listener filters alone.
+    class procedure SetConsoleLevel(ALevel: TMediaConsoleLevel); static;
     // Listens until the interface is released. TMediaMessage.Source names the
     // component, such as h264 or matroska. Addresses, option values and keys are
     // replaced by [hidden], and what network protocols report below mmlInfo is left
@@ -34,6 +39,11 @@ implementation
 
 uses
   TFFmpeg.Media.Internal.Events;
+
+class procedure TMediaLog.SetConsoleLevel(ALevel: TMediaConsoleLevel);
+begin
+  SetMediaConsoleLevel(ALevel);
+end;
 
 class function TMediaLog.Listen(AMinimumLevel: TMediaMessageLevel; ACapacity: Integer): IMediaLogReceiver;
 begin

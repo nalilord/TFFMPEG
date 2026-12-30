@@ -188,6 +188,7 @@ type
     FBufferBytes: Integer;
     FEndAfterMilliseconds: Cardinal;
     FKeepAllPackets: Boolean;
+    FAllowEncryptedSegments: Boolean;
     FStopToken: IMediaCancellationToken;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
@@ -218,6 +219,9 @@ type
     // earlier sound and pictures including keyframes without a time, and
     // the final packet if it completes when a graceful stop interrupts a read.
     property KeepAllPackets: Boolean read FKeepAllPackets write FKeepAllPackets;
+    // Allow the crypto wrapper for encrypted segments of HTTP(S) playlists.
+    // Off by default. Local files and other transports remain unavailable.
+    property AllowEncryptedSegments: Boolean read FAllowEncryptedSegments write FAllowEncryptedSegments;
     // Raw protocol options with the scope mosProtocol.
     property Options: TMediaOptions read GetOptions write SetOptions;
   end;
