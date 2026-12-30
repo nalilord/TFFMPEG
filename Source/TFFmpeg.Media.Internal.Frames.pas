@@ -28,6 +28,7 @@ function TakeVideoFrame(var AFrame: PAVFrame; const ATimestamp, ADuration: TMedi
 function TakePicture(var AFrame: PAVFrame; const ATicks: TMediaOptionalInt64; ADurationTicks: Int64; const ATimeBase: TMediaRate;
   AStreamIndex: Integer; AFormatChanged: Boolean): IMediaPicture;
 function OpenPicture(const AFrame: IMediaVideoFrame): IMediaPicture;
+function PictureHasHDRTransfer(const APicture: IMediaPicture): Boolean;
 function BorrowPicture(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
   const ATimestamp, ADuration: TMediaTime; AStreamIndex: Integer): IMediaPicture;
 function BorrowPictureTicks(const APlanes: TMediaPicturePlanes; const AColor: TMediaColorInfo; ARelease: TMediaReleaseProc; AUserData: Pointer;
@@ -596,6 +597,21 @@ begin
   Result:=Supports(APicture, IFullPicturePlanes, Storage) AND Storage.TryFullPlanes(APlanes);
   if NOT Result then
     APlanes:=Default(TMediaPicturePlanes);
+end;
+
+function PictureHasHDRTransfer(const APicture: IMediaPicture): Boolean;
+var
+  Frame: PAVFrame;
+  Transfer: String;
+begin
+  if NOT Assigned(APicture) then
+    Exit(False);
+  // Avoid allocating the full set of color names on every native picture.
+  Frame:=BorrowVideoFrame(APicture);
+  if Assigned(Frame) then
+    Exit(IsHDR(Frame.color_trc));
+  Transfer:=APicture.Color.Transfer;
+  Result:=SameText(Transfer, 'smpte2084') OR SameText(Transfer, 'arib-std-b67');
 end;
 
 function TMediaNativeVideo.GetFormatName: String;

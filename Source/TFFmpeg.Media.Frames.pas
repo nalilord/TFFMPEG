@@ -176,6 +176,8 @@ type
     class function ReportedDurationTicks(const ASound: IMediaSound): Int64; static;
     // Copies only frames of the application's own classes.
     class function Picture(const AFrame: IMediaVideoFrame): IMediaPicture; static;
+    // True for a PQ or HLG transfer on this picture. Reads only the tag.
+    class function HasHDRTransfer(const APicture: IMediaPicture): Boolean; static;
     // True only when the backing storage also covers the last row's padding in
     // every plane. Cropped and foreign pictures can have only the visible bytes.
     // Read only. Hold APicture for the entire time the planes are in use.
@@ -214,6 +216,11 @@ begin
   Result:=0;
   for I:=0 to Count - 1 do
     Inc(Result, Abs(Int64(Planes[I].Stride)) * Planes[I].Rows);
+end;
+
+class function TMediaFrames.HasHDRTransfer(const APicture: IMediaPicture): Boolean;
+begin
+  Result:=PictureHasHDRTransfer(APicture);
 end;
 
 class function TMediaFrames.TryFullPlanes(const APicture: IMediaPicture; out APlanes: TMediaPicturePlanes): Boolean;

@@ -917,6 +917,12 @@ old encodings.
 #### Displaying PQ and HLG pictures
 
 Read `mpfNative` pictures to retain the original color information.
+Use `TMediaTrackFormats.HasHDRTransfer(Format)` to inspect a track before
+decoding, and `TMediaFrames.HasHDRTransfer(Picture)` to check each decoded
+picture. Both return true for PQ or HLG, and false for absent input or an
+unknown transfer. A transfer tag alone does not guarantee that the rest of
+the color description is complete.
+
 For an SDR display, enable tone mapping on a packed RGB converter.
 
 ```pascal

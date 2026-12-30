@@ -69,7 +69,9 @@ var
     Index: Integer;
   begin
     Source:=Borrow(AColor);
+    Check(TMediaFrames.HasHDRTransfer(Source), 'Missing HDR transfer');
     Picture:=Converter.Convert(Source);
+    Check(NOT TMediaFrames.HasHDRTransfer(Picture), 'Converted display picture still tagged as HDR');
     Check((Picture.PresentationTicks.Value = -900) AND (Picture.TimeBase.Denominator = 90000) AND (Picture.DurationTicks = 1500) AND
       (Picture.StreamIndex = 7), 'Changed picture time');
     Check((Picture.Color.Primaries = 'bt709') AND (Picture.Color.Transfer = 'bt709') AND (Picture.Color.RangeName = 'pc'),
@@ -119,6 +121,7 @@ var
     Ordinary, Enabled: TBytes;
   begin
     Source:=Borrow(TMediaColorInfo.Rec709);
+    Check(NOT TMediaFrames.HasHDRTransfer(Source), 'Mistook SDR for HDR');
     Settings.ToneMapToSDR:=False;
     Ordinary:=TMediaTransform.CreateVideo(Settings).Convert(Source).CopyBytes;
     Enabled:=Converter.Convert(Source).CopyBytes;

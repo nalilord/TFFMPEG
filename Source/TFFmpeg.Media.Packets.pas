@@ -130,6 +130,9 @@ type
     class function DecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
       const AExtraData: TBytes): IMediaTrackFormat; static;
     class function AudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming; static;
+    // The opening video parameters signal PQ or HLG. False also covers
+    // formats without this information. Pictures can carry later changes.
+    class function HasHDRTransfer(const AFormat: IMediaTrackFormat): Boolean; static;
     // Subtitles and data.
     class function Other(const ACodecName: String; const ATimeBase: TMediaRate;
       const AExtraData: TBytes = nil): IMediaTrackFormat; static;
@@ -225,6 +228,11 @@ class function TMediaTrackFormats.DecoderInput(AKind: TMediaKind; const ACodecNa
   const AExtraData: TBytes): IMediaTrackFormat;
 begin
   Result:=CreateDecoderInput(AKind, ACodecName, ATimeBase, AExtraData);
+end;
+
+class function TMediaTrackFormats.HasHDRTransfer(const AFormat: IMediaTrackFormat): Boolean;
+begin
+  Result:=TrackHasHDRTransfer(AFormat);
 end;
 
 class function TMediaTrackFormats.AudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming;

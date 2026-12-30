@@ -31,6 +31,7 @@ function CreatePacketCopy(const AFormat: IMediaTrackFormat; const ABytes: TBytes
 function CreatePacketMemory(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
   ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
 function OpenPacketData(const APacket: IMediaPacket): IMediaPacketData;
+function TrackHasHDRTransfer(const AFormat: IMediaTrackFormat): Boolean;
 function ReadAudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming;
 function ReadPacketDetails(const APacket: IMediaPacket): TMediaPacketDetails;
 function CreatePacketWithDetails(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer;
@@ -80,6 +81,7 @@ uses
   TFFmpeg.Media.Internal.Encoder,
   TFFmpeg.Media.Internal.Native,
   TFFmpeg.Media.Internal.Network,
+  TFFmpeg.Media.Internal.Pixels,
   TFFmpeg.Media.Internal.Reader,
   TFFmpeg.Media.Internal.Subtitles;
 
@@ -532,6 +534,14 @@ begin
   if NOT Supports(APacket, IMediaPacketData, Result) then
     Result:=CreatePacketCopy(APacket.Format, APacket.CopyBytes, APacket.PresentationTicks, APacket.DecodeTicks, APacket.DurationTicks,
       APacket.Keyframe) AS IMediaPacketData;
+end;
+
+function TrackHasHDRTransfer(const AFormat: IMediaTrackFormat): Boolean;
+var
+  Native: IMediaNativeFormat;
+begin
+  Result:=Assigned(AFormat) AND (AFormat.Kind = mkVideo) AND Supports(AFormat, IMediaNativeFormat, Native) AND
+    IsHDR(Native.BorrowParameters.color_trc);
 end;
 
 function ReadAudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming;

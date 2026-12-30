@@ -42,9 +42,23 @@ begin
     raise Exception.Create(AMessage);
 end;
 
-function Fixture: String;
+function Fixture(const AName: String = 'remux.mkv'): String;
 begin
-  Result:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + 'remux.mkv');
+  Result:=ExpandFileName(ExtractFilePath(ParamStr(0)) + '..' + PathDelim + 'fixtures' + PathDelim + AName);
+end;
+
+procedure CheckTransfer;
+var
+  Tracks: IMediaPacketReader;
+  Format: IMediaTrackFormat;
+begin
+  Tracks:=TMediaPacketReader.OpenFile(Fixture);
+  Check(NOT TMediaTrackFormats.HasHDRTransfer(Tracks.Formats[0]), 'Mistook SDR track for HDR');
+  Check(NOT TMediaTrackFormats.HasHDRTransfer(Tracks.Formats[1]), 'Audio has no transfer');
+  Tracks:=TMediaPacketReader.OpenFile(Fixture('hdr-pq.mp4'));
+  Format:=Tracks.Formats[0];
+  Tracks:=nil;
+  Check(TMediaTrackFormats.HasHDRTransfer(Format), 'Missing PQ transfer on retained format before decode');
 end;
 
 procedure CheckDecodeTimes;
@@ -330,6 +344,7 @@ end;
 
 begin
   try
+    CheckTransfer;
     CheckDecodeTimes;
     CheckBadHeaders;
     CheckPacketDetails;
