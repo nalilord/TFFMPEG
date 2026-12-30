@@ -23,6 +23,7 @@ type
     FThreads: Integer;
     FSkipFrames: TMediaSkip;
     FSkipLoopFilter: TMediaSkip;
+    FAllowUnusedOptions: Boolean;
     FMaxPixels: Int64;
     FOptions: TMediaOptions;
     function GetOptions: TMediaOptions;
@@ -41,6 +42,9 @@ type
     property MaxPixels: Int64 read FMaxPixels write FMaxPixels;
     // Raw decoder options with the scope mosDecoder.
     property Options: TMediaOptions read GetOptions write SetOptions;
+    // Keep a shared option list across decoders. By default an option that
+    // the selected decoder does not consume is an error. Bad values still fail.
+    property AllowUnusedOptions: Boolean read FAllowUnusedOptions write FAllowUnusedOptions;
   end;
 
   // Decodes packets step by step; see its descendants for the output. Thread-confined, though codec threads may work
@@ -103,6 +107,7 @@ begin
   Result.FSkipLoopFilter:=mskNothing;
   Result.FMaxPixels:=MEDIA_MAX_PIXELS;
   Result.FOptions:=nil;
+  Result.FAllowUnusedOptions:=False;
 end;
 
 function TMediaDecoderSettings.GetOptions: TMediaOptions;

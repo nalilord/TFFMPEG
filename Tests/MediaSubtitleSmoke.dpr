@@ -205,9 +205,15 @@ var
   Cues: TCues;
   Name: String;
   Data: TBytes;
+  Encoding: TEncoding;
 begin
   Name:=ADirectory.FileName('legacy.srt');
-  SaveText(Name, '1'#13#10'00:00:01,000 --> 00:00:02,500'#13#10'Gr' + U_UMLAUT + 'n'#13#10#13#10, TEncoding.GetEncoding(1252));
+  Encoding:=TEncoding.GetEncoding(1252);
+  try
+    SaveText(Name, '1'#13#10'00:00:01,000 --> 00:00:02,500'#13#10'Gr' + U_UMLAUT + 'n'#13#10#13#10, Encoding);
+  finally
+    Encoding.Free;
+  end;
   Cues:=DecodeFile(Name);
   Check((Length(Cues) = 1) AND (Cues[0].Text = 'Gr' + U_UMLAUT + 'n'), 'Legacy text: ' + Cues[0].Text);
   CheckTimes(Cues[0], 1000, 2500, 'Legacy');
@@ -347,6 +353,38 @@ begin
       Failed:=E.Category = mecInvalidSettings;
   end;
   Check(Failed, 'Settings for pictures');
+
+  Settings:=TMediaDecoderSettings.Default;
+  Settings.Options:=[TMediaOption.Create(mosDecoder, 'unused_decoder_option', '1')];
+  Failed:=False;
+  try
+    TMediaSubtitles.CreateDecoder(Track, Settings);
+  except
+    on E: EFFmpegMediaError do
+      Failed:=E.Category = mecInvalidSettings;
+  end;
+  Check(Failed, 'Unknown decoder option is an error by default');
+  Settings.AllowUnusedOptions:=True;
+  Decoder:=TMediaSubtitles.CreateDecoder(Track, Settings);
+  Check(Decoder.Submit(First) AND (Decoder.Receive(Cue) = mssOutput) AND (Cue.Text = 'Ab'), 'Shared decoder options');
+  Settings.Options:=[TMediaOption.Create(mosDemuxer, 'skip_initial_bytes', '1')];
+  Failed:=False;
+  try
+    TMediaSubtitles.CreateDecoder(Track, Settings);
+  except
+    on E: EFFmpegMediaError do
+      Failed:=E.Category = mecInvalidSettings;
+  end;
+  Check(Failed, 'Wrong decoder option scope still fails');
+  Settings.Options:=[TMediaOption.Create(mosDecoder, 'threads', 'bad_value')];
+  Failed:=False;
+  try
+    TMediaSubtitles.CreateDecoder(Track, Settings);
+  except
+    on E: EFFmpegMediaError do
+      Failed:=True;
+  end;
+  Check(Failed, 'Invalid decoder option value still fails');
 end;
 
 type

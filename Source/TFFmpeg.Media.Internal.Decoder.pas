@@ -262,7 +262,7 @@ begin
     if Code < 0 then
       Fail(Code, 'Open decoder');
     Entry:=av_dict_iterate(Options, nil);
-    if Assigned(Entry) then
+    if Assigned(Entry) AND NOT FSettings.AllowUnusedOptions then
       raise EFFmpegMediaError.Create(mecInvalidSettings, 'Open decoder', 'Unknown decoder option: ' + UTF8PtrToString(Entry.key));
 
     avcodec_free_context(@FContext);

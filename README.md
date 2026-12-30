@@ -767,6 +767,11 @@ one in our test; small pictures gain nothing.
 `PresentationTicks` with `TimeBase` gives the exact time. Settings choose the decoder,
 its threads and pictures to skip.
 
+A decoder normally rejects options it does not recognize. To share the
+same list across several decoders, set `TMediaDecoderSettings.AllowUnusedOptions`
+to `True`. The decoder still checks option names, scope and values it
+consumes. The default is `False`.
+
 For a live stream that supplies codec headers before the decoded format
 is known, call `TMediaTrackFormats.DecoderInput` with the media kind,
 codec name, packet time base and initialization bytes. For example, pass
