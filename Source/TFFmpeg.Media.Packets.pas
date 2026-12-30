@@ -86,6 +86,33 @@ type
     procedure EndPackets;
   end;
 
+  // Per-channel samples from an audio track. Zero when not specified.
+  TMediaAudioTiming = record
+    FrameSamples: Integer;
+    InitialPadding: Integer;
+    TrailingPadding: Integer;
+    SeekPreroll: Integer;
+  end;
+
+  // Flags and sample trimming travel with the packet, outside its payload.
+  // Discard packets may still be needed to decode the following samples.
+  TMediaPacketDetails = record
+    Corrupt: Boolean;
+    Discard: Boolean;
+    Disposable: Boolean;
+    HasAudioTrim: Boolean;
+    SkipStart: Cardinal;
+    SkipEnd: Cardinal;
+    // Reasons 0 and 1 mean padding and decoder convergence respectively.
+    StartReason: Byte;
+    EndReason: Byte;
+    // Keep the original packet when any of these are set.
+    ConfigurationChanged: Boolean;
+    ParametersChanged: Boolean;
+    Encrypted: Boolean;
+    HasOtherData: Boolean;
+  end;
+
   // Describes tracks encoded elsewhere. Codec names are FFmpeg codec names,
   // such as h264, hevc, aac or dvb_subtitle, not encoder names.
   TMediaTrackFormats = class sealed
@@ -102,6 +129,7 @@ type
     // Read dimensions, sample rate and channel layout from the decoded output.
     class function DecoderInput(AKind: TMediaKind; const ACodecName: String; const ATimeBase: TMediaRate;
       const AExtraData: TBytes): IMediaTrackFormat; static;
+    class function AudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming; static;
     // Subtitles and data.
     class function Other(const ACodecName: String; const ATimeBase: TMediaRate;
       const AExtraData: TBytes = nil): IMediaTrackFormat; static;
@@ -114,6 +142,11 @@ type
       ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket; overload; static;
     class function Create(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
       ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket; overload; static;
+    // Preserves the three flags and audio trimming. Rejects side data
+    // that cannot be reconstructed from the public fields.
+    class function Create(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
+      ADurationTicks: Int64; AKeyframe: Boolean; const ADetails: TMediaPacketDetails): IMediaPacket; overload; static;
+    class function Details(const APacket: IMediaPacket): TMediaPacketDetails; static;
     // Copies only packets of the application's own classes.
     class function Data(const APacket: IMediaPacket): IMediaPacketData; static;
   end;
@@ -185,6 +218,11 @@ begin
   Result:=CreateDecoderInput(AKind, ACodecName, ATimeBase, AExtraData);
 end;
 
+class function TMediaTrackFormats.AudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming;
+begin
+  Result:=ReadAudioTiming(AFormat);
+end;
+
 class function TMediaTrackFormats.Other(const ACodecName: String; const ATimeBase: TMediaRate;
   const AExtraData: TBytes): IMediaTrackFormat;
 begin
@@ -201,6 +239,18 @@ class function TMediaPackets.Create(const AFormat: IMediaTrackFormat; AData: Poi
   const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
 begin
   Result:=CreatePacketMemory(AFormat, AData, ASize, APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe);
+end;
+
+class function TMediaPackets.Create(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer;
+  const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean;
+  const ADetails: TMediaPacketDetails): IMediaPacket;
+begin
+  Result:=CreatePacketWithDetails(AFormat, AData, ASize, APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe, ADetails);
+end;
+
+class function TMediaPackets.Details(const APacket: IMediaPacket): TMediaPacketDetails;
+begin
+  Result:=ReadPacketDetails(APacket);
 end;
 
 class function TMediaPackets.Data(const APacket: IMediaPacket): IMediaPacketData;

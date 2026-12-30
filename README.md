@@ -773,9 +773,32 @@ codec name, packet time base and initialization bytes. For example, pass
 the AVC configuration record for H.264 or AudioSpecificConfig for AAC.
 Use that format with `TMediaPackets.Create` and the decoder. The first
 decoded picture or sound gives the actual dimensions or sample layout.
-Raw access units do not carry a file's trimming instructions. Keep
-original reader packets when the container supplies them. The `Video`
-and `Audio` track factories still require complete settings for writers.
+The `Video` and `Audio` track factories still require complete settings
+for writers.
+
+Keep the original reader packet whenever possible. Its payload alone
+cannot tell you how many decoded samples to drop. `TMediaPackets.Details`
+reads the packet flags and sample trimming instructions without copying
+the payload. `TMediaTrackFormats.AudioTiming` reads frame size, start and
+end padding and seek preroll from a sound track. These are sample counts
+per channel. Packet trimming may already account for track padding.
+
+When sending access units across a boundary that requires a copy, carry
+the details with the ticks and bytes. For example, to rebuild one packet
+
+```pascal
+Bytes:=TMediaPackets.Data(Packet);
+Details:=TMediaPackets.Details(Packet);
+Rebuilt:=TMediaPackets.Create(Bytes.Format, Bytes.Data, Bytes.Size,
+  Bytes.PresentationTicks, Bytes.DecodeTicks, Bytes.DurationTicks,
+  Bytes.Keyframe, Details);
+```
+
+Creation copies the bytes and restores the flags and both trim counts.
+It rejects changes to codec headers or parameters, encryption and any
+unrepresented side data. Use the original packet for those cases.
+Application-defined packets and tracks have no extra details or timing
+through the standard interfaces. The queries return zeroed records.
 
 After `Submit` succeeds you can release your packet immediately, including
 with frame threading. If submission returns false, receive output and retry

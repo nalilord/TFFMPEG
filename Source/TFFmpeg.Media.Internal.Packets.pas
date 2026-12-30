@@ -31,6 +31,11 @@ function CreatePacketCopy(const AFormat: IMediaTrackFormat; const ABytes: TBytes
 function CreatePacketMemory(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer; const APresentationTicks, ADecodeTicks: TMediaOptionalInt64;
   ADurationTicks: Int64; AKeyframe: Boolean): IMediaPacket;
 function OpenPacketData(const APacket: IMediaPacket): IMediaPacketData;
+function ReadAudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming;
+function ReadPacketDetails(const APacket: IMediaPacket): TMediaPacketDetails;
+function CreatePacketWithDetails(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer;
+  const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean;
+  const ADetails: TMediaPacketDetails): IMediaPacket;
 // The same track with other codec headers.
 function ReplaceHeaders(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer): IMediaTrackFormat;
 // Shares the reference-counted payload; the caller keeps its own reference.
@@ -526,6 +531,110 @@ begin
   if NOT Supports(APacket, IMediaPacketData, Result) then
     Result:=CreatePacketCopy(APacket.Format, APacket.CopyBytes, APacket.PresentationTicks, APacket.DecodeTicks, APacket.DurationTicks,
       APacket.Keyframe) AS IMediaPacketData;
+end;
+
+function ReadAudioTiming(const AFormat: IMediaTrackFormat): TMediaAudioTiming;
+var
+  Native: IMediaNativeFormat;
+  Parameters: PAVCodecParameters;
+begin
+  if NOT Assigned(AFormat) OR (AFormat.Kind <> mkAudio) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Audio timing', 'An audio track is required');
+  Result:=Default(TMediaAudioTiming);
+  if NOT Supports(AFormat, IMediaNativeFormat, Native) then
+    Exit;
+  Parameters:=Native.BorrowParameters;
+  Result.FrameSamples:=Parameters.frame_size;
+  Result.InitialPadding:=Parameters.initial_padding;
+  Result.TrailingPadding:=Parameters.trailing_padding;
+  Result.SeekPreroll:=Parameters.seek_preroll;
+end;
+
+function ReadSampleCount(AData: PByte): Cardinal;
+begin
+  Result:=Cardinal(AData[0]) OR (Cardinal(AData[1]) SHL 8) OR (Cardinal(AData[2]) SHL 16) OR (Cardinal(AData[3]) SHL 24);
+end;
+
+procedure WriteSampleCount(AData: PByte; AValue: Cardinal);
+begin
+  AData[0]:=Byte(AValue);
+  AData[1]:=Byte(AValue SHR 8);
+  AData[2]:=Byte(AValue SHR 16);
+  AData[3]:=Byte(AValue SHR 24);
+end;
+
+function ReadPacketDetails(const APacket: IMediaPacket): TMediaPacketDetails;
+var
+  Packet: PAVPacket;
+  Side: PAVPacketSideData;
+  I: Integer;
+begin
+  if NOT Assigned(APacket) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Packet details', 'A packet is required');
+  Result:=Default(TMediaPacketDetails);
+  Packet:=BorrowPacket(APacket);
+  if NOT Assigned(Packet) then
+    Exit;
+  Result.Corrupt:=Packet.flags AND AV_PKT_FLAG_CORRUPT <> 0;
+  Result.Discard:=Packet.flags AND AV_PKT_FLAG_DISCARD <> 0;
+  Result.Disposable:=Packet.flags AND AV_PKT_FLAG_DISPOSABLE <> 0;
+  Side:=Packet.side_data;
+  for I:=1 to Packet.side_data_elems do
+  begin
+    case Side.type_ of
+      AV_PKT_DATA_NEW_EXTRADATA: Result.ConfigurationChanged:=True;
+      AV_PKT_DATA_PARAM_CHANGE: Result.ParametersChanged:=True;
+      AV_PKT_DATA_ENCRYPTION_INIT_INFO, AV_PKT_DATA_ENCRYPTION_INFO: Result.Encrypted:=True;
+      AV_PKT_DATA_SKIP_SAMPLES:
+        begin
+          if (Side.size <> 10) OR NOT Assigned(Side.data) OR Result.HasAudioTrim then
+            raise EFFmpegMediaError.Create(mecInputOutput, 'Packet details', 'Invalid audio trimming information');
+          Result.HasAudioTrim:=True;
+          Result.SkipStart:=ReadSampleCount(@Side.data[0]);
+          Result.SkipEnd:=ReadSampleCount(@Side.data[4]);
+          Result.StartReason:=Side.data[8];
+          Result.EndReason:=Side.data[9];
+        end;
+    else
+      Result.HasOtherData:=True;
+    end;
+    Inc(Side);
+  end;
+end;
+
+function CreatePacketWithDetails(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer;
+  const APresentationTicks, ADecodeTicks: TMediaOptionalInt64; ADurationTicks: Int64; AKeyframe: Boolean;
+  const ADetails: TMediaPacketDetails): IMediaPacket;
+var
+  Packet: PAVPacket;
+  Data: PByte;
+begin
+  if ADetails.ConfigurationChanged OR ADetails.ParametersChanged OR ADetails.Encrypted OR ADetails.HasOtherData then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Create packet', 'This side data requires the original packet');
+  if ADetails.HasAudioTrim then
+  begin
+    if NOT Assigned(AFormat) OR (AFormat.Kind <> mkAudio) then
+      raise EFFmpegMediaError.Create(mecInvalidSettings, 'Create packet', 'Only audio packets can trim samples');
+  end else if (ADetails.SkipStart <> 0) OR (ADetails.SkipEnd <> 0) OR (ADetails.StartReason <> 0) OR (ADetails.EndReason <> 0) then
+    raise EFFmpegMediaError.Create(mecInvalidSettings, 'Create packet', 'Set HasAudioTrim to supply trimming information');
+  Result:=CreatePacketMemory(AFormat, AData, ASize, APresentationTicks, ADecodeTicks, ADurationTicks, AKeyframe);
+  Packet:=BorrowPacket(Result);
+  if ADetails.Corrupt then
+    Packet.flags:=Packet.flags OR AV_PKT_FLAG_CORRUPT;
+  if ADetails.Discard then
+    Packet.flags:=Packet.flags OR AV_PKT_FLAG_DISCARD;
+  if ADetails.Disposable then
+    Packet.flags:=Packet.flags OR AV_PKT_FLAG_DISPOSABLE;
+  if ADetails.HasAudioTrim then
+  begin
+    Data:=av_packet_new_side_data(Packet, AV_PKT_DATA_SKIP_SAMPLES, 10);
+    if NOT Assigned(Data) then
+      raise EFFmpegMediaError.Create(mecEncode, 'Create packet', 'Cannot allocate audio trimming information');
+    WriteSampleCount(@Data[0], ADetails.SkipStart);
+    WriteSampleCount(@Data[4], ADetails.SkipEnd);
+    Data[8]:=ADetails.StartReason;
+    Data[9]:=ADetails.EndReason;
+  end;
 end;
 
 function ReplaceHeaders(const AFormat: IMediaTrackFormat; AData: Pointer; ASize: Integer): IMediaTrackFormat;

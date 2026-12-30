@@ -18,7 +18,7 @@ uses
   TFFmpeg.Media.Decoder;
 
 type
-  TInput = (inputContainer, inputPayload, inputHeadersOnly);
+  TInput = (inputContainer, inputPayload, inputHeadersOnly, inputDetails);
 
   TOutput = record
     Bytes: TBytes;
@@ -80,6 +80,8 @@ var
   Packet: IMediaPacket;
   Format: IMediaTrackFormat;
   Headers: TBytes;
+  Data: IMediaPacketData;
+  Details: TMediaPacketDetails;
   Held: Array of IMediaPacket;
   Run: TRun;
   Status: TMediaReadStatus;
@@ -136,7 +138,7 @@ begin
   Settings:=TMediaDecoderSettings.Default;
   Settings.Threads:=AThreads;
   Format:=Reader.Formats[AIndex];
-  if AInput = inputHeadersOnly then
+  if AInput IN [inputHeadersOnly, inputDetails] then
   begin
     Headers:=Format.CopyExtraData;
     Format:=TMediaTrackFormats.DecoderInput(Format.Kind, Format.CodecName, Format.TimeBase, Headers);
@@ -161,7 +163,16 @@ begin
       Break;
     // A raw access unit does not contain Matroska's skip-samples side data.
     // Rebuild it on both sides of the comparison, preserving signed timestamps.
-    if AInput <> inputContainer then
+    if AInput = inputDetails then
+    begin
+      Details:=TMediaPackets.Details(Packet);
+      Data:=TMediaPackets.Data(Packet);
+      if (AIndex = 1) AND (Run.Packets = 0) then
+        Check(Details.HasAudioTrim AND (Details.SkipStart = 1024), 'Missing initial audio trim');
+      Packet:=TMediaPackets.Create(Format, Data.Data, Data.Size, Data.PresentationTicks, Data.DecodeTicks, Data.DurationTicks,
+        Data.Keyframe, Details);
+      Data:=nil;
+    end else if AInput <> inputContainer then
       Packet:=TMediaPackets.Create(Format, Packet.CopyBytes, Packet.PresentationTicks, Packet.DecodeTicks, Packet.DurationTicks, Packet.Keyframe);
     if AKeep then
     begin
@@ -210,6 +221,64 @@ begin
   end;
 end;
 
+procedure CheckPacketDetails;
+var
+  Track, Video: IMediaTrackFormat;
+  Timing: TMediaAudioTiming;
+  Details, Actual: TMediaPacketDetails;
+  Packet: IMediaPacket;
+  Stamp: TMediaOptionalInt64;
+  Payload: Byte;
+  I: Integer;
+begin
+  Track:=TMediaTrackFormats.Audio('aac', 48000, 2, TMediaRate.Create(1, 48000), nil, 1024, 2112);
+  Timing:=TMediaTrackFormats.AudioTiming(Track);
+  Check((Timing.FrameSamples = 1024) AND (Timing.InitialPadding = 2112) AND (Timing.TrailingPadding = 0) AND
+    (Timing.SeekPreroll = 0), 'Different audio track timing');
+  Video:=TMediaTrackFormats.Video('h264', 320, 192, TMediaRate.Create(25, 1), TMediaRate.Create(1, 1000));
+  Stamp:=TMediaOptionalInt64.Create(-2112);
+  Payload:=42;
+  Details:=Default(TMediaPacketDetails);
+  Details.Discard:=True;
+  Details.Disposable:=True;
+  Details.Corrupt:=True;
+  Details.HasAudioTrim:=True;
+  Details.SkipStart:=$11223344;
+  Details.SkipEnd:=High(Cardinal);
+  Details.EndReason:=1;
+  Packet:=TMediaPackets.Create(Track, @Payload, 1, Stamp, Stamp, 1024, True, Details);
+  Actual:=TMediaPackets.Details(Packet);
+  Check(Actual.Discard AND Actual.Disposable AND Actual.Corrupt AND Actual.HasAudioTrim AND
+    (Actual.SkipStart = Details.SkipStart) AND (Actual.SkipEnd = Details.SkipEnd) AND (Actual.StartReason = 0) AND
+    (Actual.EndReason = 1) AND Packet.Keyframe AND (Packet.PresentationTicks.Value = -2112), 'Lost packet details');
+
+  for I:=1 to 8 do
+    try
+      case I of
+        1: TMediaPackets.Details(nil);
+        2: TMediaTrackFormats.AudioTiming(Video);
+        3: TMediaPackets.Create(Video, @Payload, 1, Stamp, Stamp, 1, True, Details);
+      else
+        Details:=Default(TMediaPacketDetails);
+        case I of
+          4: Details.ConfigurationChanged:=True;
+          5: Details.ParametersChanged:=True;
+          6: Details.HasOtherData:=True;
+          7: Details.Encrypted:=True;
+          8: Details.SkipEnd:=1;
+        end;
+        TMediaPackets.Create(Track, @Payload, 1, Stamp, Stamp, 1024, True, Details);
+      end;
+      raise Exception.Create('Invalid or incomplete packet details accepted');
+    except
+      on E: EFFmpegMediaError do
+        if I IN [4..7] then
+          Check(E.Category = mecUnsupported, 'Expected unsupported packet details')
+        else
+          Check(E.Category = mecInvalidSettings, 'Expected invalid packet details');
+    end;
+end;
+
 procedure CheckBadHeaders;
 var
   Base: TMediaRate;
@@ -246,6 +315,7 @@ begin
   Burst:=Decode(AIndex, 4, False, True);
   Compare(Reference, Threaded);
   Compare(Reference, Burst);
+  Compare(Reference, Decode(AIndex, 4, False, True, inputDetails));
   Payload:=Decode(AIndex, 1, True, False, inputPayload);
   Compare(Payload, Decode(AIndex, 4, False, True, inputHeadersOnly));
   if AIndex = 1 then
@@ -262,6 +332,7 @@ begin
   try
     CheckDecodeTimes;
     CheckBadHeaders;
+    CheckPacketDetails;
     CheckStream(0);
     CheckStream(1);
     WriteLn('PASS: packet lifetime, threaded decode, backpressure and drain');
