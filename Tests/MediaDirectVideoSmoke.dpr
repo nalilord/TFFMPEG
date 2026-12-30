@@ -28,6 +28,137 @@ begin
   Inc(PInteger(AUserData)^);
 end;
 
+procedure CheckToneMapping;
+const
+  WIDTH = 64;
+  HEIGHT = 24;
+var
+  Settings: TMediaVideoConverterSettings;
+  Converter: IMediaVideoConverter;
+  Planes, Target: TMediaPicturePlanes;
+  Input, Output, First: TBytes;
+  I, X, Y, Released: Integer;
+
+  function Borrow(const AColor: TMediaColorInfo): IMediaPicture;
+  begin
+    Result:=TMediaFrames.BorrowVideoTicks(Planes, AColor, ReleasePicture, @Released, TMediaRate.Create(1, 90000), -900, 1500, 7);
+  end;
+
+  procedure Refuse(const AColor: TMediaColorInfo; AFormat: TMediaPixelFormat);
+  var
+    Options: TMediaVideoConverterSettings;
+  begin
+    Options:=Settings;
+    Options.PixelFormat:=AFormat;
+    try
+      TMediaTransform.CreateVideo(Options).Convert(Borrow(AColor));
+    except
+      on E: EFFmpegMediaError do
+      begin
+        Check(E.Category = mecUnsupported, 'Unexpected tone mapping error');
+        Exit;
+      end;
+    end;
+    Check(False, 'Unrequested or ambiguous HDR conversion');
+  end;
+
+  procedure Convert(const AColor: TMediaColorInfo; AFirst: Boolean);
+  var
+    Source, Picture: IMediaPicture;
+    Expected: TBytes;
+    Index: Integer;
+  begin
+    Source:=Borrow(AColor);
+    Picture:=Converter.Convert(Source);
+    Check((Picture.PresentationTicks.Value = -900) AND (Picture.TimeBase.Denominator = 90000) AND (Picture.DurationTicks = 1500) AND
+      (Picture.StreamIndex = 7), 'Changed picture time');
+    Check((Picture.Color.Primaries = 'bt709') AND (Picture.Color.Transfer = 'bt709') AND (Picture.Color.RangeName = 'pc'),
+      'Missing display color tags');
+    Expected:=Picture.CopyBytes;
+    Converter.ConvertInto(Source, Target);
+    Check((Length(Expected) = Target.Size) AND CompareMem(@Expected[0], @Output[0], Length(Expected)), 'Direct tone mapping differs');
+    Check((Output[0] < 8) AND (Output[128] > 15) AND (Output[224] > 210) AND (Output[3] = 255), 'Invalid tone mapped range');
+    for Index:=1 to 7 do
+      Check(Output[Index * 32] > Output[(Index - 1) * 32], 'Lost gradient steps');
+    Check(Output[Target.Size] = $AB, 'Wrote past the last scanline');
+    if AFirst then
+    begin
+      // The midpoint of the PQ ramp lies above the untreated gray code.
+      Check(Output[128] > 135, 'Transfer was only relabeled');
+      First:=Expected;
+    end else
+      Check(NOT CompareMem(@First[0], @Expected[0], Length(First)), 'Reused the PQ curve for HLG');
+  end;
+
+  procedure CheckResize;
+  var
+    Options: TMediaVideoConverterSettings;
+    Source: IMediaPicture;
+    Expected, Pixels: TBytes;
+    Rows: TMediaPicturePlanes;
+    Y: Integer;
+  begin
+    Options:=TMediaVideoConverterSettings.Create(mpfBGRA32, 17, 9);
+    Options.ToneMapToSDR:=True;
+    Options.Scaling:=mslBilinear;
+    Source:=Borrow(TMediaColorInfo.Rec2020PQ);
+    Expected:=TMediaTransform.CreateVideo(Options).Convert(Source).CopyBytes;
+    Rows:=TMediaFrames.Layout(mpfBGRA32, 17, 9, nil, 64);
+    SetLength(Pixels, Rows.Size + 64);
+    FillChar(Pixels[0], Length(Pixels), $AC);
+    Rows.Planes[0].Data:=@Pixels[0];
+    Converter.ConvertInto(Source, Rows);
+    for Y:=0 to 8 do
+      Check(CompareMem(@Expected[Y * 68], @Pixels[Y * Rows.Planes[0].Stride], 68), 'Scaled display pixels differ');
+    Check(Pixels[Rows.Size] = $AC, 'Wrote past a padded picture');
+  end;
+
+  procedure CheckSDR;
+  var
+    Source: IMediaPicture;
+    Ordinary, Enabled: TBytes;
+  begin
+    Source:=Borrow(TMediaColorInfo.Rec709);
+    Settings.ToneMapToSDR:=False;
+    Ordinary:=TMediaTransform.CreateVideo(Settings).Convert(Source).CopyBytes;
+    Enabled:=Converter.Convert(Source).CopyBytes;
+    Check((Length(Ordinary) = Length(Enabled)) AND CompareMem(@Ordinary[0], @Enabled[0], Length(Enabled)), 'Changed an SDR picture');
+  end;
+
+begin
+  Planes:=TMediaFrames.Layout(mpfYUV420P10, WIDTH, HEIGHT, nil, 64);
+  SetLength(Input, Planes.Size);
+  Planes:=TMediaFrames.Layout(mpfYUV420P10, WIDTH, HEIGHT, @Input[0], 64);
+  for I:=0 to 2 do
+    for Y:=0 to Planes.Planes[I].Rows - 1 do
+      for X:=0 to Planes.Planes[I].RowBytes DIV 2 - 1 do
+        if I = 0 then
+          PWord(PByte(Planes.Planes[I].Data) + Y * Planes.Planes[I].Stride + 2 * X)^:=64 + (X DIV 8) * 125
+        else
+          PWord(PByte(Planes.Planes[I].Data) + Y * Planes.Planes[I].Stride + 2 * X)^:=512;
+  Released:=0;
+  Settings:=TMediaVideoConverterSettings.Create(mpfBGRA32);
+  Check(NOT Settings.ToneMapToSDR, 'Unexpected tone mapping by default');
+  Refuse(TMediaColorInfo.Rec2020PQ, mpfBGRA32);
+  Settings.ToneMapToSDR:=True;
+  Settings.Scaling:=mslBilinear;
+  Settings.DirectRows:=True;
+  Refuse(TMediaColorInfo.Create('bt709', 'bt709', 'smpte2084'), mpfBGRA32);
+  Refuse(TMediaColorInfo.Rec2020PQ, mpfYUV420P);
+  Check(Released = 3, 'Rejected input retained');
+  Converter:=TMediaTransform.CreateVideo(Settings);
+  Target:=TMediaFrames.Layout(mpfBGRA32, WIDTH, HEIGHT, nil, 64);
+  SetLength(Output, Target.Size + 64);
+  FillChar(Output[0], Length(Output), $AB);
+  Target.Planes[0].Data:=@Output[0];
+  Convert(TMediaColorInfo.Rec2020PQ, True);
+  Check(Released = 4, 'PQ picture retained');
+  Convert(TMediaColorInfo.Rec2020HLG, False);
+  CheckResize;
+  CheckSDR;
+  Check(Released = 7, 'Input retained after conversion');
+end;
+
 procedure CheckRows;
 const
   WIDTH = 17;
@@ -159,8 +290,9 @@ end;
 begin
   try
     CheckRows;
+    CheckToneMapping;
     CheckTicks;
-    WriteLn('PASS: padded direct writes, verified storage, exact filter ticks and pending limit');
+    WriteLn('PASS: padded direct writes, PQ and HLG, verified storage, exact filter ticks and pending limit');
   except
     on E: Exception do
     begin

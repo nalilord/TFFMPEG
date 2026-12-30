@@ -19,6 +19,7 @@ type
     FColor: TMediaColorInfo;
     FThreads: Integer;
     FDirectRows: Boolean;
+    FToneMapToSDR: Boolean;
   public
     // Zero keeps the size of each picture.
     class function Create(APixelFormat: TMediaPixelFormat; AWidth: Integer = 0; AHeight: Integer = 0): TMediaVideoConverterSettings; static;
@@ -30,7 +31,7 @@ type
     property Scaling: TMediaScaling read FScaling write FScaling;
     // Matrix and range of YUV output. Empty names keep those of YUV pictures and
     // give BT.601 in limited range from RGB; gray becomes full range. Primaries and transfer are not
-    // converted; they only label pictures without their own.
+    // converted unless ToneMapToSDR applies. Otherwise they only label pictures without their own.
     property Color: TMediaColorInfo read FColor write FColor;
     // Threads that share the work on one picture. One, the default, stays on the
     // calling thread; zero uses all processors. Worth it for 4K, mostly not for
@@ -40,6 +41,10 @@ type
     // including the last row. Supply that much writable storage in every stride.
     // Reject scaling into shorter rows instead of using a temporary picture.
     property DirectRows: Boolean read FDirectRows write FDirectRows;
+    // Explicit display conversion for tagged BT.2020 non-constant luminance
+    // YUV with PQ or HLG transfer. The output must be packed RGB. It uses
+    // full range, BT.709 primaries and transfer. SDR pictures are unaffected.
+    property ToneMapToSDR: Boolean read FToneMapToSDR write FToneMapToSDR;
   end;
 
   // Changes size, layout and color matrix of any number of pictures. Pictures are
@@ -160,6 +165,7 @@ begin
   Result.FColor:=Default(TMediaColorInfo);
   Result.FThreads:=1;
   Result.FDirectRows:=False;
+  Result.FToneMapToSDR:=False;
 end;
 
 procedure TMediaVideoConverterSettings.Validate;

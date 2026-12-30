@@ -41,12 +41,14 @@ type
     FColor: TMediaNativeColor;
     FFlags: Integer;
     FScaler: TFFmpegScaleContext;
+    FToneMapper: PSwsContext;
     // Holds pictures whose rows FFmpeg would write past.
     FScratch: PAVFrame;
     // Only the header. No destination addresses survive ConvertInto.
     FDestination: PAVFrame;
     function SourceFrame(const AFrame: IMediaVideoFrame; out AOwned: PAVFrame; out ABacking: TBytes): PAVFrame;
     function CreateTask(ASource: PAVFrame; AWidth, AHeight: Integer; AFormat: TAVPixelFormat): TFFmpegScaleTask;
+    function MapToSDR(ASource, ATarget: PAVFrame): Integer;
     procedure PrepareScratch(AWidth, AHeight: Integer; AFormat: TAVPixelFormat);
     procedure Scale(ASource, ATarget: PAVFrame; const ATask: TFFmpegScaleTask);
   public
@@ -94,6 +96,8 @@ end;
 
 destructor TVideoConverterSession.Destroy;
 begin
+  if Assigned(FToneMapper) then
+    sws_free_context(@FToneMapper);
   FScaler.Free;
   av_frame_free(@FDestination);
   av_frame_free(@FScratch);
@@ -125,6 +129,13 @@ var
   Matrix: TAVColorSpace;
   ColorRange: TAVColorRange;
 begin
+  if FSettings.ToneMapToSDR AND IsHDR(ASource.color_trc) then
+  begin
+    if (ASource.color_primaries <> AVCOL_PRI_BT2020) OR (ASource.colorspace <> AVCOL_SPC_BT2020_NCL) OR
+      NOT (ASource.color_range IN [AVCOL_RANGE_MPEG, AVCOL_RANGE_JPEG]) OR NOT IsYUVFormat(TAVPixelFormat(ASource.format)) OR
+      (RGBPixelBytes(PublicPixelFormat(AFormat)) = 0) then
+      raise EFFmpegMediaError.Create(mecUnsupported, 'Convert picture', 'Tone mapping needs tagged BT.2020 YUV input and packed RGB output');
+  end;
   Tagged:=IsYUVFormat(AFormat);
   Matrix:=ASource.colorspace;
   ColorRange:=ASource.color_range;
@@ -135,7 +146,7 @@ begin
   end else
   if NOT Tagged then
   begin
-    if IsHDR(ASource.color_trc) then
+    if IsHDR(ASource.color_trc) AND NOT FSettings.ToneMapToSDR then
       raise EFFmpegMediaError.Create(mecUnsupported, 'Convert picture', 'HDR to SDR conversion requires tone mapping, which is unsupported');
     if NOT (ASource.colorspace IN [AVCOL_SPC_RGB, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_FCC, AVCOL_SPC_BT470BG,
       AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M, AVCOL_SPC_BT2020_NCL]) then
@@ -150,6 +161,29 @@ begin
   Result:=TFFmpegScaleContext.CreateTask(ASource, AWidth, AHeight, AFormat, Tagged, Matrix, ColorRange, FFlags);
 end;
 
+function TVideoConverterSession.MapToSDR(ASource, ATarget: PAVFrame): Integer;
+begin
+  // The frame API builds the color transform from the two descriptions.
+  // A preinitialized scaler would only convert matrix and range.
+  if NOT Assigned(FToneMapper) then
+  begin
+    FToneMapper:=sws_alloc_context;
+    if NOT Assigned(FToneMapper) then
+      Exit(AVERROR_ENOMEM);
+    FToneMapper.flags:=FFlags;
+    FToneMapper.threads:=FSettings.Threads;
+    FToneMapper.intent:=Ord(SWS_INTENT_PERCEPTUAL);
+  end;
+  ATarget.colorspace:=AVCOL_SPC_RGB;
+  ATarget.color_range:=AVCOL_RANGE_JPEG;
+  ATarget.color_primaries:=AVCOL_PRI_BT709;
+  ATarget.color_trc:=AVCOL_TRC_BT709;
+  ATarget.flags:=ASource.flags AND (AV_FRAME_FLAG_INTERLACED OR AV_FRAME_FLAG_TOP_FIELD_FIRST);
+  Result:=sws_scale_frame(FToneMapper, ATarget, ASource);
+  if (Result < 0) AND (Result <> AVERROR_ENOMEM) then
+    raise EFFmpegMediaError.Create(mecUnsupported, 'Tone mapping', FFmpegErrorText(Result), Result);
+end;
+
 procedure TVideoConverterSession.Scale(ASource, ATarget: PAVFrame; const ATask: TFFmpegScaleTask);
 var
   Guard: TMediaFloatGuard;
@@ -157,7 +191,10 @@ var
 begin
   Guard.Enter;
   try
-    Code:=FScaler.ScaleInto(ASource, ATarget, ATask);
+    if FSettings.ToneMapToSDR AND IsHDR(ASource.color_trc) then
+      Code:=MapToSDR(ASource, ATarget)
+    else
+      Code:=FScaler.ScaleInto(ASource, ATarget, ATask);
   finally
     Guard.Leave;
   end;
@@ -194,7 +231,17 @@ begin
 
     Guard.Enter;
     try
-      Code:=FScaler.Scale(Source, Task, Target);
+      if FSettings.ToneMapToSDR AND IsHDR(Source.color_trc) then
+      begin
+        Target:=av_frame_alloc;
+        if NOT Assigned(Target) then
+          raise EFFmpegMediaError.Create(mecDecode, 'Tone mapping', 'Cannot allocate picture');
+        Target.width:=Width;
+        Target.height:=Height;
+        Target.format:=Ord(Format);
+        Code:=MapToSDR(Source, Target);
+      end else
+        Code:=FScaler.Scale(Source, Task, Target);
     finally
       Guard.Leave;
     end;

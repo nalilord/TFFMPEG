@@ -279,8 +279,10 @@ Output.Video:=Video;
 ```
 
 Set `TMediaReaderSettings.PixelFormat` to `mpfNative` or a YUV format to read such
-pictures yourself, and pass your own planes to `TMediaFrames.CopyVideo`. HDR needs
-10 bit output; tone mapping to SDR is not supported.
+pictures yourself, and pass your own planes to `TMediaFrames.CopyVideo`.
+Keep 10-bit output when preserving HDR. For an SDR display, use the
+[explicit converter](#displaying-pq-and-hlg-pictures)
+on native PQ or HLG pictures.
 
 ### Encode interlaced video
 
@@ -912,6 +914,26 @@ as libass. The end may be unknown: a Blu-ray subtitle stays until the next cue, 
 says so with `ClearsPrevious`. `TMediaSubtitles.OpenFile` reads subtitle files, also in
 old encodings.
 
+#### Displaying PQ and HLG pictures
+
+Read `mpfNative` pictures to retain the original color information.
+For an SDR display, enable tone mapping on a packed RGB converter.
+
+```pascal
+Options:=TMediaVideoConverterSettings.Create(mpfBGRA32);
+Options.ToneMapToSDR:=True;
+Converter:=TMediaTransform.CreateVideo(Options);
+DisplayPicture:=Converter.Convert(DecodedPicture);
+```
+
+PQ and HLG YUV pictures need BT.2020 primaries, a BT.2020 non-constant
+luminance matrix and a known limited or full range. The result uses
+full-range BT.709 RGB. `ConvertInto` performs the same perceptual
+transform into caller-owned RGB storage. Unsupported HDR descriptions
+and destinations raise `mecUnsupported`. SDR pictures take their ordinary
+path. The default RGB conversion and the direct RGB reader still reject
+HDR YUV.
+
 ### Read streams and select frames
 
 Use `TMediaInputStreams.Take` to wrap a seekable `TStream` in an owning interface.
@@ -1053,8 +1075,8 @@ see the lower-level example before mixing APIs.
 The high-level capture backend requires Delphi on Windows. Device stop latency
 and timestamp behavior depend on the driver. There is no automatic reconnect or
 long-term clock-rate correction. AAC in MP4 cannot begin later than the picture, so
-silence fills a late start; H.264/Opus Matroska keeps relative AV offsets. HDR tone mapping and hardware-accelerated decoding are outside
-the high-level API's current scope.
+silence fills a late start. H.264/Opus Matroska keeps relative AV offsets.
+Hardware-accelerated decoding is outside the high-level API's current scope.
 
 ## Build and test
 
